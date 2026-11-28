@@ -827,9 +827,12 @@ async def _send_image(message: Message, img_url: str, caption: str = '') -> bool
 
 async def _send_pdf(message: Message, pdf_url: str, episode: int, *,
                     expected_sha256: str | None = None,
-                    automatic_order: tuple[int, int, str] | None = None) -> bool:
+                    automatic_order: tuple[int, int, str] | None = None,
+                    recovered: bool = False) -> bool:
     """Manual retrieval is repeatable; an automatic paid send is at most once."""
     try:
+        if recovered and automatic_order is None:
+            return False
         _, content = await _download_private_media(pdf_url, "stories")
         if expected_sha256 is not None and hashlib.sha256(content).hexdigest() != expected_sha256:
             return False
@@ -845,7 +848,7 @@ async def _send_pdf(message: Message, pdf_url: str, episode: int, *,
                     or not isinstance(expected_sha256, str)
                     or re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None):
                 return False
-            response = await _checkout_request("delivery/reserve", {
+            response = await _checkout_request("delivery/reserve-recovered" if recovered else "delivery/reserve", {
                 "order_id": order_id, "story_id": story_id,
                 "external_user_id": recipient, "expected_sha256": expected_sha256,
             })
@@ -1144,5 +1147,65 @@ async def _deliver_generated_book(trigger_message: Message, state: FSMContext,
 # Entry point
 # ---------------------------------------------------------------------------
 
+async def _dispatch_recovered_page(transport, after_story_id=0):
+    """One bounded scan page, independent of updates and FSM state."""
+    from functools import partial
+    from types import SimpleNamespace
+
+    page = await _checkout_request("delivery/pending", {"after_story_id": after_story_id})
+    if not isinstance(page, dict):
+        raise ValueError("Invalid delivery page")
+    candidates = page.get("candidates")
+    cursor = page.get("next_after_story_id")
+    if (not isinstance(candidates, list) or len(candidates) > 16
+            or "next_after_story_id" not in page
+            or (cursor is not None and (type(cursor) is not int
+                or not after_story_id < cursor <= 2147483647))):
+        raise ValueError("Invalid delivery page")
+    for item in candidates:
+        if not isinstance(item, dict):
+            continue
+        order, story, episode = (item.get(k) for k in ("order_id", "story_id", "episode_number"))
+        recipient, locator, digest = (item.get(k) for k in ("recipient", "pdf_url", "pdf_sha256"))
+        if (any(type(n) is not int or not 0 < n <= 2147483647 for n in (order, story, episode))
+                or story <= after_story_id or (cursor is not None and story > cursor)
+                or not isinstance(recipient, str) or re.fullmatch(r"[1-9][0-9]{0,15}", recipient) is None
+                or not isinstance(locator, str) or not locator
+                or not isinstance(digest, str) or re.fullmatch(r"[a-f0-9]{64}", digest) is None):
+            continue
+        # The authenticated reserve-recovered call independently rechecks
+        # eligibility, owner and exact PDF bytes. Never use a group destination.
+        target = SimpleNamespace(chat=SimpleNamespace(type="private", id=int(recipient)),
+                                 answer_document=partial(transport.send_document, chat_id=int(recipient)))
+        await _send_pdf(target, locator, episode, expected_sha256=digest,
+                        automatic_order=(order, story, recipient), recovered=True)
+    return cursor if cursor is not None else 0
+
+
+async def _recovered_delivery_loop(transport):
+    import logging
+
+    cursor = 0
+    while True:
+        try:
+            cursor = await _dispatch_recovered_page(transport, cursor)
+        except Exception:
+            # Do not log family identifiers, document locators or auth headers.
+            logging.getLogger(__name__).warning("Recovered delivery scan failed")
+        await asyncio.sleep(15)
+
+
+async def _run_bot():
+    worker = None
+    if os.getenv("LEGENDKIDS_AUTO_RECOVERY_DELIVERY") == "1":
+        worker = asyncio.create_task(_recovered_delivery_loop(bot))
+    try:
+        await dp.start_polling(bot)
+    finally:
+        if worker is not None:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+
 if __name__ == "__main__":
-    asyncio.run(dp.start_polling(bot))
+    asyncio.run(_run_bot())
