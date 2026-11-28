@@ -223,6 +223,31 @@ def test_direct_explicit_charge_replay_keeps_same_profile_and_parent(checkout_en
         assert len(manuscripts) == 3 and db.scalar(select(func.count()).select_from(Child)) == 1
 
 
+def test_legacy_checkouts_cannot_create_an_implicit_fork(checkout_engine, manuscripts):
+    with Session(checkout_engine) as db:
+        root, _ = publish(db, FIRST)
+        old = {'external_user_id': FIRST['external_user_id'], 'child_id': root.child_id}
+        def issue():
+            invoice = create_telegram_invoice(db, old)
+            return {'external_user_id': old['external_user_id'], 'currency': 'XTR',
+                    'total_amount': invoice['total_amount'], 'invoice_payload': invoice['invoice_payload']}
+        first, next_one = issue(), issue()
+        check_telegram_invoice(db, first)
+        with pytest.raises(ValueError, match='legacy checkout is pending'):
+            check_telegram_invoice(db, next_one)
+        direct_charge = {**old, 'telegram_payment_charge_id': 'legacy-arrived-without-precheck'}
+        with pytest.raises(ValueError, match='legacy checkout is pending'):
+            story_service.generate_story(db, direct_charge)
+        kept = db.scalar(select(Order).where(Order.provider_payment_id == direct_charge['telegram_payment_charge_id']))
+        assert kept.status == 'paid' and kept.meta['questionnaire_v1']['version'] == 1
+        receipt = accept_telegram_receipt(db, {**first, 'telegram_payment_charge_id': 'legacy-first'})
+        sequel = story_service.generate_story(db, receipt['generation_payload'])
+        assert sequel.episode_number == 2
+        final = story_service.generate_story(db, direct_charge)
+        assert final.episode_number == 3 and manuscripts[-1]['previous_story']['title'] == sequel.title
+        assert check_telegram_invoice(db, next_one)['ok']
+
+
 def test_concurrent_postgres_replays_and_different_sources_remain_separate(checkout_postgres, manuscripts):
     with Session(checkout_postgres) as db:
         first, _ = publish(db, FIRST)

@@ -47,7 +47,7 @@ A continuation sends `story_mode="continue"` and the exact `source_story_id` sel
 
 `POST /api/payments/telegram/library` accepts `include_profile=true` for the family picker. `POST /api/payments/telegram/library/{story_id}/profile` returns the selected book's title, episode, profile and reusable questionnaire fields. Missing historical purpose and illustration style appear as null. A new continuation invoice requires the family to supply those missing choices. A historical book without saved narrative text can still have a readable PDF and supply a child profile for a new series. Its `can_continue` flag is false.
 
-The invoice stores the root order ID, immediate parent story ID, episode number and a checksum of the parent's saved narrative in `Order.meta.series_v1`. Replaying checkout or a paid receipt preserves the original selection. If an older client omits the mode, the server accepts an unambiguous history. Ambiguous histories require an explicit book selection or a fresh series. For a historical source without a stored series root, its own order anchors the new branch.
+The invoice stores the root order ID, immediate parent story ID, episode number and a checksum of the parent's saved narrative in `Order.meta.series_v1`. Replaying checkout or a paid receipt preserves the original selection. If an older client omits the mode, the server accepts an unambiguous history. While another implicit checkout for the same source awaits payment or a finished book, a second implicit checkout must wait or use an explicit selection. Ambiguous histories require an explicit book selection or a fresh series. For a historical source without a stored series root, its own order anchors the new branch.
 
 ## Verification
 

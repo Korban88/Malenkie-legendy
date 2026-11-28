@@ -246,6 +246,21 @@ def bind_untracked_order(db, order, payload):
         _, source = prepare_choice(db, inputs)
         return bind_series(order, source, source.Story.episode_number + 1 if source else 1)
     source = legacy_source(db, payload, order.child_id)
+    # Old keyboards could not authorize parallel branches. While a previous
+    # implicit selection still awaits payment or delivery, its successor has no
+    # finished canonical book to follow. A modern explicit choice is independent.
+    mode = 'continue' if source is not None else 'new'
+    unfinished = select(Order.id).where(
+        Order.id != order.id, Order.user_id == order.user_id, Order.child_id == order.child_id,
+        Order.status.in_(('created', 'paid')),
+        Order.meta['series_v1']['mode'].as_string() == mode,
+        Order.meta['questionnaire_v1']['story_mode'].as_string().is_(None),
+        ~select(Story.id).where(Story.order_id == Order.id, Story.status.in_(('ready', 'failed'))).exists(),
+    )
+    if source is not None:
+        unfinished = unfinished.where(Order.meta['series_v1']['parent_story_id'].as_integer() == source.Story.id)
+    if db.scalar(unfinished.limit(1)) is not None:
+        raise ValueError('Another legacy checkout is pending; choose a book explicitly or retry after it is ready')
     owned = family_books(payload['external_user_id'], payload.get('channel', 'telegram'), ready_only=False)
     owned = owned.where(Story.child_id == order.child_id)
     highest = db.scalar(owned.with_only_columns(func.max(Story.episode_number))) or 0
@@ -314,8 +329,6 @@ def generate_story(db: Session, payload: dict) -> Story:
         order_id = paid_order.id
         if payload.get('story_mode'):
             bind_series(paid_order, source, source.Story.episode_number + 1 if source else 1)
-        else:
-            bind_untracked_order(db, paid_order, payload)
 
     # Commit the paid receipt before expensive provider requests. Recheck ownership
     # after the transaction boundary while holding the paid-order lock.
