@@ -14,6 +14,10 @@ from .private_media import locate_media
 EXPECTED_IMAGES = 5
 
 
+class PersonalizedTextUnavailable(RuntimeError):
+    """A paid book has no acceptable personalized manuscript yet."""
+
+
 def require_illustration_prompts(prompts: object) -> None:
     if not isinstance(prompts, list) or len(prompts) != EXPECTED_IMAGES:
         raise ValueError("Five illustration prompts are required: one cover and four chapter scenes")

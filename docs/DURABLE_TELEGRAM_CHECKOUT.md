@@ -39,6 +39,16 @@ The invoice payload carries a version, an order ID and a random nonce. It contai
 
 Photos are represented by Telegram file_id only. Raw bytes/base64 are forbidden in the invoice request and are not stored in order metadata. The bot downloads the reference after receipt acceptance. No new privacy retention promise is made; the production deletion/retention workflow is a separate launch gate.
 
+## New books and continuations
+
+A Telegram invoice with `story_mode="new"` starts episode 1 with an empty story memory. An existing `child_id` reuses the child's profile. A name and age without a profile ID create a separate profile, including for siblings with matching names and ages.
+
+A continuation sends `story_mode="continue"` and the exact `source_story_id` selected from the buyer's library. The server checks the owner, child, payment, saved story text and available PDF before issuing the invoice. The questionnaire inherits the chosen book's settings and accepts explicit changes to preferences. Photos require a new file and consent. The source book supplies its saved episode number, ending, hook, recap and character memory to generation. Choosing an earlier book again can start another version of its next episode. Each version has its own library ID and can be selected independently.
+
+`POST /api/payments/telegram/library` accepts `include_profile=true` for the family picker. `POST /api/payments/telegram/library/{story_id}/profile` returns the selected book's title, episode, profile and reusable questionnaire fields. Missing historical purpose and illustration style appear as null. A new continuation invoice requires the family to supply those missing choices. A historical book without saved narrative text can still have a readable PDF and supply a child profile for a new series. Its `can_continue` flag is false.
+
+The invoice stores the root order ID, immediate parent story ID, episode number and a checksum of the parent's saved narrative in `Order.meta.series_v1`. Replaying checkout or a paid receipt preserves the original selection. If an older client omits the mode, the server accepts an unambiguous history. Ambiguous histories require an explicit book selection or a fresh series. For a historical source without a stored series root, its own order anchors the new branch.
+
 ## Verification
 
 - Real aiogram form handlers, authenticated ASGI routes, database sessions and PDF renderer, with synthetic payment/text/images.

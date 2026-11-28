@@ -4,12 +4,13 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
+from .schemas import StoryChoice
 
 Identifier = Annotated[str, StringConstraints(strict=True, min_length=1, max_length=128)]
 ShortText = Annotated[str, StringConstraints(strict=True, strip_whitespace=True, min_length=1, max_length=120)]
 
 
-class TelegramInvoiceCreate(BaseModel):
+class TelegramInvoiceCreate(StoryChoice):
     model_config = ConfigDict(extra='forbid')
 
     external_user_id: Identifier
@@ -35,7 +36,7 @@ class TelegramInvoiceCreate(BaseModel):
 
     @model_validator(mode='after')
     def complete_questionnaire(self):
-        if self.child_id is None and (not self.child_name or self.age is None):
+        if self.story_mode != 'continue' and self.child_id is None and (not self.child_name or self.age is None):
             raise ValueError('A new child requires a name and age')
         if self.photo_enabled and (not self.photo_consent or not self.photo_file_id):
             raise ValueError('Photo generation requires consent and a Telegram file reference')

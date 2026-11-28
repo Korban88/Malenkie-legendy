@@ -7,11 +7,12 @@ from sqlalchemy import desc, func, or_, select, text
 from sqlalchemy.orm import Session
 
 from ..config import get_settings
-from ..book_release import require_complete_images, require_complete_pdf
+from ..book_release import PersonalizedTextUnavailable, require_complete_images, require_complete_pdf
 from ..models import Child, Order, Story, User
 from ..money import Money
 from .image_service import generate_images
 from .pdf_service import generate_pdf
+from .story_lineage import bind_series, family_books, legacy_source, prepare_choice, resolved_parent, saved_series
 from .text_service import choose_style, generate_story_payload
 
 
@@ -30,6 +31,8 @@ def health_db(db: Session) -> list[str]:
 def get_or_create_user(db: Session, external_user_id: str, channel: str) -> User:
     user = db.scalar(select(User).where(User.external_id == external_user_id))
     if user:
+        if user.channel != channel:
+            raise ValueError('User does not belong to this channel')
         return user
     user = User(external_id=external_user_id, channel=channel)
     db.add(user)
@@ -47,13 +50,14 @@ def get_or_create_child(db: Session, payload: dict, user_id: int, *, existing_on
     else:
         if not payload.get('child_name') or not payload.get('age'):
             raise ValueError('child_name and age are required for new child')
-        existing_child = db.scalar(
-            select(Child).where(
-                Child.user_id == user_id,
-                Child.name == payload['child_name'],
-                Child.age == payload['age'],
-            )
-        )
+        existing_child = None
+        if payload.get('story_mode') != 'new' or existing_only:
+            matches = db.scalars(select(Child).where(
+                Child.user_id == user_id, Child.name == payload['child_name'], Child.age == payload['age'],
+            ).limit(2)).all()
+            if len(matches) > 1:
+                raise ValueError('Select a child profile for this order')
+            existing_child = matches[0] if matches else None
     if existing_only:
         # Render the paid snapshot without overwriting preferences saved by
         # a later questionnaire for the same child.
@@ -61,6 +65,9 @@ def get_or_create_child(db: Session, payload: dict, user_id: int, *, existing_on
             raise ValueError('Child not found for the paid order')
         return existing_child
     if existing_child:
+        if (payload.get('story_mode') == 'new' and payload.get('child_name') is not None
+                and payload['child_name'] != existing_child.name):
+            raise ValueError('Child identity does not match the selected profile')
         for field in ('favorite_animal', 'favorite_color', 'hobby', 'favorite_place'):
             val = payload.get(field)
             if val:
@@ -149,6 +156,15 @@ def _paid_questionnaire(order: Order, child: Child, payload: dict) -> dict:
                 'episode_number': None, 'photo_enabled': False}
     snapshot = {'version': 1, **{key: payload.get(key) if payload.get(key) is not None else value
                                  for key, value in defaults.items()}}
+    if payload.get('story_mode'):
+        snapshot['story_mode'] = payload['story_mode']
+        snapshot['parent_note'] = payload.get('parent_note')
+        if payload['story_mode'] == 'continue':
+            snapshot['source_story_id'] = payload['source_story_id']
+            # No later questionnaire may fill in preferences or a parent's note
+            # missing from the selected historical book.
+            for key in ('parent_note', 'favorite_animal', 'favorite_color', 'hobby', 'favorite_place'):
+                snapshot[key] = payload.get(key)
     order.meta = {**meta, 'questionnaire_v1': snapshot}
     return dict(snapshot)
 
@@ -222,6 +238,35 @@ def recover_next_paid_pdf(session_factory: Callable[[], Session]) -> bool:
         return True
 
 
+def bind_untracked_order(db, order, payload):
+    snapshot = (order.meta or {}).get('questionnaire_v1') or {}
+    if snapshot.get('story_mode'):
+        inputs = {**snapshot, 'external_user_id': payload['external_user_id'],
+                  'channel': payload.get('channel', 'telegram'), 'child_id': order.child_id}
+        _, source = prepare_choice(db, inputs)
+        return bind_series(order, source, source.Story.episode_number + 1 if source else 1)
+    source = legacy_source(db, payload, order.child_id)
+    owned = family_books(payload['external_user_id'], payload.get('channel', 'telegram'), ready_only=False)
+    owned = owned.where(Story.child_id == order.child_id)
+    highest = db.scalar(owned.with_only_columns(func.max(Story.episode_number))) or 0
+    episode = 1 if get_settings().force_episode_one else (payload.get('episode_number') or highest + 1)
+    if db.scalar(owned.with_only_columns(Story.id).where(Story.episode_number == episode)):
+        raise ValueError('Requested episode already exists; choose a source book')
+    return bind_series(order, source, episode)
+
+
+def _check_saved_choice(order, payload):
+    mode = payload.get('story_mode')
+    if mode is None and payload.get('source_story_id') is None:
+        return
+    series = saved_series(order)
+    snapshot = (getattr(order, 'meta', None) or {}).get('questionnaire_v1') or {}
+    expected_mode = series['mode'] if series else snapshot.get('story_mode')
+    expected_source = series.get('parent_story_id') if series else snapshot.get('source_story_id')
+    if not expected_mode or (mode, payload.get('source_story_id')) != (expected_mode, expected_source):
+        raise ValueError('Story selection cannot change after the order is saved')
+
+
 def generate_story(db: Session, payload: dict) -> Story:
     if payload.get('resume_pdf_only') and not payload.get('order_id'):
         raise ValueError('A saved paid order is required for PDF recovery')
@@ -234,58 +279,53 @@ def generate_story(db: Session, payload: dict) -> Story:
     charge_id = payload.get('telegram_payment_charge_id')
     if not order_id and not charge_id:
         raise ValueError('Paid order is required before story generation')
-    existing_payment = None
-    if not order_id:
-        existing_payment = db.scalar(
-            select(Order).where(
-                Order.provider == 'telegram_stars',
-                Order.provider_payment_id == charge_id,
-            )
+    if order_id:
+        paid_order = db.get(Order, order_id)
+        if not paid_order:
+            raise ValueError('Order must be paid before story generation')
+    else:
+        paid_order = db.scalar(select(Order).where(
+            Order.provider == 'telegram_stars', Order.provider_payment_id == charge_id,
+        ))
+    if paid_order is not None:
+        if paid_order.user_id != user.id or payload.get('child_id') not in (None, paid_order.child_id):
+            raise ValueError('Payment belongs to another user or child')
+        if paid_order.status != 'paid':
+            raise ValueError('Order must be paid before story generation')
+        if charge_id and paid_order.provider_payment_id != charge_id:
+            raise ValueError('Payment ID does not match order')
+        _check_saved_choice(paid_order, payload)
+        child = get_or_create_child(db, {**payload, 'child_id': paid_order.child_id}, user.id, existing_only=True)
+        order_id = paid_order.id
+    else:
+        payload, source = prepare_choice(db, payload)
+        child = get_or_create_child(db, payload, user.id)
+        photo_enabled = payload.get('photo_enabled', False)
+        money = Money(currency='XTR', minor_units=200 if photo_enabled else 150)
+        paid_order = Order(
+            user_id=user.id, child_id=child.id,
+            tariff='story_with_photo' if photo_enabled else 'story',
+            amount_rub=money.minor_units,  # Legacy XTR column.
+            provider='telegram_stars', status='paid', provider_payment_id=charge_id,
+            meta={'currency': 'XTR', 'money_v1': money.to_metadata()},
         )
-    child = get_or_create_child(
-        db, payload, user.id, existing_only=bool(order_id or existing_payment is not None),
-    )
-    if not order_id:
-        if existing_payment is not None:
-            if existing_payment.user_id != user.id or existing_payment.child_id != child.id:
-                raise ValueError('Payment belongs to another user or child')
-            if existing_payment.status != 'paid':
-                raise ValueError('Payment is not marked as paid')
-            order_id = existing_payment.id
+        db.add(paid_order)
+        db.flush()
+        order_id = paid_order.id
+        if payload.get('story_mode'):
+            bind_series(paid_order, source, source.Story.episode_number + 1 if source else 1)
         else:
-            photo_enabled = payload.get('photo_enabled', False)
-            money = Money(currency='XTR', minor_units=200 if photo_enabled else 150)
-            order = Order(
-                user_id=user.id,
-                child_id=child.id,
-                tariff='story_with_photo' if photo_enabled else 'story',
-                amount_rub=money.minor_units,  # XTR in legacy column; schema migration required
-                provider='telegram_stars',
-                status='paid',
-                provider_payment_id=charge_id,
-                meta={'currency': 'XTR', 'money_v1': money.to_metadata()},
-            )
-            db.add(order)
-            db.flush()
-            order_id = order.id
-
-    paid_order = db.get(Order, order_id)
-    if not paid_order or paid_order.status != 'paid':
-        raise ValueError('Order must be paid before story generation')
-    if paid_order.user_id != user.id or paid_order.child_id != child.id:
-        raise ValueError('Order does not belong to this user and child')
-    if charge_id and paid_order.provider_payment_id != charge_id:
-        raise ValueError('Payment ID does not match order')
+            bind_untracked_order(db, paid_order, payload)
 
     # Commit the paid receipt before expensive provider requests. Recheck ownership
     # after the transaction boundary while holding the paid-order lock.
     questionnaire = _paid_questionnaire(paid_order, child, payload)
     user_id, child_id = user.id, child.id
-    _checkpoint_paid_order(db, payload, order_id, user_id, child_id)
+    paid_order = _checkpoint_paid_order(db, payload, order_id, user_id, child_id)
 
     # A paid order is an idempotency key: never create a second story for it.
-    story_for_order = db.scalar(select(Story).where(Story.order_id == order_id)
-                                .execution_options(populate_existing=True))
+    order_story = select(Story).where(Story.order_id == order_id).execution_options(populate_existing=True)
+    story_for_order = db.scalar(order_story)
     if story_for_order is not None:
         if story_for_order.child_id != child_id:
             raise ValueError('Saved story does not belong to this paid child')
@@ -293,25 +333,18 @@ def generate_story(db: Session, payload: dict) -> Story:
     if payload.get('resume_pdf_only'):
         raise ValueError('Saved PDF inputs are unavailable')
 
-    max_episode = db.scalar(select(func.max(Story.episode_number)).where(Story.child_id == child.id)) or 0
-    if get_settings().force_episode_one:
-        episode_number = 1
-    else:
-        episode_number = questionnaire.get('episode_number') or (max_episode + 1)
-
-    existing = db.scalar(select(Story).where(Story.child_id == child.id, Story.episode_number == episode_number))
-    if existing:
-        # Never use another paid order's story as the result of a new payment.
-        raise ValueError('Requested episode already exists; resolve continuation or refund this order')
-
-    latest_story = db.scalar(
-        select(Story)
-        .where(Story.child_id == child.id, Story.status == 'ready')
-        .order_by(desc(Story.episode_number))
-        .limit(1)
-    )
-    previous_memory = latest_story.memory if latest_story else {}
-    previous_recap = latest_story.recap if latest_story else []
+    series = saved_series(paid_order)
+    if series is None:
+        # Historical receipts acquire a single source on their first recovery.
+        series = bind_untracked_order(db, paid_order, {**payload, 'episode_number': questionnaire['episode_number']})
+        _checkpoint_paid_order(db, payload, order_id, user_id, child_id)
+        concurrent = db.scalar(order_story)
+        if concurrent is not None:
+            if concurrent.child_id != child_id:
+                raise ValueError('Saved story does not belong to this paid child')
+            return _finish_paid_pdf(db, concurrent, questionnaire)
+    episode_number = series['episode_number']
+    parent = resolved_parent(db, payload, child_id, series)
 
     style = choose_style(questionnaire['age'], questionnaire['style'])
     image_style = questionnaire['image_style']
@@ -333,11 +366,15 @@ def generate_story(db: Session, payload: dict) -> Story:
                 'child_name': questionnaire['child_name'],
                 'age': questionnaire['age'],
                 'gender': questionnaire['gender'],
-                'style': style,
+                'style': questionnaire['style'],
                 'episode_number': episode_number,
                 'parent_note': questionnaire['parent_note'],
-                'previous_memory': previous_memory,
-                'previous_recap': previous_recap,
+                'story_mode': series['mode'],
+                'require_personalized_text': True,
+                'previous_story': ({'title': parent.title or '', 'story_text': parent.story_text,
+                                    'next_hook': parent.next_hook or ''} if parent else None),
+                'previous_memory': (parent.memory or {}) if parent else {},
+                'previous_recap': (parent.recap or []) if parent else [],
                 'image_style': image_style,
                 'purpose': purpose,
                 'favorite_animal': questionnaire['favorite_animal'],
@@ -374,6 +411,11 @@ def generate_story(db: Session, payload: dict) -> Story:
         story.next_hook = text_payload.get('next_hook')
         story.images_urls = images_urls
         story.status = 'pdf_pending'
+    except PersonalizedTextUnavailable:
+        # The durable receipt and its source predate this transaction. A new
+        # paid-event replay can retry text without a failed story blocking it.
+        db.rollback()
+        raise
     except Exception as exc:
         story.status = 'failed'
         story.error_message = str(exc)

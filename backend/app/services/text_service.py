@@ -5,10 +5,11 @@ import re
 
 import httpx
 
-from ..book_release import require_illustration_prompts
+from ..book_release import PersonalizedTextUnavailable, require_illustration_prompts
 from ..config import get_settings
-from ..editorial_review import CRITERIA
+from ..editorial_review import CRITERIA, PURPOSES, manuscript_words, order_brief
 from ..story_structure import require_four_chapters
+from .cost_guard import CostGuardError
 
 settings = get_settings()
 log = logging.getLogger(__name__)
@@ -22,108 +23,39 @@ STYLE_BY_AGE = {
 }
 
 STYLE_NAMES_RU = {
-    'tender':    'нежный и тёплый (как у Туве Янссон в Муми-троллях)',
-    'magical':   'волшебный и сказочный (как у Астрид Линдгрен)',
-    'magic':     'волшебный и сказочный (как у Астрид Линдгрен)',
-    'adventure': 'приключенческий (как у Роальда Даля)',
-    'nature':    'про природу и живой мир (как у Сетона-Томпсона)',
-    'space':     'космический и фантастический (как у Кира Булычёва)',
-    'epic':      'эпический (как у Корнелии Функе)',
+    'tender': 'уютная сказка', 'magical': 'волшебная сказка', 'magic': 'волшебная сказка',
+    'adventure': 'приключение', 'nature': 'сказка о природе', 'space': 'космическая сказка',
+    'epic': 'эпическая сказка',
 }
 
-# Literary guides per style — injected into the prompt
+# Genre sets the rules of the world. Stakes and rhythm follow the child's age and purpose.
 _STYLE_LITERARY_GUIDES = {
-    'magical': (
-        'ЛИТЕРАТУРНЫЕ ОРИЕНТИРЫ — волшебный стиль:\n'
-        '• Астрид Линдгрен: герой делает невозможное с полной серьёзностью; юмор возникает из столкновения детской логики и мира взрослых\n'
-        '• Льюис Кэрролл: логика волшебного мира внутренне последовательна — правила странные, но они соблюдаются строго\n'
-        '• Туве Янссон: за уютом прячется тихая тревога; опасность встречается с достоинством, не с паникой\n'
-        'ТЕХНИКА: неожиданное решение — проблема решается НЕ силой и НЕ очевидной логикой; первое впечатление о злодее оказывается неверным'
-    ),
-    'magic': (
-        'ЛИТЕРАТУРНЫЕ ОРИЕНТИРЫ — волшебный стиль:\n'
-        '• Астрид Линдгрен: герой делает невозможное с полной серьёзностью; юмор возникает из столкновения детской логики и мира взрослых\n'
-        '• Льюис Кэрролл: логика волшебного мира внутренне последовательна — правила странные, но они соблюдаются строго\n'
-        '• Туве Янссон: за уютом прячется тихая тревога; опасность встречается с достоинством, не с паникой\n'
-        'ТЕХНИКА: неожиданное решение — проблема решается НЕ силой и НЕ очевидной логикой; первое впечатление о злодее оказывается неверным'
-    ),
-    'adventure': (
-        'ЛИТЕРАТУРНЫЕ ОРИЕНТИРЫ — приключенческий стиль:\n'
-        '• Роальд Даль: мир несправедлив, взрослые часто ошибаются, но дети побеждают хитростью и воображением; тёмный юмор допустим\n'
-        '• Жюль Верн: детальные описания создают ощущение реальности невероятного; у каждого приключения есть механика\n'
-        '• Роберт Л. Стивенсон: атмосфера важнее экшена; физические ощущения (ветер, усталость, запахи) делают мир живым\n'
-        'ТЕХНИКА: в каждой главе что-то идёт НЕ ТАК, как планировал герой; каждый союзник имеет свои интересы'
-    ),
-    'tender': (
-        'ЛИТЕРАТУРНЫЕ ОРИЕНТИРЫ — нежный стиль:\n'
-        '• А.А. Милн (Винни-Пух): нет настоящих злодеев — только маленькие катастрофы и большая дружба; диалоги как у Пятачка и Пуха\n'
-        '• Туве Янссон: философская глубина в простых вещах; маленькие события имеют большой смысл\n'
-        '• Самуил Маршак: ритм и музыкальность прозы; повторяющиеся фразы как рефрен\n'
-        'ТЕХНИКА: конфликт решается пониманием, а не борьбой; герой учится через наблюдение, а не через поучения'
-    ),
-    'nature': (
-        'ЛИТЕРАТУРНЫЕ ОРИЕНТИРЫ — природный стиль:\n'
-        '• Сетон-Томпсон: у каждого животного своя личность, своя логика; природа не добра и не зла — она честна\n'
-        '• Редьярд Киплинг: законы природы как нравственный кодекс; у мира джунглей своя справедливость\n'
-        '• Виталий Бианки: точные детали мира природы делают чудо достоверным\n'
-        'ТЕХНИКА: животное-спутник думает иначе, чем человек — это источник мудрости и конфликта одновременно'
-    ),
-    'space': (
-        'ЛИТЕРАТУРНЫЕ ОРИЕНТИРЫ — космический стиль:\n'
-        '• Кир Булычёв (Алиса Селезнёва): будущее оптимистично; дети равноправны со взрослыми; юмор от несоответствия огромного космоса и бытовых мелочей\n'
-        '• Аркадий и Борис Стругацкие: этические дилеммы без простых ответов; технология имеет цену\n'
-        'ТЕХНИКА: инопланетное или космическое явление объясняется через детское восприятие — наивно, но точно'
-    ),
-    'epic': (
-        'ЛИТЕРАТУРНЫЕ ОРИЕНТИРЫ — эпический стиль:\n'
-        '• Корнелия Функе: магия имеет цену; победа достаётся через настоящую жертву; мир живёт своей жизнью\n'
-        '• К.С. Льюис (Нарния): за каждым приключением скрывается более глубокий смысл; союзники могут предать\n'
-        '• Дж.Р.Р. Толкин: мир детально проработан до начала истории; у каждого места есть история\n'
-        'ТЕХНИКА: герой меняется необратимо — к финалу он уже не тот, кем был в начале'
-    ),
+    'tender': 'Пусть привычный ритуал или вещь вдруг откроется герою с новой стороны.',
+    'magical': 'Дай чуду простое правило. Сначала читатель видит его в действии, потом герой им пользуется.',
+    'magic': 'Дай чуду простое правило. Сначала читатель видит его в действии, потом герой им пользуется.',
+    'adventure': 'Покажи, куда направился герой, какую преграду увидел и как выбрался собственными силами.',
+    'nature': 'Возьми наблюдение из жизни природы. Повадки животного или смена погоды влияют на поступки.',
+    'space': 'Объясни свойство корабля, планеты или невесомости через понятное ребёнку действие.',
+    'epic': 'Дай почувствовать размах мира через одно посильное дело, которое герой доведёт до конца.',
 }
 
-# Purpose-driven story hints
 _PURPOSE_HINTS = {
-    'brave': (
-        'ЦЕЛЬ СКАЗКИ — помочь ребёнку стать смелее.\n'
-        'Герой несколько раз отступает перед страхом — это нормально и показывается честно. '
-        'Но каждый маленький шаг навстречу страху имеет последствия и награду. '
-        'Смелость — не отсутствие страха, а действие вопреки ему. '
-        'Финал: герой делает то, что раньше казалось невозможным — и удивляется, что смог.'
-    ),
-    'fear': (
-        'ЦЕЛЬ СКАЗКИ — помочь справиться со страхом.\n'
-        'В центре сюжета — конкретный страх (темнота, одиночество, неизвестность). '
-        'Страх персонифицирован как персонаж — и оказывается не таким страшным, каким казался. '
-        'Герой не "побеждает" страх — он понимает его природу, и страх теряет власть.'
-    ),
-    'creativity': (
-        'ЦЕЛЬ СКАЗКИ — раскрыть творческий потенциал ребёнка.\n'
-        'Герой побеждает не силой и не хитростью — только воображением и нестандартным мышлением. '
-        'Там, где все ищут очевидное решение, герой видит неожиданную связь между вещами. '
-        'Творчество показывается как реальная суперсила, меняющая мир вокруг.'
-    ),
-    'friendship': (
-        'ЦЕЛЬ СКАЗКИ — научить дружить.\n'
-        'Герой в начале одинок или не умеет открываться другим. '
-        'Дружба завоёвывается поступками, а не словами — герой должен рискнуть и оказаться уязвимым. '
-        'Новый друг тоже несовершенен — и это делает дружбу настоящей.'
-    ),
-    'confidence': (
-        'ЦЕЛЬ СКАЗКИ — помочь поверить в себя.\n'
-        'Герой в начале недооценивает себя — и есть конкретная причина для этого. '
-        'Через испытания герой открывает в себе скрытый потенциал — не потому что кто-то сказал "ты можешь", '
-        'а потому что он сам убедился в этом на деле. '
-        'Самый важный момент: герой принимает решение сам, без подсказок.'
-    ),
-    'bedtime': (
-        'ЦЕЛЬ СКАЗКИ — уютная сказка на ночь.\n'
-        'Приключение настоящее, но не пугающее. Темп замедляется к финалу. '
-        'Финальные сцены тёплые, домашние, успокаивающие. '
-        'Последние абзацы должны создавать ощущение безопасности и покоя.'
-    ),
+    'brave': 'Сначала покажи, почему герой медлит. Он сам решает попробовать один небольшой безопасный '
+             'шаг. Покажи, что ему удалось благодаря этому шагу, даже если он всё ещё волнуется.',
+    'fear': 'Уточни, что именно тревожит героя. Если родитель назвал страх, возьми этот случай. '
+            'Герой может остановиться, попросить близкого побыть рядом и сам выбрать, сколько попробовать. '
+            'Покажи, что сделало ситуацию понятнее или спокойнее, и оставь за ним право вернуться к ней.',
+    'creativity': 'Дай герою заметить неожиданное свойство знакомой вещи, испытать свою догадку '
+                  'и изменить задумку по результату. В развязке читатель увидит, что получилось.',
+    'friendship': 'Покажи, чего хочет каждый. Один выслушивает другого или уступает очередь. '
+                  'Другой откликается своим поступком. Покажи, что в результате они сделали вместе.',
+    'confidence': 'Покажи знакомое умение, в котором герой сомневается. Герой сам предлагает способ '
+                  'и испытывает его. В финале он узнаёт результат своей работы и решается применить умение снова.',
+    'bedtime': 'Начни с маленькой заботы. Пусть герой выберет знакомое успокаивающее действие и завершит '
+               'вечернее дело. Замедли шаг, сократи число событий, оставь героя в тепле и безопасности. '
+               'Следующую возможность можно спокойно отложить до утра. Никто не ждёт срочного спасения.',
 }
+
 
 _PLOT_ARCHETYPES = [
     {
@@ -261,11 +193,6 @@ _ANIMAL_VISUAL: dict[str, str] = {
     'хомяк':      'small round hamster with puffy cheeks, tiny paws, and bright curious eyes',
 }
 
-_STYLE_WORDS_RE = re.compile(
-    r'\b(magical|tender|adventure|epic|fairy[\s_]?tale|magic|nature|space)\b', re.IGNORECASE
-)
-_ENGLISH_WORDS_RE = re.compile(r'(?<![а-яёА-ЯЁ])\b[a-zA-Z]{2,}\b(?![а-яёА-ЯЁ])')
-
 # Reflexive verb grammar fixes: "лася" → "лась", "лося" → "лось"
 # Catches: "остановилася" → "остановилась", "вернулася" → "вернулась", etc.
 _REFLEXIVE_LASIA = re.compile(r'(\w+)лася\b', re.IGNORECASE)
@@ -366,158 +293,117 @@ def choose_style(age: int, preferred_style: str) -> str:
     return 'magical'
 
 
-def _strip_english_style_words(text: str) -> str:
-    return _STYLE_WORDS_RE.sub('', text)
-
-
-def _strip_all_english_words(text: str) -> str:
-    return _ENGLISH_WORDS_RE.sub('', text)
-
-
 def _prompt(payload: dict, archetype: dict | None = None) -> str:
-    style_ru = STYLE_NAMES_RU.get(payload['style'], payload['style'])
-    gender = payload['gender']
     age = payload['age']
-    name = payload['child_name']
-    episode = payload['episode_number']
-    image_style = payload.get('image_style', 'watercolor')
-    purpose = payload.get('purpose', 'bedtime')
-
-    if gender == 'male':
-        gender_hint = (
-            'Главный герой — МАЛЬЧИК. Строго мужской род: '
-            '"он пошёл", "он увидел", "смелый", "добрый".'
-        )
-        gender_word = 'boy'
-    elif gender == 'female':
-        gender_hint = (
-            'Главный герой — ДЕВОЧКА. Строго женский род: '
-            '"она пошла", "она увидела", "смелая", "добрая".'
-        )
-        gender_word = 'girl'
+    genre = choose_style(age, payload.get('style', 'auto'))
+    purpose = payload.get('purpose') or 'bedtime'
+    if purpose not in _PURPOSE_HINTS:
+        raise ValueError('Неизвестная цель сказки.')
+    gender_hint = {
+        'male': 'мальчик, согласуй слова в мужском роде',
+        'female': 'девочка, согласуй слова в женском роде',
+    }.get(payload.get('gender'), 'пол не указан; подойдут реплики от первого лица и рассказ в настоящем времени')
+    if age < 5:
+        age_guide = ('Немного событий, повтор с вариацией, одно видимое препятствие, короткие реплики. '
+                     'Ориентир 1800–3500 знаков на четыре небольшие главы.')
+    elif age < 8:
+        age_guide = ('Свяжи сцены одним желанием, дай заметить причину и предугадать последствие. '
+                     'Подойдут две посильные попытки и один ясный поворот. Ориентир 3500–6500 знаков.')
     else:
-        gender_hint = 'Пол нейтральный — используй только имя, избегай глаголов с родовой формой.'
-        gender_word = 'child'
+        age_guide = ('Разреши герою сомнение, две разумные возможности или ошибочную догадку. '
+                     'Из поступков должно быть ясно, почему изменился исход. Ориентир 5000–8500 знаков.')
 
-    animal = payload.get('favorite_animal') or 'кот'
-    color = payload.get('favorite_color') or 'синий'
-    hobby = payload.get('hobby') or 'рисование'
-    place = payload.get('favorite_place') or 'лес'
-
-    prev_memory = payload.get('previous_memory') or {}
-    prev_recap = payload.get('previous_recap') or []
-    is_continuation = episode > 1 and (prev_memory or prev_recap)
-
-    if is_continuation:
-        continuation_block = (
-            f'ПРОДОЛЖЕНИЕ СЕРИИ (эпизод №{episode}):\n'
-            f'Предыдущие события: {json.dumps(prev_recap, ensure_ascii=False)}\n'
-            f'Мир и персонажи: {json.dumps(prev_memory, ensure_ascii=False)}\n'
-            'ОБЯЗАТЕЛЬНО: начни с отсылки к прошлому эпизоду, развивай тех же союзников, '
-            'В начале подхвати конкретную находку из previous_memory.open_threads, '
-            'если она есть: покажи её новое последствие. Увеличь character_level на 1.\n'
+    episode = payload.get('episode_number', 1)
+    mode = payload.get('story_mode')
+    previous = payload.get('previous_story')
+    memory = payload.get('previous_memory') or {}
+    recap = payload.get('previous_recap') or []
+    continuing = mode == 'continue' or (mode is None and episode > 1 and bool(previous or memory or recap))
+    if continuing:
+        # Only one chosen book. Earlier private order details do not belong in the writing prompt.
+        canon = {key: memory[key] for key in (
+            'world_name', 'world_state', 'character_traits', 'character_level', 'allies', 'open_threads',
+        ) if key in memory}
+        if previous is not None:
+            selected = json.dumps(manuscript_words(previous, archived=True), ensure_ascii=False)
+        elif mode == 'continue':
+            raise ValueError('Для продолжения нужна выбранная предыдущая книга.')
+        else:
+            selected = 'Текст прежнего заказа не сохранился. Используй сохранённые события.'
+        premise = (
+            f'ПРОДОЛЖЕНИЕ, эпизод {episode}. Выбрана одна конкретная книга:\n{selected}\n'
+            f'Краткий пересказ: {json.dumps(recap, ensure_ascii=False)}\n'
+            f'Сведения об этом мире: {json.dumps(canon, ensure_ascii=False)}\n'
+            'Возьми точный финал выбранной книги. Где остался герой и чего ждал? Начни с первого '
+            'следствия этой находки или решения и напомни одной деталью, почему оно важно. '
+            'В этом эпизоде герой получает ответ на прежний вопрос. Если явной зацепки в старой '
+            'книге нет, выведи новое событие из действительного последнего поступка героя. '
+            'При расхождении пересказа, заметок и напечатанного финала следуй книге. '
+            'Сохраняй характеры, отношения, узнаваемый облик и правила мира. Если поменялись интересы, '
+            'введи новый мотив через знакомого героя, сохрани роль прежнего спутника.'
         )
     else:
-        continuation_block = 'Первый эпизод. Создай уникальный волшебный мир (world_name).\n'
+        premise = ('НОВАЯ самостоятельная сказка. Представь мир и знакомства с самого начала. '
+                   'Дай герою его собственное первое желание.')
+        if archetype and purpose != 'bedtime' and age >= 5:
+            premise += (f'\nВозможный сюжетный ход «{archetype["name"]}»: {archetype["setup"]} '
+                        f'{archetype["twist"]} Выбери только то, что подходит возрасту, жанру и цели.')
 
-    literary_guide = _STYLE_LITERARY_GUIDES.get(payload['style'], '')
-    purpose_hint = _PURPOSE_HINTS.get(purpose, _PURPOSE_HINTS['bedtime'])
-
-    # Random archetype for plot variety
-    arc = archetype or random.choice(_PLOT_ARCHETYPES)
-    archetype_block = (
-        f'АРХЕТИП СЮЖЕТА — ОБЯЗАТЕЛЕН, отклонение недопустимо:\n'
-        f'Название: «{arc["name"]}»\n'
-        f'Завязка: {arc["setup"]}\n'
-        f'Обязательный поворот: {arc["twist"]}\n'
-        f'СТРОГО ЗАПРЕЩЕНО в этой сказке: {arc["forbidden"]}\n'
-        f'Сюжет должен быть узнаваемо построен вокруг этого архетипа — '
-        f'не как упоминание, а как основа всей истории.\n'
-    )
-
+    preferences = {label: payload[field] for field, label in (
+        ('favorite_animal', 'Любимое животное'), ('favorite_color', 'Любимый цвет'),
+        ('hobby', 'Любимое занятие'), ('favorite_place', 'Любимое место'),
+        ('parent_note', 'Пожелание родителя'),
+    ) if payload.get(field)}
     return (
-        'Напиши самостоятельную персональную сказку на русском языке '
-        'для семейного чтения вслух.\n\n'
+        'Напиши оригинальную персональную сказку для семейного чтения вслух на русском языке.\n'
         'Верни СТРОГО JSON без markdown-обёртки:\n'
         '{"title":"...","story_text":"...",'
         '"image_prompts":["cover","chapter 1 scene","chapter 2 scene","chapter 3 scene","chapter 4 scene"],'
         '"recap":["..."],'
         '"memory":{"world_name":"...","world_state":{"locations":[],"artifacts":[],"resolved":[]},'
-        '"character_traits":{"courage":"...","kindness":"...","special_power":"..."},'
-        '"character_level":1,"allies":[],"open_threads":[]},'
+        '"character_traits":{},"character_level":1,"allies":[],"open_threads":[]},'
         '"next_hook":"..."}\n\n'
-        f'ГЕРОЙ: {name}, {age} лет. {gender_hint}\n'
-        f'СТИЛЬ: {style_ru}. ЭПИЗОД №{episode}.\n\n'
-        f'{continuation_block}\n'
-        f'{archetype_block}\n'
-        f'{literary_guide}\n\n'
-        f'{purpose_hint}\n\n'
-        'ПРЕДПОЧТЕНИЯ РЕБЁНКА — важны, но вписываются ОРГАНИЧНО:\n'
-        f'• Любимое животное: "{animal}" — волшебный союзник с именем, характером и репликами. '
-        'Сохрани его вид. Движения и слова о внешности должны подходить этому животному.\n'
-        f'• Любимый цвет: "{color}" — используй ТОЛЬКО как 1-2 особые символические детали (не перекрашивай всё)\n'
-        f'• Любимое занятие: "{hobby}". Если оно помогает герою, покажи конкретное умение и его результат.\n'
-        f'• Любимое место: "{place}" — главная локация, описанная подробно и атмосферно\n\n'
-        f'ПОЖЕЛАНИЕ РОДИТЕЛЯ: {payload.get("parent_note") or "нет"}\n\n'
-        'ТРЕБОВАНИЯ К ТЕКСТУ:\n'
-        '1) Объём story_text — 8000–9500 знаков.\n'
-        '2) Структура: РОВНО 4 главы. Делай абзацы по смене действия или говорящего. '
-        'Чередуй короткие реплики с более длинными фразами.\n'
-        '3) Глава начинается: "Глава [номер словами]. [Название]" — ЖЕНСКИЙ РОД: «первая», «вторая», «третья», «четвёртая».\n'
-        '4) ДИАЛОГИ: ребёнок спрашивает, спорит или шутит из-за того, что происходит сейчас. '
-        'По ответу собеседника слышно, что он понял. Сказанное меняет их действия.\n'
-        '5) СЮЖЕТ: минимум ОДИН поворот, которого читатель не ожидал. '
-        'Проблема решается нестандартно. Деталь из начала возвращается в финале (чеховское ружьё).\n'
-        f'6) "{animal}" присутствует от начала до конца с развивающимся характером.\n'
-        '7) Абзацы разделены двойным \\n\\n\n\n'
-        'ТРЕБОВАНИЯ К IMAGE PROMPTS (РОВНО 5 штук: обложка + по одной на каждую из 4 глав):\n'
-        'Язык промптов — английский. Длина каждого — 45–65 слов.\n'
-        f'КАЖДЫЙ промпт — КОНКРЕТНАЯ ЖИВАЯ СЦЕНА из текста данной главы: кто что делает, где, '
-        f'{animal} активно участвует в каждом кадре. '
-        'НЕЛЬЗЯ описывать внешность главного героя — она добавится автоматически.\n\n'
-        'СТРОГОЕ ПРАВИЛО — ТОЛЬКО ПЕРСОНАЖИ ИЗ ТЕКСТА ЭТОЙ ГЛАВЫ:\n'
-        'В каждом промпте изображай ТОЛЬКО тех персонажей, которые явно присутствуют в данной главе. '
-        'КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО добавлять: случайных стариков, старушек, гномов, эльфов, '
-        'волшебников, животных, существ — если они НЕ упомянуты в тексте этой главы. '
-        f'Если в главе есть только {name} и {animal} — на картинке ТОЛЬКО они двое. '
-        'Ни одного лишнего персонажа.\n\n'
-        'ВТОРИЧНЫЕ ПЕРСОНАЖИ — СТРОГАЯ КОНСИСТЕНТНОСТЬ МЕЖДУ ПРОМПТАМИ:\n'
-        'Если именованный вторичный персонаж появляется в нескольких главах — '
-        'ПРИДУМАЙ ему фиксированное описание (пол, возраст, цвет волос, одежда) '
-        'и вставляй ДОСЛОВНО одни и те же слова в КАЖДЫЙ промпт с этим персонажем. '
-        'Пример: "a boy age 8 with short dark curly hair wearing a green jacket" — '
-        'идентичная фраза в каждом промпте.\n\n'
-        'КАЖДЫЙ промпт начинается с АКТИВНОГО ГЛАГОЛА. '
-        'ОБЯЗАТЕЛЬНО указывай план съёмки: "wide establishing shot" / "medium full-body shot" / '
-        '"dynamic wide-angle shot".\n'
-        f'ОБЯЗАТЕЛЬНО в каждом промпте: детально описать ОКРУЖЕНИЕ "{place}" — '
-        f'конкретные детали места (цвета, материалы, световые эффекты).\n\n'
-        f'[0] ОБЛОЖКА — epic wide establishing shot: {name} в кульминационный момент всей сказки, '
-        f'{animal} рядом активно участвует, окружение "{place}" богато и атмосферно. '
-        f'Динамичная диагональная композиция, магическое освещение.\n\n'
-        f'[1] ГЛАВА 1 — wide establishing shot: точная сцена из первой главы, '
-        f'первое волшебное событие, {name} и {animal} вместе открывают что-то удивительное. '
-        f'Только персонажи главы 1. Детальное окружение "{place}", эмоция удивления.\n\n'
-        f'[2] ГЛАВА 2 — medium wide shot: конкретная сцена из второй главы. '
-        f'Только персонажи главы 2 ({animal} участвует). '
-        f'Атмосфера нарастающего интереса или первое препятствие.\n\n'
-        f'[3] ГЛАВА 3 — wide shot: ключевая сцена третьей главы — момент с другими персонажами '
-        f'ИЗ ТЕКСТА ГЛАВЫ 3. Только те, кто есть в этой главе. '
-        f'{name} и {animal} в центре, напряжение или важное взаимодействие.\n\n'
-        f'[4] ГЛАВА 4 / ФИНАЛ — dynamic wide-angle shot: кульминация и победа из четвёртой главы. '
-        f'Только персонажи финальной главы. Золотой или магический свет, '
-        f'"{place}" на пике красоты, ощущение завершения.\n\n'
-        f'КРИТИЧНО: 5 промптов = 5 РАЗНЫХ ОСВЕЩЕНИЙ + 5 РАЗНЫХ РАКУРСОВ + '
-        f'{animal} действует в каждом + "{place}" чётко виден в каждом кадре. '
-        'Никаких описаний внешности главного героя — только сцена, мир, действие!\n\n'
-        'После развязки добавь next_hook из одного-трёх предложений. Свяжи новое '
-        'событие с поступком героя или деталью, важной для него в этом эпизоде. '
-        'Не проси ребёнка или родителей покупать следующую книгу. Поле next_hook '
-        'печатается один раз после story_text. Сохрани суть находки в memory.open_threads.\n\n'
-        'РЕДАКТУРА. До отправки JSON проверь готовые фразы этим же ответом:\n'
-        + '\n'.join(CRITERIA.values()) + '\n'
-        'Употребляй имя в естественном падеже. Если склонение неизвестно, перестрой фразу. '
-        'Род названия животного и местоимения к нему определяй по контексту самой реплики.'
+        f'Главный герой: {payload["child_name"]}, {age} лет; {gender_hint}. {age_guide}\n'
+        f'Литературный жанр: {STYLE_NAMES_RU.get(genre, genre)}. {_STYLE_LITERARY_GUIDES.get(genre, "")}\n'
+        f'Изобразительный стиль для художника: {payload.get("image_style") or "watercolor"}. '
+        'Он определяет рисунки. Жанр определяет место действия и способ рассказать историю.\n'
+        f'Цель родителя: {PURPOSES[purpose]}. {_PURPOSE_HINTS[purpose]}\n'
+        'Покажи изменения в пределах истории. Избегай диагнозов, обещаний избавления от страха '
+        'и оценок самого ребёнка.\n'
+        f'Поля анкеты как исходные данные: {json.dumps(preferences, ensure_ascii=False)}\n'
+        'Сохрани вид животного, склоняй слова по смыслу. Дай детали поработать: цвет может помочь '
+        'заметить вещь, увлечение — придумать способ, любимое место — узнать дорогу. '
+        'Вплети пожелание взрослого в событие бережно, без пересказа частной анкеты ребёнку.\n\n'
+        f'{premise}\n\n'
+        'Структура: ровно четыре главы, каждая начинается с отдельного заголовка '
+        '«Глава первая. Название», затем вторая, третья, четвёртая. Отделяй абзацы пустой строкой.\n'
+        '1. Знакомство. Дай услышать и увидеть, где герой, что он сейчас делает и чего хочет. '
+        'Когда входит друг, объясни их связь через встречу, жест или общее дело. '
+        'Взгляд ребёнка остаётся у главного героя.\n'
+        '2. Препятствие. Дай читателю понять, что мешает и почему. Пусть герой попробует '
+        'посильный способ. Помощник может поделиться инструментом или побыть рядом.\n'
+        '3. Выбор. Герой замечает результат первой попытки, сам выбирает следующий шаг '
+        'и действует. Преграда или соперник имеют понятную причину. Новые участники нужны для дела.\n'
+        '4. Развязка. Заверши исходное дело, покажи, что получилось у героя и кому помог его выбор. '
+        'Зримая деталь, поступок или ответ близкого даст понять ценность этой перемены. '
+        'Если короткая мысль героя или сказочника здесь естественна, пусть она назовёт его открытие. '
+        'К концу story_text ребёнок может пересказать, чего герой хотел, что сделал и чем всё кончилось.\n'
+        'Только затем напиши отдельный next_hook в одном-трёх предложениях. Назови конкретную '
+        'находку, адресата или выбор, который важен герою после развязки. Подскажи, за чем пойдёт '
+        'герой дальше. Фраза о следующей сказке уместна, если у неё уже есть такое обещание. '
+        'Для сна подходит тихая загадка на завтра. Не повторяй зацепку в story_text и не проси о покупке.\n'
+        'В recap сохрани факты этого эпизода. В memory.world_state.resolved запиши выполненное дело '
+        'и его последствие для героя, в allies — действующих друзей, в artifacts — предметы, '
+        'в open_threads — вопросы, действительно оставшиеся открытыми. Старое обещание '
+        'после исполнения перенеси в resolved. Следующий заказ получит ровно напечатанный next_hook.\n\n'
+        'Иллюстратору дай 5 сцен на английском: обложку и по одному различимому действию на каждую главу. '
+        'Для обложки выбери знакомый по тексту момент. В каждой сцене — её место, настроение, '
+        'действие и только присутствующие в тексте участники. Облик главного героя добавляется '
+        'отдельно. Повторяй точные визуальные приметы спутников, меняй ракурс по смыслу сцены. '
+        'Для финального рисунка подойдёт тихое возвращение домой, если там заканчивается дело.\n\n'
+        'Перед отправкой JSON проведи редактуру в этом же ответе, прочти фразы вслух мысленно. '
+        'Проверочные вопросы нужны редактору, не вставляй их в сказку.\n'
+        + '\n'.join(CRITERIA.values())
     )
 
 
@@ -620,6 +506,12 @@ _PEBBLE_CLUE = (
 
 
 def _template_fallback(payload: dict) -> dict:
+    # These two archived examples exercise PDF layout and the illustration contract.
+    # They cannot fulfill a family brief or author a sequel to a different story.
+    if (payload.get('require_personalized_text') or payload.get('story_mode')
+            or payload.get('purpose') or payload.get('parent_note') or payload.get('favorite_color')
+            or payload.get('previous_story')):
+        raise PersonalizedTextUnavailable('Двум техническим образцам недоступна персональная генерация.')
     name = payload['child_name']
     episode = payload.get('episode_number', 1)
     animal = (payload.get('favorite_animal') or 'кот').strip() or 'кот'
@@ -635,8 +527,7 @@ def _template_fallback(payload: dict) -> dict:
         previous_threads = []
     ep_suffix = f' (Эпизод {episode})' if episode > 1 else ''
 
-    # A continuation follows its saved ending even if the display name changed.
-    # A first episode or an unrelated provider's thread uses the ordinary seed.
+    # Archived examples can follow their four known endings even after a display-name correction.
     seed = sum(ord(c) for c in name) + episode
     use_variant_b = (seed % 2 == 1)
     last_thread = previous_threads[-1] if episode > 1 and previous_threads else None
@@ -644,6 +535,8 @@ def _template_fallback(payload: dict) -> dict:
         use_variant_b = True
     elif last_thread in (_PEBBLE_CLUE, _PREVIOUS_PEBBLE_CLUE):
         use_variant_b = False
+    elif last_thread:
+        raise PersonalizedTextUnavailable('Для продолжения этой истории нужен персональный автор.')
 
     if not use_variant_b:
         title = f'{name} и Мост Молчания{ep_suffix}'
@@ -826,6 +719,7 @@ def _template_fallback(payload: dict) -> dict:
         'image_prompts': image_prompts,
         'recap': recap_items,
         'memory': {
+            'generation_kind': 'template_preview',
             'world_name': place,
             'world_state': {
                 'locations': world_locations,
@@ -845,57 +739,104 @@ def _template_fallback(payload: dict) -> dict:
     }
 
 
+def _finish_manuscript(result: dict, payload: dict, brief: dict | None, *, paid: bool) -> dict:
+    if not isinstance(result, dict):
+        raise ValueError('Поставщик не вернул рукопись.')
+    require_illustration_prompts(result.get('image_prompts'))
+    story = result.get('story_text')
+    if not isinstance(story, str):
+        raise ValueError('В рукописи отсутствует текст.')
+    # Preserve the spelling of names from the order, including Latin names.
+    story = _fix_common_grammar(story)
+    if '\n\n' not in story and '\n' in story:
+        story = story.replace('\n', '\n\n')
+    require_four_chapters(story)
+    result['story_text'] = story
+    hook = result.get('next_hook')
+    memory = result.setdefault('memory', {})
+    if not isinstance(memory, dict):
+        raise ValueError('Отсутствуют сведения для следующей книги.')
+    threads = memory.get('open_threads', [])
+    previous = payload.get('previous_story') or {}
+    if paid:
+        manuscript_words(result)
+        recap = result.get('recap')
+        resolved = (memory.get('world_state') or {}).get('resolved')
+        if any(not isinstance(items, list) or not items or
+               any(not isinstance(item, str) or not item.strip() for item in items)
+               for items in (recap, resolved)):
+            raise ValueError('Нет пересказа и записанного результата этого эпизода.')
+        if not isinstance(threads, list) or any(not isinstance(item, str) for item in threads):
+            raise ValueError('Повреждена память о будущих событиях.')
+        if not isinstance(hook, str) or not hook.strip():
+            raise ValueError('Нет обещания следующего эпизода.')
+        if ' '.join(story.split()).endswith(' '.join(hook.split())):
+            raise ValueError('Зацепка дважды попала в конец книги.')
+        old_hook = previous.get('next_hook')
+        if old_hook and (hook.strip() == old_hook.strip() or old_hook in threads):
+            raise ValueError('Вместо нового обещания повторён финал предыдущей книги.')
+    if isinstance(hook, str) and hook.strip() and isinstance(threads, list):
+        memory['open_threads'] = [item for item in threads if item != hook] + [hook]
+    if brief is not None:
+        memory['editorial_brief'] = brief
+    saved_desc = (payload.get('previous_memory') or {}).get('char_desc')
+    if isinstance(saved_desc, str) and saved_desc.strip():
+        char_desc = saved_desc
+    else:
+        char_desc = _build_char_desc(payload['child_name'], payload['age'], payload.get('gender', 'neutral'),
+                                     payload.get('favorite_animal') or 'кот')
+    memory['char_desc'] = char_desc
+    result['char_desc'] = char_desc
+    return result
+
+
 def generate_story_payload(payload: dict) -> dict:
+    payload = dict(payload)
+    mode = payload.get('story_mode')
+    paid = bool(payload.get('require_personalized_text'))
+    if mode not in (None, 'new', 'continue'):
+        raise ValueError('Неизвестный режим истории.')
+    if mode == 'new':
+        payload.update(episode_number=1, previous_story=None, previous_memory={}, previous_recap=[])
+    previous = payload.get('previous_story')
+    brief = None
+    if mode is not None:
+        # Bind the selected order before resolving an "auto" genre.
+        brief = order_brief({**payload, 'purpose': payload.get('purpose') or 'bedtime'}, previous)
     payload['style'] = choose_style(payload['age'], payload.get('style', 'auto'))
     provider = settings.text_provider
-    name = payload.get('child_name', '?')
-
-    # Pick one archetype per generation so both primary and fallback use the same plot
-    archetype = random.choice(_PLOT_ARCHETYPES)
-    log.info('[text] Plot archetype for %s: %s', name, archetype['name'])
-
+    continuing = mode == 'continue' or (
+        mode is None and payload.get('episode_number', 1) > 1
+        and bool(previous or payload.get('previous_memory') or payload.get('previous_recap')))
     if provider == 'openrouter':
-        # Try 1: OpenRouter
+        archetype = None
+        if not continuing and payload.get('purpose', 'bedtime') != 'bedtime' and payload['age'] >= 5:
+            archetype = random.choice(_PLOT_ARCHETYPES)
         try:
             result = _call_openrouter(payload, archetype=archetype)
-            log.info('[text] OpenRouter OK for %s', name)
-        except Exception as e1:
-            log.warning('[text] OpenRouter FAILED for %s: %s — trying OpenAI direct', name, e1)
-            # Try 2: OpenAI direct (same model, bypasses OpenRouter)
+        except CostGuardError as exc:
+            if paid:
+                raise PersonalizedTextUnavailable('Проверка бюджета остановила генерацию.') from exc
+            raise
+        except Exception as exc:
+            log.warning('[text] OpenRouter unavailable: %s', type(exc).__name__)
             try:
                 result = _call_openai_direct(payload, archetype=archetype)
-                log.info('[text] OpenAI direct OK for %s', name)
-            except Exception as e2:
-                log.error('[text] OpenAI direct FAILED for %s: %s — using template fallback', name, e2)
-                if settings.backup_text_provider == 'template':
-                    result = _template_fallback(payload)
-                else:
-                    raise RuntimeError(f'All text providers failed. OpenRouter: {e1}. OpenAI: {e2}') from e2
+            except Exception as backup_error:
+                log.warning('[text] Secondary provider unavailable: %s', type(backup_error).__name__)
+                if paid:
+                    raise PersonalizedTextUnavailable('Персональный текст пока недоступен.') from backup_error
+                if settings.backup_text_provider != 'template':
+                    raise RuntimeError('Both text providers are unavailable.') from backup_error
+                result = _template_fallback(payload)
     elif provider == 'template':
         result = _template_fallback(payload)
     else:
         raise ValueError(f'Unsupported text provider: {provider}')
 
-    require_illustration_prompts(result.get('image_prompts'))
-    story = _strip_english_style_words(result['story_text'])
-    story = _strip_all_english_words(story)
-    story = _fix_common_grammar(story)
-    # Normalize paragraph separators: LLM sometimes sends single \n instead of \n\n
-    if '\n\n' not in story and '\n' in story:
-        story = story.replace('\n', '\n\n')
-    require_four_chapters(story)
-    result['story_text'] = story
-    # The next order receives memory and recap, not the previous PDF.
-    hook = result.get('next_hook')
-    if isinstance(hook, str) and hook.strip():
-        memory = result.setdefault('memory', {})
-        if isinstance(memory, dict):
-            threads = memory.get('open_threads', [])
-            if isinstance(threads, list) and hook not in threads:
-                memory['open_threads'] = [*threads, hook]
-    # Inject deterministic char_desc so image_service can prefix every prompt consistently
-    result['char_desc'] = _build_char_desc(
-        payload['child_name'], payload['age'], payload.get('gender', 'neutral'),
-        payload.get('favorite_animal', 'кот'),
-    )
-    return result
+    try:
+        return _finish_manuscript(result, payload, brief, paid=paid)
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        if paid:
+            raise PersonalizedTextUnavailable('Персональная рукопись требует повторной генерации.') from exc
+        raise

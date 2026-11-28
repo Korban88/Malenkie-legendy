@@ -16,6 +16,7 @@ SOURCE = Path(__file__).resolve().parents[1] / 'bot' / 'bot.py'
 def load_handlers(**overrides):
     names = {'_send_pdf', '_dispatch_recovered_page', '_recovered_delivery_loop', '_run_bot'}
     ctx = dict(Message=object, hashlib=hashlib, re=re, asyncio=asyncio,
+               kb_after_story=lambda url, episode, name, story: ('book-actions', story),
                BufferedInputFile=lambda content, filename: SimpleNamespace(content=content, filename=filename))
     ctx.update(overrides)
     nodes = [n for n in ast.parse(SOURCE.read_text(encoding='utf-8')).body
@@ -59,6 +60,7 @@ def test_recovered_dispatch(case):
 
     async def send(**kwargs):
         assert kwargs['chat_id'] == 101
+        assert kwargs['reply_markup'] == ('book-actions', 4)
         assert kwargs['document'].content == content
         if case == 'timeout': raise TimeoutError()
         return SimpleNamespace(chat=SimpleNamespace(type='private', id=999 if case == 'wrong_receipt' else 101),

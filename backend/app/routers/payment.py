@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 from ..db import get_db
 from ..internal_auth import require_internal_token
 from ..services.payment_service import confirm_order, create_order
-from ..services.telegram_library import find_book, list_books
+from ..services.telegram_library import find_book, find_profile, list_books
 from ..services.telegram_checkout import (
     accept_telegram_receipt,
     check_telegram_invoice,
@@ -42,11 +42,12 @@ class TelegramLibraryReader(BaseModel):
 
 class TelegramLibraryPage(TelegramLibraryReader):
     before_story_id: int | None = Field(default=None, strict=True, gt=0, le=2147483647)
+    include_profile: bool = Field(default=False, strict=True)
 
 
 @router.post('/telegram/library')
 def telegram_library(payload: TelegramLibraryPage, db: Session = Depends(get_db)):
-    return list_books(db, payload.external_user_id, payload.before_story_id)
+    return list_books(db, payload.external_user_id, payload.before_story_id, include_profile=payload.include_profile)
 
 
 @router.post('/telegram/library/{story_id}')
@@ -58,10 +59,19 @@ def telegram_library_book(story_id: int, payload: TelegramLibraryReader, db: Ses
     raise HTTPException(status_code=404, detail='Book not available')
 
 
+@router.post('/telegram/library/{story_id}/profile')
+def telegram_book_profile(story_id: int, payload: TelegramLibraryReader, db: Session = Depends(get_db)):
+    if 0 < story_id <= 2147483647:
+        profile = find_profile(db, payload.external_user_id, story_id)
+        if profile is not None:
+            return profile
+    raise HTTPException(status_code=404, detail='Book not available')
+
+
 @router.post('/telegram/invoices', response_model=TelegramInvoiceResponse)
 def create_telegram_invoice_endpoint(payload: TelegramInvoiceCreate, db: Session = Depends(get_db)):
     try:
-        return create_telegram_invoice(db, payload.model_dump())
+        return create_telegram_invoice(db, payload.model_dump(exclude_unset=True))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail='Invoice request is invalid') from exc
 

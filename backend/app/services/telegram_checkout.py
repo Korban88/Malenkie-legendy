@@ -22,10 +22,12 @@ from ..telegram_checkout_schemas import (
     TelegramInvoiceCreate,
     TelegramReceiptCreate,
 )
+from .story_lineage import bind_series, legacy_source, prepare_choice, resolved_parent, saved_series
 from .story_service import (
     PDF_PENDING_STATES,
     _paid_questionnaire,
     _serialize_paid_generation,
+    bind_untracked_order,
     get_or_create_child,
     get_or_create_user,
 )
@@ -74,8 +76,12 @@ def create_telegram_invoice(db: Session, payload: dict) -> dict:
     user = get_or_create_user(db, request.external_user_id, 'telegram')
     if user.channel != 'telegram':
         raise ValueError('Invoice owner is invalid')
+    # Legacy nonces were hashed with every default and without story-selection
+    # keys. Explicit continuations distinguish an omitted preference from a new choice.
+    digest_data = (request.model_dump(exclude_unset=True) if request.story_mode else
+                   request.model_dump(exclude={'story_mode', 'source_story_id'}))
     digest = hashlib.sha256(json.dumps(
-        {key: value for key, value in data.items() if key != 'client_request_id'},
+        {key: value for key, value in digest_data.items() if key != 'client_request_id'},
         sort_keys=True, ensure_ascii=False, separators=(',', ':'),
     ).encode('utf-8')).hexdigest()
     if request.client_request_id:
@@ -95,7 +101,13 @@ def create_telegram_invoice(db: Session, payload: dict) -> dict:
             db.commit()
             return response
 
+    choice_data = request.model_dump(exclude_unset=True) if request.story_mode else data
+    data, source = prepare_choice(db, choice_data)
     child = get_or_create_child(db, data, user.id)
+    if not request.story_mode:
+        # Old clients offered no book picker. Reject ambiguous histories while
+        # the invoice is still unpaid. Explicit clients always bind below.
+        legacy_source(db, data, child.id)
     money = Money('XTR', _PRICES_XTR[request.photo_enabled])
     order = Order(
         user_id=user.id,
@@ -121,6 +133,8 @@ def create_telegram_invoice(db: Session, payload: dict) -> dict:
     )
     db.add(order)
     db.flush()
+    if request.story_mode:
+        bind_series(order, source, source.Story.episode_number + 1 if source else 1)
     snapshot = _paid_questionnaire(order, child, data)
     snapshot['photo_consent'] = request.photo_consent
     order.meta = {**order.meta, 'questionnaire_v1': snapshot}
@@ -153,10 +167,21 @@ def _checked_invoice(db: Session, request: TelegramCheckoutCheck) -> Order:
 
 def check_telegram_invoice(db: Session, payload: dict) -> dict:
     request = TelegramCheckoutCheck.model_validate(payload)
+    _serialize_paid_generation(db, {'external_user_id': request.external_user_id})
     order = _checked_invoice(db, request)
     if order.status != 'created' or order.provider_payment_id is not None:
         raise ValueError('Invoice is already paid or no longer available')
-    return {'ok': True, 'order_id': order.id}
+    owner = {'external_user_id': request.external_user_id, 'child_id': order.child_id}
+    series = saved_series(order)
+    if series is None:
+        # Previous bot versions had no picker. Freeze their unambiguous choice
+        # before Telegram authorizes a charge, including on pre-check retries.
+        bind_untracked_order(db, order, owner)
+    else:
+        resolved_parent(db, owner, order.child_id, series)
+    result = {'ok': True, 'order_id': order.id}
+    db.commit()
+    return result
 
 
 def accept_telegram_receipt(db: Session, payload: dict) -> dict:

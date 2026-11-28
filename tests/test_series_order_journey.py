@@ -1,0 +1,193 @@
+"""Exercise returning buyers through real Telegram dispatch, checkout, generation and PDF delivery."""
+
+import asyncio
+import importlib
+import io
+import uuid
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import httpx
+from aiogram.types import CallbackQuery, Chat, Document, Message, PreCheckoutQuery, SuccessfulPayment, Update
+from aiogram.types import User as TelegramUser
+from PIL import Image
+from pypdf import PdfReader
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from backend.app import book_release, private_media
+from backend.app.config import get_settings
+from backend.app.db import Base, get_db
+from backend.app.models import Child, Order, Story
+from backend.app.routers.delivery import delivery_sessions
+from backend.app.services import pdf_service, story_service
+from test_family_library import books_dir, engine, family, illustrated_pdf, purchase
+
+
+def test_parent_can_continue_an_exact_book_or_start_over_after_payment(engine, books_dir, tmp_path, monkeypatch):
+    images_dir = tmp_path / 'images'
+    images_dir.mkdir()
+    key = 'only-for-the-in-process-series-test-' + 'x' * 32
+    for name, value in {'BACKEND_INTERNAL_TOKEN': key, 'PUBLIC_BASE_URL': 'https://example.invalid',
+                        'IMAGES_DIR': str(images_dir), 'TELEGRAM_BOT_TOKEN': '123456789:TEST_ONLY_NOT_A_REAL_TOKEN'}.items():
+        monkeypatch.setenv(name, value)
+    get_settings.cache_clear()
+    settings = get_settings()
+    with patch.object(Base.metadata, 'create_all'):
+        main = importlib.import_module('backend.app.main')
+    for module in (main, pdf_service):
+        monkeypatch.setattr(module, 'settings', settings)
+    for module in (book_release, private_media, story_service):
+        monkeypatch.setattr(module, 'get_settings', lambda: settings)
+
+    def session():
+        with Session(engine) as db:
+            yield db
+
+    monkeypatch.setitem(main.app.dependency_overrides, get_db, session)
+    monkeypatch.setitem(main.app.dependency_overrides, delivery_sessions, lambda: lambda: Session(engine))
+    source_pdf = illustrated_pdf()
+    with Session(engine) as db:
+        parent, child = family(db, 701)
+        child.name, child.gender = 'Ася', 'female'
+        child.parent_note = 'В прежней истории искали синюю коробку.'
+        second_child = Child(user_id=parent.id, name='Ян', age=5, gender='male')
+        db.add(second_child)
+        other_parent, other_child = family(db, 702)
+        ids = []
+        for owner, who, title, goal in [(parent, child, 'Мостик', 'fear'), (parent, child, 'Почта', 'friendship'),
+                                         (parent, second_child, 'Поезд', 'creativity'),
+                                         (other_parent, other_child, 'Качели', 'confidence')]:
+            book = purchase(db, owner, who, title)
+            order = db.get(Order, book.order_id)
+            book.episode_number = 1
+            book.story_text = f'{title}. Мастер закрепил красную ленточку.'
+            book.next_hook = f'{title}: кто перенёс колокольчик?'
+            book.recap, book.memory = [f'Вчера: {title}'], {'landmark': title}
+            story_service._paid_questionnaire(order, who, {'purpose': goal, 'style': 'adventure',
+                                                          'favorite_animal': 'крот', 'parent_note': 'Прочитаем ' + title})
+            (books_dir / book.pdf_url.rsplit('/', 1)[1]).write_bytes(source_pdf)
+            ids.append(book.id)
+        child_id = child.id
+        db.commit()
+    bridge, post, sibling, stranger = ids
+
+    generations = []
+
+    def synthetic_story(payload):
+        generations.append(payload)
+        paragraphs = ['Глава 1. Тропинка\nАся пошла к мосту.', 'Глава 2. Крот\nУ моста ждал крот.',
+                      'Глава 3. Доска\nАся подала кроту доску.', 'Глава 4. Берег\nТеперь крот мог пройти домой.']
+        return {'title': 'Две дощечки', 'story_text': '\n\n'.join(paragraphs), 'image_prompts': ['scene'] * 5,
+                'recap': ['Крот перебрался домой.'], 'memory': {'friend': 'крот'}, 'next_hook': 'Кто стучит под мостом?'}
+
+    def synthetic_images(**kwargs):
+        result = []
+        for slot in range(kwargs['count']):
+            filename = uuid.uuid4().hex + '.png'
+            Image.new('RGB', (960, 540), (20 + 35 * slot, 45, 145)).save(images_dir / filename)
+            result.append('https://example.invalid/files/images/' + filename)
+        return result, None
+
+    monkeypatch.setattr(story_service, 'generate_story_payload', synthetic_story)
+    monkeypatch.setattr(story_service, 'generate_images', synthetic_images)
+    bot = importlib.import_module('bot.bot')
+    monkeypatch.setattr(bot, 'BACKEND_URL', 'http://series.test')
+    monkeypatch.setattr(bot, 'BACKEND_INTERNAL_TOKEN', key)
+    monkeypatch.setattr(bot, 'STEP_IMAGES_DIR', tmp_path / 'no-step-images')
+    transport = httpx.ASGITransport(app=main.app)
+    client = lambda **kwargs: httpx.AsyncClient(transport=transport, **kwargs)
+    monkeypatch.setattr(bot, 'httpx', SimpleNamespace(AsyncClient=client, HTTPError=httpx.HTTPError,
+                                                    ReadTimeout=httpx.ReadTimeout, HTTPStatusError=httpx.HTTPStatusError))
+    account = TelegramUser(id=701, first_name='Parent', is_bot=False)
+    service = TelegramUser(id=bot.bot.id, first_name='Synthetic', is_bot=True)
+    chat = Chat(id=701, type='private')
+    outgoing = []
+
+    def message(sender, **fields):
+        return Message(message_id=701, date=datetime.now(timezone.utc), chat=chat, from_user=sender, **fields)
+
+    async def sent(bot_instance, method, **kwargs):
+        outgoing.append(method)
+        if method.__api_method__ == 'sendDocument':
+            data = method.document
+            return message(service, document=Document(file_id='synthetic-pdf', file_unique_id='unique',
+                                                       file_name=data.filename, file_size=len(data.data)))
+        return True
+
+    monkeypatch.setattr(bot.bot.session, 'make_request', sent)
+
+    async def dispatch(**fields):
+        return await bot.dp.feed_update(bot.bot, Update(update_id=len(outgoing) + 10, **fields))
+
+    async def tap(callback):
+        await dispatch(callback_query=CallbackQuery(id='synthetic', from_user=account, chat_instance='series',
+                                                   message=message(service, text='Выбор'), data=callback))
+
+    def buttons():
+        keyboard = next(method.reply_markup for method in reversed(outgoing) if getattr(method, 'reply_markup', None))
+        return [button.callback_data for row in keyboard.inline_keyboard for button in row]
+
+    def of_kind(name):
+        return [method for method in outgoing if method.__api_method__ == name]
+
+    async def exercise():
+        await dispatch(message=message(account, text='/start'))
+        assert {'pick_continue', 'new_story'} <= set(buttons())
+        await tap('pick_continue')
+        options = buttons()
+        assert all(f'continue:{identifier}' in options for identifier in (bridge, post, sibling))
+        assert f'continue:{stranger}' not in options
+        # A guessed callback to another family's real book cannot create an order.
+        await tap(f'continue:{stranger}')
+        assert 'Не удалось открыть анкету' in of_kind('sendMessage')[-1].text
+        assert not of_kind('sendInvoice')
+        for mode, source in [('continue', bridge), ('new', post)]:
+            if mode == 'new':
+                await tap('new_story')
+                assert f'new_from:{source}' in buttons()
+            await tap(f'{"continue" if mode == "continue" else "new_from"}:{source}')
+            confirm = f'edit:{mode}:{source}' if mode == 'continue' else f'keep:{mode}:{source}'
+            assert confirm in buttons()
+            await tap(confirm)
+            if mode == 'continue':
+                for option in ('purpose:bedtime', 'style:nature', 'img_style:storybook'):
+                    assert option in buttons()
+                    await tap(option)
+            await tap(next(code for code in buttons() if code.startswith('photo:no:')))
+            invoice = of_kind('sendInvoice')[-1]
+            assert invoice.currency == 'XTR' and invoice.prices[0].amount == 150
+            checkout_data = dict(currency='XTR', total_amount=150, invoice_payload=invoice.payload)
+            saved = SuccessfulPayment(**checkout_data, telegram_payment_charge_id='fake-series-' + mode,
+                                      provider_payment_charge_id='fake-provider-' + mode)
+            await dispatch(pre_checkout_query=PreCheckoutQuery(id='synthetic', from_user=account, **checkout_data))
+            assert of_kind('answerPreCheckoutQuery')[-1].ok is True
+            await dispatch(message=message(account, successful_payment=saved))
+            documents = of_kind('sendDocument')
+            assert len(documents) == len(generations)
+            rendered = documents[-1].document.data
+            reader = PdfReader(io.BytesIO(rendered))
+            assert sum(len(page.images) for page in reader.pages) >= 5
+            with Session(engine) as db:
+                order = db.scalar(select(Order).where(Order.provider_payment_id == saved.telegram_payment_charge_id))
+                book = db.scalar(select(Story).where(Story.order_id == order.id))
+                assert order.child_id == book.child_id == child_id
+                assert book.status == 'ready' and book.episode_number == (2 if mode == 'continue' else 1)
+                assert order.meta['series_v1']['parent_story_id'] == (bridge if mode == 'continue' else None)
+                assert (books_dir / book.pdf_url.rsplit('/', 1)[1]).read_bytes() == rendered
+            # Telegram sends the same charge again after the client's state is cleared.
+            await dispatch(message=message(account, successful_payment=saved))
+            assert len(of_kind('sendDocument')) == len(documents)
+            assert len(generations) == len(documents)
+        continued, fresh = generations
+        assert continued['previous_story'] == {'title': 'Мостик', 'story_text': 'Мостик. Мастер закрепил красную ленточку.',
+                                              'next_hook': 'Мостик: кто перенёс колокольчик?'}
+        assert continued['previous_memory'] == {'landmark': 'Мостик'} and continued['previous_recap'] == ['Вчера: Мостик']
+        assert fresh['previous_story'] is None and not fresh['previous_memory'] and not fresh['previous_recap']
+        assert [book['purpose'] for book in generations] == ['bedtime', 'friendship']
+        assert continued['style'] == 'nature' and continued['image_style'] == 'storybook'
+        assert continued['parent_note'] == 'Прочитаем Мостик' and fresh['parent_note'] is None
+        assert all(book['favorite_animal'] == 'крот' for book in generations)
+
+    asyncio.run(exercise())
