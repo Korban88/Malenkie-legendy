@@ -60,6 +60,7 @@ MARGIN_OUTER = 18
 MARGIN_TOP = 22
 MARGIN_BOTTOM = 22
 CONTENT_W = PAGE_W - 2 * MARGIN_OUTER   # 174 mm
+_CONTINUATION_NOTICE = 'Продолжение — в следующей сказке.'
 
 # Image display width = full content width
 IMG_W = CONTENT_W          # 174 mm
@@ -152,6 +153,16 @@ def _url_to_local_path(url: str) -> Path | None:
         return path if path.exists() else None
     except Exception:
         return None
+
+
+def _without_closing_notice(text: str) -> str:
+    # A previously written manuscript or teaser can already carry the book's sign-off.
+    if _CONTINUATION_NOTICE not in text:
+        return text
+    text = '\n'.join(line for line in text.splitlines() if line.strip() != _CONTINUATION_NOTICE).rstrip()
+    while text.endswith(_CONTINUATION_NOTICE):
+        text = text.removesuffix(_CONTINUATION_NOTICE).rstrip()
+    return text
 
 
 # ── Drawing helpers ──────────────────────────────────────────────────────────
@@ -398,7 +409,7 @@ def generate_pdf(title: str, story_text: str, image_urls: list[str],
         pdf.multi_cell(CONTENT_W, 5, '◆  Маленькие легенды  ◆', align='C', new_x='LMARGIN', new_y='NEXT')
 
         # ── Parse story into chapters ─────────────────────────────────────────
-        chapters = story_sections(story_text)
+        chapters = story_sections(_without_closing_notice(story_text))
 
         page_num = 1
 
@@ -470,13 +481,20 @@ def generate_pdf(title: str, story_text: str, image_urls: list[str],
                 pdf.ln(3)
 
         # ── Next-hook teaser ─────────────────────────────────────────────────
+        next_hook = _without_closing_notice(next_hook or '')
         if next_hook:
             if space_left() < 60:
                 new_story_page()
             _draw_hook_box(pdf, C, next_hook)
 
         # ── "The End" ─────────────────────────────────────────────────────────
-        if space_left() < 45:
+        farewell = f'{child_name}, до встречи в будущих приключениях!' if child_name else 'До встречи в будущих приключениях!'
+        _body_font()
+        pdf.set_x(MARGIN_OUTER)
+        farewell_height = pdf.multi_cell(CONTENT_W, 7, farewell, align='C', dry_run=True, output='HEIGHT',
+                                         new_x='LMARGIN', new_y='NEXT')
+        # Keep the divider, 14 mm end label, 6 mm gap and the entire farewell together.
+        if space_left() < max(45, 8 + 14 + 6 + farewell_height):
             new_story_page()
         _draw_ornament_divider(pdf, C)
         _title_font(22)
@@ -485,11 +503,15 @@ def generate_pdf(title: str, story_text: str, image_urls: list[str],
         end_label = '~ Конец ~' if has_fairy else '◆  Конец  ◆'
         pdf.multi_cell(CONTENT_W, 14, end_label, align='C', new_x='LMARGIN', new_y='NEXT')
         pdf.ln(6)
-        farewell = f'{child_name}, до встречи в будущих приключениях!' if child_name else 'До встречи в будущих приключениях!'
         _body_font()
         pdf.set_text_color(rr, rg, rb)
         pdf.set_x(MARGIN_OUTER)
         pdf.multi_cell(CONTENT_W, 7, farewell, align='C', new_x='LMARGIN', new_y='NEXT')
+
+        # The existing margin between story content and folio fits one quiet line.
+        pdf.set_xy(MARGIN_OUTER, content_bottom() + 4)
+        pdf.set_font('DejaVu', size=10)
+        pdf.cell(CONTENT_W, 5, _CONTINUATION_NOTICE, align='C')
 
         write_with_paper(pdf.output(), full_path)
         logger.info('PDF generated: %s (%d bytes, %d pages)', filename, full_path.stat().st_size, page_num)

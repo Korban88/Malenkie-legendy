@@ -10,6 +10,7 @@ from ..config import get_settings
 from ..book_release import PersonalizedTextUnavailable, require_complete_images, require_complete_pdf
 from ..models import Child, Order, Story, User
 from ..money import Money
+from .. import series_memory
 from .image_service import generate_images
 from .pdf_service import generate_pdf
 from .story_lineage import bind_series, family_books, legacy_source, prepare_choice, resolved_parent, saved_series
@@ -358,6 +359,9 @@ def generate_story(db: Session, payload: dict) -> Story:
             return _finish_paid_pdf(db, concurrent, questionnaire)
     episode_number = series['episode_number']
     parent = resolved_parent(db, payload, child_id, series)
+    history = series_memory.load_branch(db, payload, child_id, series['root_order_id'], parent)
+    recall = series_memory.requested_history(db, payload, child_id, series['root_order_id'], parent,
+                                             questionnaire['parent_note'], questionnaire['child_name'])
 
     style = choose_style(questionnaire['age'], questionnaire['style'])
     image_style = questionnaire['image_style']
@@ -386,8 +390,9 @@ def generate_story(db: Session, payload: dict) -> Story:
                 'require_personalized_text': True,
                 'previous_story': ({'title': parent.title or '', 'story_text': parent.story_text,
                                     'next_hook': parent.next_hook or ''} if parent else None),
-                'previous_memory': (parent.memory or {}) if parent else {},
-                'previous_recap': (parent.recap or []) if parent else [],
+                'previous_memory': parent.memory if parent and isinstance(parent.memory, dict) else {},
+                'previous_recap': parent.recap if parent and isinstance(parent.recap, list) else [],
+                'series_notes': series_memory.prompt_notes(history, purpose, recall) if parent else '',
                 'image_style': image_style,
                 'purpose': purpose,
                 'favorite_animal': questionnaire['favorite_animal'],
@@ -420,8 +425,10 @@ def generate_story(db: Session, payload: dict) -> Story:
         story.title = text_payload['title']
         story.story_text = text_payload['story_text']
         story.recap = text_payload.get('recap', [])
-        story.memory = text_payload.get('memory', {})
         story.next_hook = text_payload.get('next_hook')
+        story.memory = dict(text_payload.get('memory') or {})
+        history = series_memory.advance(history, story, purpose)
+        story.memory = {**story.memory, series_memory.SNAPSHOT_KEY: series_memory.pack(history, story, series['root_order_id'])}
         story.images_urls = images_urls
         story.status = 'pdf_pending'
     except PersonalizedTextUnavailable:

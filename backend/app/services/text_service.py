@@ -8,6 +8,7 @@ import httpx
 from ..book_release import PersonalizedTextUnavailable, require_illustration_prompts
 from ..config import get_settings
 from ..editorial_review import CRITERIA, PURPOSES, manuscript_words, order_brief
+from ..series_memory import PROMPT_LIMIT, immediate_notes, selected_text
 from ..story_structure import require_four_chapters
 from .cost_guard import CostGuardError
 
@@ -320,20 +321,18 @@ def _prompt(payload: dict, archetype: dict | None = None) -> str:
     recap = payload.get('previous_recap') or []
     continuing = mode == 'continue' or (mode is None and episode > 1 and bool(previous or memory or recap))
     if continuing:
-        # Only one chosen book. Earlier private order details do not belong in the writing prompt.
-        canon = {key: memory[key] for key in (
-            'world_name', 'world_state', 'character_traits', 'character_level', 'allies', 'open_threads',
-        ) if key in memory}
+        # The book is authoritative. The writing notes contain only its branch.
+        canon, recap_note = immediate_notes(memory, recap)
         if previous is not None:
-            selected = json.dumps(manuscript_words(previous, archived=True), ensure_ascii=False)
+            selected = selected_text(manuscript_words(previous, archived=True))
         elif mode == 'continue':
             raise ValueError('Для продолжения нужна выбранная предыдущая книга.')
         else:
             selected = 'Текст прежнего заказа не сохранился. Используй сохранённые события.'
         premise = (
             f'ПРОДОЛЖЕНИЕ, эпизод {episode}. Выбрана одна конкретная книга:\n{selected}\n'
-            f'Краткий пересказ: {json.dumps(recap, ensure_ascii=False)}\n'
-            f'Сведения об этом мире: {json.dumps(canon, ensure_ascii=False)}\n'
+            f'Краткий пересказ: {recap_note}\n'
+            f'Сведения об этом мире: {canon}\n'
             'Возьми точный финал выбранной книги. Где остался герой и чего ждал? Начни с первого '
             'следствия этой находки или решения и напомни одной деталью, почему оно важно. '
             'В этом эпизоде герой получает ответ на прежний вопрос. Если явной зацепки в старой '
@@ -342,6 +341,22 @@ def _prompt(payload: dict, archetype: dict | None = None) -> str:
             'Сохраняй характеры, отношения, узнаваемый облик и правила мира. Если поменялись интересы, '
             'введи новый мотив через знакомого героя, сохрани роль прежнего спутника.'
         )
+        notes = payload.get('series_notes')
+        if isinstance(notes, str) and 0 < len(notes) <= PROMPT_LIMIT:
+            premise += ('\nХроника выбранной ветви, в том числе ранних книг. episode — номер выпуска.\n'
+                        + notes +
+                        '\nСначала ответь на вопрос напечатанного финала. Если для нынешнего дела пригодится '
+                        'давний друг, верни его через знакомый поступок и коротко напомни, откуда герои '
+                        'знают друг друга. Герой может применить уже показанное умение по-новому, выбрать '
+                        'сам или помочь другому. Не заставляй его всякий раз учиться тому же с нуля. '
+                        'Открытое обещание можно исполнить, когда это вытекает из нынешних событий. '
+                        'На закрытый вопрос уже дан ответ. Достаточно одной уместной связи. При partial=true '
+                        'ранние события известны лишь частично. Опирайся на записанные факты. '
+                        'В requested может находиться результат поиска по пожеланию родителя. Используй '
+                        'подтверждённое имя и эпизод. При possible или ambiguous проверь приведённый '
+                        'отрывок и возьми лишь то, что в нём действительно есть. При partial или not_found '
+                        'можно встретить нового героя в нынешней сцене. Прошлое знакомство и прежние '
+                        'подвиги приписывай ему только при наличии свидетельства.')
     else:
         premise = ('НОВАЯ самостоятельная сказка. Представь мир и знакомства с самого начала. '
                    'Дай герою его собственное первое желание.')
@@ -361,7 +376,8 @@ def _prompt(payload: dict, archetype: dict | None = None) -> str:
         '"image_prompts":["cover","chapter 1 scene","chapter 2 scene","chapter 3 scene","chapter 4 scene"],'
         '"recap":["..."],'
         '"memory":{"world_name":"...","world_state":{"locations":[],"artifacts":[],"resolved":[]},'
-        '"character_traits":{},"character_level":1,"allies":[],"open_threads":[]},'
+        '"character_traits":{},"character_level":1,"allies":[],"open_threads":[],'
+        '"series_changes":{"skills":[],"closed":[]}},'
         '"next_hook":"..."}\n\n'
         f'Главный герой: {payload["child_name"]}, {age} лет; {gender_hint}. {age_guide}\n'
         f'Литературный жанр: {STYLE_NAMES_RU.get(genre, genre)}. {_STYLE_LITERARY_GUIDES.get(genre, "")}\n'
@@ -395,7 +411,13 @@ def _prompt(payload: dict, archetype: dict | None = None) -> str:
         'В recap сохрани факты этого эпизода. В memory.world_state.resolved запиши выполненное дело '
         'и его последствие для героя, в allies — действующих друзей, в artifacts — предметы, '
         'в open_threads — вопросы, действительно оставшиеся открытыми. Старое обещание '
-        'после исполнения перенеси в resolved. Следующий заказ получит ровно напечатанный next_hook.\n\n'
+        'после исполнения перенеси в resolved. Следующий заказ получит ровно напечатанный next_hook. '
+        'Для series_changes.skills укажи только действительно показанное умение героя '
+        'в виде {"name":"умение","evidence":"короткая дословная фраза об этом поступке"}. '
+        'Для series_changes.closed перечисли ID вопросов из open, на которые герои здесь ответили, '
+        'в виде {"id":"ID из хроники","evidence":"короткая дословная фраза с ответом"}. '
+        'Выбирай цитаты из текста нынешней сказки в пределах 150 знаков. Когда такого события не было, '
+        'оставь соответствующий список пустым.\n\n'
         'Иллюстратору дай ровно пять сцен на английском, по 45–65 слов: обложку и по одному '
         'различимому действию на каждую главу. Для обложки выбери выразительный момент самой сказки. '
         'Первая сцена знакомит с местом и героем, вторая показывает препятствие, третья — его '
@@ -802,7 +824,7 @@ def generate_story_payload(payload: dict) -> dict:
     if mode not in (None, 'new', 'continue'):
         raise ValueError('Неизвестный режим истории.')
     if mode == 'new':
-        payload.update(episode_number=1, previous_story=None, previous_memory={}, previous_recap=[])
+        payload.update(episode_number=1, previous_story=None, previous_memory={}, previous_recap=[], series_notes='')
     previous = payload.get('previous_story')
     brief = None
     if mode is not None:

@@ -3,6 +3,7 @@
 import asyncio
 import importlib
 import io
+import json
 import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -169,6 +170,9 @@ def test_parent_can_continue_an_exact_book_or_start_over_after_payment(engine, b
             rendered = documents[-1].document.data
             reader = PdfReader(io.BytesIO(rendered))
             assert sum(len(page.images) for page in reader.pages) >= 5
+            pages = [page.extract_text() or '' for page in reader.pages]
+            notice = 'Продолжение — в следующей сказке.'
+            assert notice in pages[-1] and sum(page.count(notice) for page in pages) == 1
             with Session(engine) as db:
                 order = db.scalar(select(Order).where(Order.provider_payment_id == saved.telegram_payment_charge_id))
                 book = db.scalar(select(Story).where(Story.order_id == order.id))
@@ -185,6 +189,10 @@ def test_parent_can_continue_an_exact_book_or_start_over_after_payment(engine, b
                                               'next_hook': 'Мостик: кто перенёс колокольчик?'}
         assert continued['previous_memory'] == {'landmark': 'Мостик'} and continued['previous_recap'] == ['Вчера: Мостик']
         assert fresh['previous_story'] is None and not fresh['previous_memory'] and not fresh['previous_recap']
+        history = json.loads(continued['series_notes'])
+        assert [item['text'] for item in history['open']] == [continued['previous_story']['next_hook']]
+        assert [item['text'] for item in history['events']] == continued['previous_recap']
+        assert fresh['series_notes'] == ''
         assert [book['purpose'] for book in generations] == ['bedtime', 'friendship']
         assert continued['style'] == 'nature' and continued['image_style'] == 'storybook'
         assert continued['parent_note'] == 'Прочитаем Мостик' and fresh['parent_note'] is None
