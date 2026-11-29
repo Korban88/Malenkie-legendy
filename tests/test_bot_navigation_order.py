@@ -400,6 +400,11 @@ def test_profile_confirmation_is_bound_to_form_nonce(monkeypatch, tmp_path, acti
                                                   from_user=sender, text="Synthetic button"))
             await app.dp.feed_update(app.bot, Update(update_id=next(seq), callback_query=query))
 
+        async def say(value):
+            msg = Message(message_id=next(seq), chat=private, date=datetime.now(timezone.utc),
+                          from_user=buyer, text=value)
+            await app.dp.feed_update(app.bot, Update(update_id=next(seq), message=msg))
+
         def current(prefix):
             return next(b.callback_data for c in reversed(sent.await_args_list)
                         if c.args[1].__api_method__ == "sendMessage" and c.args[1].reply_markup
@@ -445,12 +450,27 @@ def test_profile_confirmation_is_bound_to_form_nonce(monkeypatch, tmp_path, acti
                 assert await state.get_state() == app.Form.purpose.state
                 for option in ("purpose:bedtime", "style:adventure", "img_style:watercolor"):
                     await tap(option)
+                if mode == "new":
+                    # A new story can edit all preferences, not just genre and art.
+                    assert await state.get_state() == app.Form.animal.state
+                    await say("лиса")
+                    assert await state.get_state() == app.Form.color.state
+                    await tap(current("color:зелёный"))
+                    assert await state.get_state() == app.Form.hobby.state
+                    await tap(current("hobby:рисование"))
+                    assert await state.get_state() == app.Form.place.state
+                    await tap(current("place:лес"))
             assert await state.get_state() == app.Form.photo_choice.state
             await tap(current("photo:no:"))
             invoice, = invoices
             assert invoice["child_id"] == 3 and invoice["story_mode"] == mode
             assert invoice.get("source_story_id") == (selected if mode == "continue" else None)
             assert invoice["source_code"] == "clip_01a"
+            if action == "edit" and mode == "new":
+                assert invoice["favorite_animal"] == "лиса"
+                assert invoice["favorite_color"] == "зелёный"
+                assert invoice["hobby"] == "рисование"
+                assert invoice["favorite_place"] == "лес"
             assert await state.get_state() == app.Form.awaiting_payment.state
         finally:
             release.set()
