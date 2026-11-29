@@ -328,6 +328,7 @@ async def _request_payment(trigger_message: Message, state: FSMContext, *, expec
         return
     request_id = data.get("invoice_request_id") or uuid.uuid4().hex
     await state.update_data(invoice_request_id=request_id)
+    active_form = (data.get("form_nonce"), request_id, data.get("profile_selection_id"))
     allowed = (
         "story_mode", "source_story_id", "child_id", "child_name", "age", "gender", "style", "image_style",
         "purpose", "parent_note", "favorite_animal", "favorite_color",
@@ -341,9 +342,9 @@ async def _request_payment(trigger_message: Message, state: FSMContext, *, expec
         # an invoice. FSM is now only a disposable form, never payment evidence.
         invoice = await _checkout_request("invoices", payload)
     except Exception:
-        await _offer_invoice_retry(trigger_message, state, request_id)
+        await _offer_invoice_retry(trigger_message, state, request_id, expected_form=active_form)
         return
-    if (await state.get_data()).get("invoice_request_id") != request_id:
+    if _form_identity(await state.get_data()) != active_form:
         return
 
     child_name = invoice["child_name"]
@@ -365,11 +366,11 @@ async def _request_payment(trigger_message: Message, state: FSMContext, *, expec
             prices=[LabeledPrice(label="Сказка", amount=invoice["total_amount"])],
         )
     except TelegramAPIError:
-        await _offer_invoice_retry(trigger_message, state, request_id)
+        await _offer_invoice_retry(trigger_message, state, request_id, expected_form=active_form)
 
 
-async def _offer_invoice_retry(message: Message, state: FSMContext, request_id: str):
-    if (await state.get_data()).get("invoice_request_id") != request_id:
+async def _offer_invoice_retry(message: Message, state: FSMContext, request_id: str, *, expected_form: tuple):
+    if _form_identity(await state.get_data()) != expected_form:
         return
     await state.set_state(Form.invoice_retry)
     await message.answer("Не удалось показать счёт. Можно повторить с теми же ответами.",
