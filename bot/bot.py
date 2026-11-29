@@ -734,19 +734,46 @@ async def text_skazka(message: Message, state: FSMContext):
 # Шаг 1: Имя
 # ---------------------------------------------------------------------------
 
+async def _text_step_current(state: FSMContext, expected_step: "State") -> bool:
+    data = await state.get_data()
+    key = data.get("form_nonce")
+    return (await state.get_state() == expected_step.state
+            and isinstance(key, str) and re.fullmatch(r"[0-9a-f]{32}", key) is not None
+            and data.get("profile_selection_id") is None)
+
+
+async def _advance_text_step(message: Message, state: FSMContext, expected_step: "State",
+                             next_step: "State", step_id: str, text: str, keyboard, **changes):
+    if not await _text_step_current(state, expected_step):
+        return
+    before = await state.get_data()
+    advanced = await state.update_data(**changes)
+    await state.set_state(next_step)
+    try:
+        await _answer_step(message, step_id, text,
+                           reply_markup=await _question_keyboard(state, keyboard))
+    except TelegramAPIError:
+        # Do not undo a newer selection or a callback that already used the prompt.
+        if (await state.get_state() == next_step.state
+                and await state.get_data() == advanced):
+            await state.set_data(before)
+            await state.set_state(expected_step)
+        raise
+
+
 @dp.message(Form.name)
 async def form_name(message: Message, state: FSMContext):
+    if not await _text_step_current(state, Form.name):
+        return
     name = (message.text or "").strip()
     if not name or len(name) > 50:
         await message.answer("Пожалуйста, напиши имя ребёнка (до 50 символов).")
         return
-    await state.update_data(child_name=name, story_mode="new")
-    await _answer_step(
-        message, 'ask_age',
+    await _advance_text_step(
+        message, state, Form.name, Form.age, 'ask_age',
         f"Замечательно, {name}! 🌟\n\nСколько лет ребёнку?",
-        reply_markup=await _question_keyboard(state, kb_age()),
+        kb_age(), child_name=name, story_mode="new",
     )
-    await state.set_state(Form.age)
 
 
 # ---------------------------------------------------------------------------
@@ -878,17 +905,17 @@ async def cb_img_style(call: CallbackQuery, state: FSMContext):
 
 @dp.message(Form.animal)
 async def form_animal(message: Message, state: FSMContext):
+    if not await _text_step_current(state, Form.animal):
+        return
     animal = (message.text or "").strip().lower()
     if not animal or len(animal) > 50:
         await message.answer("Напиши название любимого животного 🐾")
         return
-    await state.update_data(favorite_animal=animal)
-    await _answer_step(
-        message, 'ask_color',
+    await _advance_text_step(
+        message, state, Form.animal, Form.color, 'ask_color',
         f"Отличный выбор — {animal}! 🌟\n\nКакой любимый цвет?",
-        reply_markup=await _question_keyboard(state, kb_color()),
+        kb_color(), favorite_animal=animal,
     )
-    await state.set_state(Form.color)
 
 
 # ---------------------------------------------------------------------------
