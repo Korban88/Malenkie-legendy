@@ -5,10 +5,12 @@ from itertools import count
 from unittest.mock import AsyncMock
 
 import httpx
+import pytest
 from aiogram.types import CallbackQuery, Chat, Message, Update, User
 
 
-def test_story_buttons_select_a_book_and_keep_custom_answers(monkeypatch, tmp_path):
+@pytest.mark.parametrize("entry", [None, "clip_01a", "clip_01b", "clip_02a", "clip_02b", "clip_03a", "clip_03b", "unknown", "clip_01a extra"])
+def test_story_buttons_select_a_book_and_keep_custom_answers(monkeypatch, tmp_path, entry):
     """Real Telegram dispatcher, synthetic family catalogue and payment transport."""
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456789:SYNTHETIC_TEST_ONLY")
     app = importlib.import_module("bot.bot")
@@ -83,7 +85,9 @@ def test_story_buttons_select_a_book_and_keep_custom_answers(monkeypatch, tmp_pa
 
     async def exercise():
         state = app.dp.fsm.get_context(bot=app.bot, chat_id=buyer.id, user_id=buyer.id)
-        await say("/start")
+        source = entry if entry in app.CLIP_SOURCE_CODES else None
+        start = "/start" + (" " + entry if entry else "")
+        await say(start)
         assert {"pick_continue", "new_story", "books"} == set(buttons())
         await tap("pick_continue")
         choices = buttons()
@@ -106,6 +110,8 @@ def test_story_buttons_select_a_book_and_keep_custom_answers(monkeypatch, tmp_pa
         await say("Пусть сказка поможет решиться попросить о помощи.")
         await tap(old_photo)
         first, = invoices
+        assert first.get("source_code") == source
+        assert ("source_code" in first) == bool(source)
         assert (first["story_mode"], first["source_story_id"], first["child_id"]) == ("continue", 32, 7)
         assert (first["purpose"], first["style"], first["image_style"]) == ("confidence", "adventure", "watercolor")
         assert first["parent_note"] == "Пусть сказка поможет решиться попросить о помощи."
@@ -124,11 +130,13 @@ def test_story_buttons_select_a_book_and_keep_custom_answers(monkeypatch, tmp_pa
         assert len(invoices) == 1
         await tap(fresh_photo)
         second = invoices[1]
+        assert "source_code" not in second  # A separate order needs its own tagged entry.
         assert second["story_mode"] == "new" and second["child_id"] == 7 and "source_story_id" not in second
         assert second.get("parent_note") is None
         assert (second["favorite_color"], second["hobby"], second["favorite_place"]) == (
             "бирюзовый", "придумывать звуки", "театр за кулисами")
 
+        await say(start)
         await tap("new_child")
         await say("Нина")
         for action in ("age:7", "gender:female", "purpose:bedtime", "style:magic", "img_style:storybook"):
@@ -149,6 +157,7 @@ def test_story_buttons_select_a_book_and_keep_custom_answers(monkeypatch, tmp_pa
         assert buttons()[current("photo:no:")] == "Продолжить без фото"
         await tap(current("photo:no:"))
         third = invoices[2]
+        assert third.get("source_code") == source
         assert "child_id" not in third and "source_story_id" not in third
         assert third["story_mode"] == "new" and third["child_name"] == "Нина"
         assert (third["age"], third["gender"], third["purpose"], third["style"], third["image_style"]) == (
@@ -157,6 +166,7 @@ def test_story_buttons_select_a_book_and_keep_custom_answers(monkeypatch, tmp_pa
             "улитка", "бирюзовый", "придумывать звуки", "театр за кулисами")
         assert len({item["client_request_id"] for item in invoices}) == 3
 
+        await say(start)
         await tap("continue:30")
         summary = next(op.args[1].text for op in reversed(sent.await_args_list)
                        if op.args[1].__api_method__ == "sendMessage")
@@ -170,6 +180,14 @@ def test_story_buttons_select_a_book_and_keep_custom_answers(monkeypatch, tmp_pa
         assert await state.get_state() == app.Form.awaiting_payment.state
         assert len(invoices) == 4 and invoice_attempts[-2] == invoice_attempts[-1]
         assert invoices[-1]["purpose"] == "bedtime" and invoices[-1]["image_style"] == "watercolor"
+        assert invoices[-1].get("source_code") == source
+        await say(start)
+        await tap("new_story")
+        await tap("new_from:32")
+        await tap("keep:new:32")
+        await tap(current("photo:no:"))
+        assert invoices[-1]["story_mode"] == "new" and invoices[-1]["child_id"] == 7
+        assert "source_story_id" not in invoices[-1] and invoices[-1].get("source_code") == source
         await state.clear()
 
     asyncio.run(exercise())

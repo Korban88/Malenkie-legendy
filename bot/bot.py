@@ -31,6 +31,7 @@ BACKEND_INTERNAL_TOKEN = os.getenv("BACKEND_INTERNAL_TOKEN", "")
 
 STORY_PRICE_XTR = 150           # Telegram Stars, без фото
 STORY_WITH_PHOTO_PRICE_XTR = 200  # Telegram Stars, с фото
+CLIP_SOURCE_CODES = frozenset({"clip_01a", "clip_01b", "clip_02a", "clip_02b", "clip_03a", "clip_03b"})
 
 STEP_IMAGES_DIR = Path('/opt/malenkie-legendy/static/ui')
 STEP_IMAGES: dict[str, str] = {
@@ -324,7 +325,7 @@ async def _request_payment(trigger_message: Message, state: FSMContext):
     allowed = (
         "story_mode", "source_story_id", "child_id", "child_name", "age", "gender", "style", "image_style",
         "purpose", "parent_note", "favorite_animal", "favorite_color",
-        "hobby", "favorite_place", "photo_enabled", "photo_consent", "photo_file_id",
+        "hobby", "favorite_place", "photo_enabled", "photo_consent", "photo_file_id", "source_code",
     )
     payload = {key: data[key] for key in allowed if key in data}
     payload.update(external_user_id=str(payer_id), channel="telegram",
@@ -456,10 +457,19 @@ async def successful_payment_handler(message: Message, state: FSMContext):
 # /start
 # ---------------------------------------------------------------------------
 
+def _pending_source(data: dict) -> dict:
+    """One explicit tagged entry may start one order; retries use the original form."""
+    source = data.get("source_code")
+    if not data.get("order_id") and isinstance(source, str) and source in CLIP_SOURCE_CODES:
+        return {"source_code": source}
+    return {}
+
+
 async def _begin_new_hero(message: Message, state: FSMContext):
+    source = _pending_source(await state.get_data())
     await state.clear()
     form_key = uuid.uuid4().hex
-    await state.update_data(story_mode="new", form_nonce=form_key, invoice_request_id=form_key)
+    await state.update_data(story_mode="new", form_nonce=form_key, invoice_request_id=form_key, **source)
     await state.set_state(Form.name)
     await _answer_step(message, "ask_name", "Как зовут ребёнка, который станет героем новой сказки?")
 
@@ -541,6 +551,7 @@ async def _use_book_profile(message: Message, reader_id: int, state: FSMContext,
         form.pop("parent_note", None)
         heading = f"Начнём новую самостоятельную сказку. Возьмём анкету из книги «{title}»."
         edit_label = "Изменить параметры сказки"
+    form.update(_pending_source(await state.get_data()))
     await state.set_data(form)
     await state.set_state(Form.profile_options)
     archive_note = (f"\nПредлагаем заново выбрать {' и '.join(missing)}. "
@@ -612,7 +623,12 @@ async def select_book(call: CallbackQuery, state: FSMContext | None = None):
 
 @dp.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
+    if message.from_user is None or message.chat.type != "private" or message.chat.id != message.from_user.id:
+        return
     await state.clear()
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) == 2 and parts[1] in CLIP_SOURCE_CODES:
+        await state.update_data(source_code=parts[1])
     await _answer_step(
         message, 'welcome',
         "Здесь можно заказать сказку, в которой ваш ребёнок станет главным героем. "
@@ -624,7 +640,13 @@ async def cmd_start(message: Message, state: FSMContext):
 @dp.callback_query(F.data == "start_story")
 async def cb_start_story(call: CallbackQuery, state: FSMContext):
     # Older Telegram messages used this one callback for both actions.
+    if (not isinstance(call.message, Message) or call.message.chat.type != "private"
+            or call.message.chat.id != call.from_user.id):
+        return
+    source = _pending_source(await state.get_data())
     await state.clear()
+    if source:
+        await state.update_data(**source)
     await call.message.answer("Хотите продолжить знакомую историю или начать новую?", reply_markup=kb_start())
     await call.answer()
 
