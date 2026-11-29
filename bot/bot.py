@@ -312,7 +312,11 @@ async def _checkout_request(endpoint: str, payload: dict, *, timeout: float = 8)
         return response.json()
 
 
-async def _request_payment(trigger_message: Message, state: FSMContext):
+def _form_identity(data: dict) -> tuple:
+    return (data.get("form_nonce"), data.get("invoice_request_id"), data.get("profile_selection_id"))
+
+
+async def _request_payment(trigger_message: Message, state: FSMContext, *, expected_form: tuple | None = None):
     # A callback's message is authored by the bot. The FSM key identifies the
     # actual customer. Personalized invoices/delivery are private-chat only.
     payer_id = state.key.user_id
@@ -320,6 +324,8 @@ async def _request_payment(trigger_message: Message, state: FSMContext):
         await trigger_message.answer("Оформите персональную книгу в личном чате с ботом.")
         return
     data = await state.get_data()
+    if expected_form is not None and _form_identity(data) != expected_form:
+        return
     request_id = data.get("invoice_request_id") or uuid.uuid4().hex
     await state.update_data(invoice_request_id=request_id)
     allowed = (
@@ -373,11 +379,13 @@ async def _offer_invoice_retry(message: Message, state: FSMContext, request_id: 
 
 @dp.callback_query(Form.invoice_retry, F.data.regexp(r"^invoice:[0-9a-f]{32}$"))
 async def retry_invoice(call: CallbackQuery, state: FSMContext):
-    if call.data.split(":", 1)[1] != (await state.get_data()).get("invoice_request_id"):
+    data = await state.get_data()
+    expected_form = _form_identity(data)
+    if call.data.split(":", 1)[1] != data.get("invoice_request_id"):
         await call.answer("Эта кнопка относится к другому заказу.", show_alert=True)
         return
     await call.answer()
-    await _request_payment(call.message, state)
+    await _request_payment(call.message, state, expected_form=expected_form)
 
 
 @dp.pre_checkout_query()
@@ -979,9 +987,13 @@ async def form_parent_note(message: Message, state: FSMContext):
 async def cb_photo_choice(call: CallbackQuery, state: FSMContext):
     if not await _current_form_button(call, state):
         return
+    expected_form = _form_identity(await state.get_data())
     choice = call.data.split(":")[1]
     await call.message.edit_reply_markup(reply_markup=None)
+    if _form_identity(await state.get_data()) != expected_form:
+        return
     if choice == "yes":
+        await state.set_state(Form.photo_upload)
         await call.message.answer(
             "Пришлите одно фото, на котором хорошо видно лицо ребёнка.\n"
             "Отправляя фото, вы разрешаете использовать его для иллюстраций этой книги. "
@@ -989,12 +1001,11 @@ async def cb_photo_choice(call: CallbackQuery, state: FSMContext):
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                 InlineKeyboardButton(text="Продолжить без фото", callback_data=call.data.replace("photo:yes", "photo:no", 1))]]),
         )
-        await state.set_state(Form.photo_upload)
     else:
         await state.update_data(photo_base64=None, photo_file_id=None,
                                 photo_enabled=False, photo_consent=False)
         await call.message.answer("Анкета готова. Перейдём к оплате сказки.")
-        await _request_payment(call.message, state)
+        await _request_payment(call.message, state, expected_form=expected_form)
     await call.answer()
 
 
@@ -1004,13 +1015,14 @@ async def cb_photo_choice(call: CallbackQuery, state: FSMContext):
 
 @dp.message(Form.photo_upload, F.photo)
 async def form_photo(message: Message, state: FSMContext):
+    expected_form = _form_identity(await state.get_data())
     photo = message.photo[-1]
     # Persist only the Telegram reference with the invoice, never image bytes.
     # Download after the paid receipt is durable, so a bot restart is recoverable.
     await state.update_data(photo_base64=None, photo_file_id=photo.file_id,
                             photo_enabled=True, photo_consent=True)
     await message.answer("Фото получено. Перейдём к оплате сказки.")
-    await _request_payment(message, state)
+    await _request_payment(message, state, expected_form=expected_form)
 
 
 @dp.message(Form.photo_upload)
