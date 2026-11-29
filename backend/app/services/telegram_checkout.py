@@ -69,7 +69,7 @@ def _invoice_response(order: Order) -> dict:
 
 def create_telegram_invoice(db: Session, payload: dict) -> dict:
     request = TelegramInvoiceCreate.model_validate(payload)
-    data = request.model_dump()
+    data = request.model_dump(exclude={'source_code'})
     # Match generation's buyer lock so invoice creation and recovery cannot race
     # the creation of the same User or Child on PostgreSQL.
     _serialize_paid_generation(db, data)
@@ -79,7 +79,10 @@ def create_telegram_invoice(db: Session, payload: dict) -> dict:
     # Legacy nonces were hashed with every default and without story-selection
     # keys. Explicit continuations distinguish an omitted preference from a new choice.
     digest_data = (request.model_dump(exclude_unset=True) if request.story_mode else
-                   request.model_dump(exclude={'story_mode', 'source_story_id'}))
+                   request.model_dump(exclude={'story_mode', 'source_story_id', 'source_code'}))
+    # Preserve pre-attribution invoice digests, including old explicit choices.
+    if request.source_code is None:
+        digest_data.pop('source_code', None)
     digest = hashlib.sha256(json.dumps(
         {key: value for key, value in digest_data.items() if key != 'client_request_id'},
         sort_keys=True, ensure_ascii=False, separators=(',', ':'),
@@ -101,7 +104,8 @@ def create_telegram_invoice(db: Session, payload: dict) -> dict:
             db.commit()
             return response
 
-    choice_data = request.model_dump(exclude_unset=True) if request.story_mode else data
+    choice_data = (request.model_dump(exclude_unset=True, exclude={'source_code'})
+                   if request.story_mode else data)
     data, source = prepare_choice(db, choice_data)
     child = get_or_create_child(db, data, user.id)
     if not request.story_mode:
@@ -131,6 +135,8 @@ def create_telegram_invoice(db: Session, payload: dict) -> dict:
             },
         },
     )
+    if request.source_code is not None:
+        order.meta = {**order.meta, 'attribution_v1': {'source_code': request.source_code}}
     db.add(order)
     db.flush()
     if request.story_mode:
