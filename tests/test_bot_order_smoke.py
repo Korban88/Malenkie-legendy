@@ -191,16 +191,23 @@ def test_synthetic_order_through_real_handlers_and_api(
             message.answer_document.side_effect = accept_document
 
             def callback(value):
-                return SimpleNamespace(data=value, message=message, answer=AsyncMock())
+                return SimpleNamespace(data=value, message=message, from_user=message.from_user, answer=AsyncMock())
 
             def question(value):
                 markup = message.answer.await_args.kwargs["reply_markup"]
-                code = next(b.callback_data for row in markup.inline_keyboard for b in row
-                            if b.callback_data.startswith(value + ":"))
+                codes = [b.callback_data for row in markup.inline_keyboard for b in row
+                         if b.callback_data.startswith(value + ":")]
+                assert len(codes) == 1, (value, markup)
+                code = codes[0]
                 assert len(code.encode()) <= 64
                 return callback(code)
 
-            await bot.cb_start_story(callback("start_story"), state)
+            # Enter the current navigation path using the isolated library API.
+            # The legacy start_story callback only displays the choice menu.
+            monkeypatch.setattr(bot, "Message", type(message))
+            await bot.select_book(callback("new_story"), state)
+            assert await state.get_state() == bot.Form.name.state
+            assert len((await state.get_data())["form_nonce"]) == 32
             await bot.form_name(message, state)
             await bot.cb_age(question("age:7"), state)
             await bot.cb_gender(question("gender:female"), state)
@@ -213,11 +220,11 @@ def test_synthetic_order_through_real_handlers_and_api(
             await bot.cb_hobby(question("hobby:рисование"), state)
             await bot.cb_place(question("place:лес"), state)
             if with_photo:
-                await bot.cb_photo_choice(callback("photo:yes"), state)
+                await bot.cb_photo_choice(question("photo:yes"), state)
                 message.photo = [SimpleNamespace(file_id="synthetic-photo-reference")]
                 await bot.form_photo(message, state)
             else:
-                await bot.cb_photo_choice(callback("photo:no"), state)
+                await bot.cb_photo_choice(question("photo:no"), state)
             amount = 200 if with_photo else 150
             message.answer_invoice.assert_awaited_once()
             invoice = message.answer_invoice.await_args.kwargs
