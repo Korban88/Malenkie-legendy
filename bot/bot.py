@@ -475,14 +475,18 @@ async def _begin_new_hero(message: Message, state: FSMContext):
 
 
 async def _show_books(message: Message, reader_id: int, before: int | None = None,
-                      *, mode: str = "books", state: FSMContext | None = None):
+                      *, mode: str = "books", state: FSMContext | None = None, selection_id: str | None = None):
     request = {"external_user_id": str(reader_id), "before_story_id": before}
     if mode != "books":
         request["include_profile"] = True
     try:
         page = await _checkout_request("library", request)
     except (httpx.HTTPError, RuntimeError, ValueError):
+        if selection_id is not None and (await state.get_data()).get("profile_selection_id") != selection_id:
+            return
         await message.answer("Не удалось открыть книги. Попробуйте ещё раз.", reply_markup=kb_start())
+        return
+    if selection_id is not None and (await state.get_data()).get("profile_selection_id") != selection_id:
         return
     if not page["books"] and before is None and mode == "new_story":
         await _begin_new_hero(message, state)
@@ -515,7 +519,13 @@ async def _show_books(message: Message, reader_id: int, before: int | None = Non
     await message.answer(prompt[mode], reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
-async def _use_book_profile(message: Message, reader_id: int, state: FSMContext, mode: str, story_id: int):
+async def _use_book_profile(message: Message, reader_id: int, state: FSMContext, mode: str, story_id: int, *, selection_id: str | None = None, source: dict | None = None):
+    if selection_id is None:
+        selection_id = uuid.uuid4().hex
+        source = _pending_source(await state.get_data())
+        await state.update_data(profile_selection_id=selection_id)
+    elif (await state.get_data()).get("profile_selection_id") != selection_id:
+        return
     try:
         book = await _checkout_request(f"library/{story_id}/profile", {"external_user_id": str(reader_id)})
         if (not isinstance(book, dict) or book.get("story_id") != story_id
@@ -523,7 +533,11 @@ async def _use_book_profile(message: Message, reader_id: int, state: FSMContext,
                 or not isinstance(book.get("child_name"), str) or not book["child_name"].strip()):
             raise ValueError("Incomplete book profile")
     except (httpx.HTTPError, RuntimeError, ValueError):
+        if (await state.get_data()).get("profile_selection_id") != selection_id:
+            return
         await message.answer("Не удалось открыть анкету этой книги. Выберите её заново через /books.")
+        return
+    if (await state.get_data()).get("profile_selection_id") != selection_id:
         return
     if mode == "continue" and book.get("can_continue") is False:
         await message.answer("Текст этой книги для продолжения недоступен. Можно заказать новую сказку с той же анкетой.",
@@ -551,7 +565,7 @@ async def _use_book_profile(message: Message, reader_id: int, state: FSMContext,
         form.pop("parent_note", None)
         heading = f"Начнём новую самостоятельную сказку. Возьмём анкету из книги «{title}»."
         edit_label = "Изменить параметры сказки"
-    form.update(_pending_source(await state.get_data()))
+    form.update(source)
     await state.set_data(form)
     await state.set_state(Form.profile_options)
     archive_note = (f"\nПредлагаем заново выбрать {' и '.join(missing)}. "
@@ -570,11 +584,14 @@ async def _use_book_profile(message: Message, reader_id: int, state: FSMContext,
 
 
 @dp.message(Command("books"))
-async def cmd_books(message: Message):
+async def cmd_books(message: Message, state: FSMContext | None = None):
     if message.from_user is None or message.chat.type != "private" or message.chat.id != message.from_user.id:
         await message.answer("Откройте /books в личном чате с ботом.")
         return
-    await _show_books(message, message.from_user.id)
+    selection_id = uuid.uuid4().hex if state is not None else None
+    if state is not None:
+        await state.update_data(profile_selection_id=selection_id)
+    await _show_books(message, message.from_user.id, state=state, selection_id=selection_id)
 
 
 @dp.callback_query(F.data.in_({"books", "new_story", "pick_continue", "new_child"}))
@@ -589,19 +606,26 @@ async def select_book(call: CallbackQuery, state: FSMContext | None = None):
     if number is not None and number > 2147483647:
         await call.answer("Книга недоступна.", show_alert=True)
         return
+    selection_id = uuid.uuid4().hex if state is not None else None
+    source = _pending_source(await state.get_data()) if state is not None else {}
+    if state is not None:
+        await state.update_data(profile_selection_id=selection_id)
     try:
         await call.answer()
     except TelegramAPIError:
         pass  # An expired button acknowledgement need not interrupt retrieval.
+    if selection_id is not None and (await state.get_data()).get("profile_selection_id") != selection_id:
+        return
     if action == "new_child":
         await _begin_new_hero(message, state)
         return
     if action in {"books", "new_story", "pick_continue"}:
-        await _show_books(message, call.from_user.id, number, mode=action, state=state)
+        await _show_books(message, call.from_user.id, number, mode=action, state=state, selection_id=selection_id)
         return
     if action in {"continue", "new_from"}:
         await _use_book_profile(message, call.from_user.id, state,
-                                "continue" if action == "continue" else "new", number)
+                                "continue" if action == "continue" else "new", number,
+                                selection_id=selection_id, source=source)
         return
     try:
         book = await _checkout_request(f"library/{number}", {"external_user_id": str(call.from_user.id)})
