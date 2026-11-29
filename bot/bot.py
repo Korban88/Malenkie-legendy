@@ -544,11 +544,18 @@ async def _use_book_profile(message: Message, reader_id: int, state: FSMContext,
     except (httpx.HTTPError, RuntimeError, ValueError):
         if (await state.get_data()).get("profile_selection_id") != selection_id:
             return
+        # An unsuccessful selection ends the old form, not the durable invoice.
+        await state.clear()
+        if source:
+            await state.update_data(**source)
         await message.answer("Не удалось открыть анкету этой книги. Выберите её заново через /books.")
         return
     if (await state.get_data()).get("profile_selection_id") != selection_id:
         return
     if mode == "continue" and book.get("can_continue") is False:
+        await state.clear()
+        if source:
+            await state.update_data(**source)
         await message.answer("Текст этой книги для продолжения недоступен. Можно заказать новую сказку с той же анкетой.",
                              reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                                  InlineKeyboardButton(text="Начать новую сказку", callback_data=f"new_from:{story_id}")]]))
