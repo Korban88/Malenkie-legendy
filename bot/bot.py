@@ -1411,7 +1411,9 @@ async def _deliver_generated_book(trigger_message: Message, state: FSMContext,
         reply_markup=kb_after_story(None, episode, child_name, story_id),
     )
     # A late payment for an old invoice must not erase a newer questionnaire.
-    if (await state.get_data()).get("order_id") == data["order_id"]:
+    current = await state.get_data()
+    if (current.get("order_id") == data["order_id"]
+            and current.get("profile_selection_id") is None):
         await state.clear()
 
 
