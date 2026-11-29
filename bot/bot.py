@@ -595,8 +595,8 @@ async def _use_book_profile(message: Message, reader_id: int, state: FSMContext,
                f"Иллюстрации — {IMAGE_LABELS.get(form.get('image_style'), 'на выбор автора')}.")
     await message.answer(summary, reply_markup=InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Подтвердить параметры" if missing else "Сохранить параметры",
-                              callback_data=f"keep:{mode}:{story_id}")],
-        [InlineKeyboardButton(text=edit_label, callback_data=f"edit:{mode}:{story_id}")],
+                              callback_data=f"keep:{mode}:{story_id}:{form_key}")],
+        [InlineKeyboardButton(text=edit_label, callback_data=f"edit:{mode}:{story_id}:{form_key}")],
         [InlineKeyboardButton(text="Выбрать другую книгу" if mode == "continue" else "Выбрать другого ребёнка",
                               callback_data="pick_continue" if mode == "continue" else "new_story")],
     ]))
@@ -934,12 +934,14 @@ async def _ask_photo(message: Message, state: FSMContext):
                        reply_markup=kb_photo_choice(data.get("form_nonce")))
 
 
-@dp.callback_query(Form.profile_options, F.data.regexp(r"^(?:keep|edit):(?:continue|new):[1-9][0-9]{0,9}$"))
+@dp.callback_query(Form.profile_options, F.data.regexp(r"^(?:keep|edit):(?:continue|new):[1-9][0-9]{0,9}(?::[0-9a-f]{32})?$"))
 async def profile_options(call: CallbackQuery, state: FSMContext):
-    choice, mode, story = call.data.split(":")
+    choice, mode, story, *nonce = call.data.split(":")
     data = await state.get_data()
-    if data.get("story_mode") != mode or data.get("selected_story_id") != int(story):
-        await call.answer("Эта кнопка относится к другой книге.", show_alert=True)
+    if (data.get("profile_selection_id") is not None or not nonce
+            or data.get("form_nonce") != nonce[0]
+            or data.get("story_mode") != mode or data.get("selected_story_id") != int(story)):
+        await call.answer("Эта кнопка относится к другой анкете. Выберите книгу заново через /books.", show_alert=True)
         return
     if choice == "keep":
         await _ask_photo(call.message, state)

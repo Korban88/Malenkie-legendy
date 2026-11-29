@@ -149,8 +149,8 @@ def test_parent_can_continue_an_exact_book_or_start_over_after_payment(engine, b
                 await tap('new_story')
                 assert f'new_from:{source}' in buttons()
             await tap(f'{"continue" if mode == "continue" else "new_from"}:{source}')
-            confirm = f'edit:{mode}:{source}' if mode == 'continue' else f'keep:{mode}:{source}'
-            assert confirm in buttons()
+            prefix = f'edit:{mode}:{source}:' if mode == 'continue' else f'keep:{mode}:{source}:'
+            confirm = next(code for code in buttons() if code.startswith(prefix))
             await tap(confirm)
             if mode == 'continue':
                 for option in ('purpose:bedtime', 'style:nature', 'img_style:storybook'):

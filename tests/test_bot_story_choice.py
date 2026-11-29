@@ -100,8 +100,8 @@ def test_story_buttons_select_a_book_and_keep_custom_answers(monkeypatch, tmp_pa
         assert not invoices
 
         await tap("continue:32")
-        assert "keep:continue:32" in buttons()
-        await tap("edit:continue:32")
+        old_keep = current("keep:continue:32:")
+        await tap(current("edit:continue:32:"))
         await tap("purpose:confidence")
         await tap("style:adventure")
         await tap("img_style:watercolor")
@@ -121,9 +121,9 @@ def test_story_buttons_select_a_book_and_keep_custom_answers(monkeypatch, tmp_pa
         assert {"new_from:32", "new_from:33", "new_from:34", "new_child"} <= buttons().keys()
         await tap("new_from:32")
         assert buttons()["new_story"] == "Выбрать другого ребёнка"
-        await tap("keep:continue:32")
+        await tap(old_keep)
         assert await state.get_state() == app.Form.profile_options.state
-        await tap("keep:new:32")
+        await tap(current("keep:new:32:"))
         fresh_photo = current("photo:no:")
         assert fresh_photo != old_photo
         await tap(old_photo)
@@ -172,8 +172,9 @@ def test_story_buttons_select_a_book_and_keep_custom_answers(monkeypatch, tmp_pa
                        if op.args[1].__api_method__ == "sendMessage")
         assert "заново выбрать цель и стиль иллюстраций" in summary
         assert "Сказка на ночь" in summary and "Акварель" in summary
-        assert buttons()["keep:continue:30"] == "Подтвердить параметры"
-        await tap("keep:continue:30")
+        confirm = current("keep:continue:30:")
+        assert buttons()[confirm] == "Подтвердить параметры"
+        await tap(confirm)
         await tap(current("photo:no:"))
         assert await state.get_state() == app.Form.invoice_retry.state
         await tap(current("invoice:"))
@@ -184,7 +185,7 @@ def test_story_buttons_select_a_book_and_keep_custom_answers(monkeypatch, tmp_pa
         await say(start)
         await tap("new_story")
         await tap("new_from:32")
-        await tap("keep:new:32")
+        await tap(current("keep:new:32:"))
         await tap(current("photo:no:"))
         assert invoices[-1]["story_mode"] == "new" and invoices[-1]["child_id"] == 7
         assert "source_story_id" not in invoices[-1] and invoices[-1].get("source_code") == source
