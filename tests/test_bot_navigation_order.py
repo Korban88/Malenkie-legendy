@@ -449,7 +449,7 @@ def test_profile_confirmation_is_bound_to_form_nonce(monkeypatch, tmp_path, acti
             if action == "edit":
                 assert await state.get_state() == app.Form.purpose.state
                 for option in ("purpose:bedtime", "style:adventure", "img_style:watercolor"):
-                    await tap(option)
+                    await tap(current(option + ":"))
                 if mode == "new":
                     # A new story can edit all preferences, not just genre and art.
                     assert await state.get_state() == app.Form.animal.state

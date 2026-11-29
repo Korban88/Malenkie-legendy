@@ -102,9 +102,9 @@ def test_story_buttons_select_a_book_and_keep_custom_answers(monkeypatch, tmp_pa
         await tap("continue:32")
         old_keep = current("keep:continue:32:")
         await tap(current("edit:continue:32:"))
-        await tap("purpose:confidence")
-        await tap("style:adventure")
-        await tap("img_style:watercolor")
+        await tap(current("purpose:confidence:"))
+        await tap(current("style:adventure:"))
+        await tap(current("img_style:watercolor:"))
         old_photo = current("photo:no:")
         await tap(current("note:write:"))
         await say("Пусть сказка поможет решиться попросить о помощи.")
@@ -140,13 +140,13 @@ def test_story_buttons_select_a_book_and_keep_custom_answers(monkeypatch, tmp_pa
         await tap("new_child")
         await say("Нина")
         for action in ("age:7", "gender:female", "purpose:bedtime", "style:magic", "img_style:storybook"):
-            await tap(action)
+            await tap(current(action + ":"))
         await say("Улитка")
         for field, value, limit, step in (
                 ("color", "бирюзовый", 50, app.Form.color), ("hobby", "придумывать звуки", 120, app.Form.hobby),
                 ("place", "театр за кулисами", 120, app.Form.place)):
-            assert buttons()[f"custom:{field}"] == "Свой вариант"
-            await tap(f"custom:{field}")
+            assert buttons()[current(f"custom:{field}:")] == "Свой вариант"
+            await tap(current(f"custom:{field}:"))
             await say(" ")
             await say("а" * (limit + 1))
             assert await state.get_state() == step.state

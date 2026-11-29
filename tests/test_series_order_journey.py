@@ -154,8 +154,8 @@ def test_parent_can_continue_an_exact_book_or_start_over_after_payment(engine, b
             await tap(confirm)
             if mode == 'continue':
                 for option in ('purpose:bedtime', 'style:nature', 'img_style:storybook'):
-                    assert option in buttons()
-                    await tap(option)
+                    choice = next(code for code in buttons() if code.startswith(option + ':'))
+                    await tap(choice)
             await tap(next(code for code in buttons() if code.startswith('photo:no:')))
             invoice = of_kind('sendInvoice')[-1]
             assert invoice.currency == 'XTR' and invoice.prices[0].amount == 150

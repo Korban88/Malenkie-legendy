@@ -193,18 +193,25 @@ def test_synthetic_order_through_real_handlers_and_api(
             def callback(value):
                 return SimpleNamespace(data=value, message=message, answer=AsyncMock())
 
+            def question(value):
+                markup = message.answer.await_args.kwargs["reply_markup"]
+                code = next(b.callback_data for row in markup.inline_keyboard for b in row
+                            if b.callback_data.startswith(value + ":"))
+                assert len(code.encode()) <= 64
+                return callback(code)
+
             await bot.cb_start_story(callback("start_story"), state)
             await bot.form_name(message, state)
-            await bot.cb_age(callback("age:7"), state)
-            await bot.cb_gender(callback("gender:female"), state)
-            await bot.cb_purpose(callback("purpose:bedtime"), state)
-            await bot.cb_style(callback("style:magical"), state)
-            await bot.cb_img_style(callback("img_style:watercolor"), state)
+            await bot.cb_age(question("age:7"), state)
+            await bot.cb_gender(question("gender:female"), state)
+            await bot.cb_purpose(question("purpose:bedtime"), state)
+            await bot.cb_style(question("style:magic"), state)
+            await bot.cb_img_style(question("img_style:watercolor"), state)
             message.text = "лиса"
             await bot.form_animal(message, state)
-            await bot.cb_color(callback("color:синий"), state)
-            await bot.cb_hobby(callback("hobby:рисование"), state)
-            await bot.cb_place(callback("place:лес"), state)
+            await bot.cb_color(question("color:синий"), state)
+            await bot.cb_hobby(question("hobby:рисование"), state)
+            await bot.cb_place(question("place:лес"), state)
             if with_photo:
                 await bot.cb_photo_choice(callback("photo:yes"), state)
                 message.photo = [SimpleNamespace(file_id="synthetic-photo-reference")]

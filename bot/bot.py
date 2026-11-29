@@ -133,6 +133,37 @@ def kb_start() -> InlineKeyboardMarkup:
     ])
 
 
+async def _question_keyboard(state: FSMContext, markup: InlineKeyboardMarkup) -> InlineKeyboardMarkup:
+    key = (await state.get_data()).get("form_nonce")
+    if not isinstance(key, str) or re.fullmatch(r"[0-9a-f]{32}", key) is None:
+        # Never accept legacy unversioned choices. Their callback explains how to restart.
+        return markup
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=button.text, callback_data=f"{button.callback_data}:{key}")
+        for button in row] for row in markup.inline_keyboard])
+
+
+async def _question_button(call: CallbackQuery, state: FSMContext,
+                           markup: InlineKeyboardMarkup, expected_step: "State", *, remove_markup: bool = True) -> str | None:
+    payload, separator, key = call.data.rpartition(":")
+    data = await state.get_data()
+    expected_state = getattr(expected_step, "state", expected_step)
+    allowed = {button.callback_data for row in markup.inline_keyboard for button in row}
+    if (await state.get_state() != expected_state
+            or not separator or re.fullmatch(r"[0-9a-f]{32}", key) is None
+            or key != data.get("form_nonce") or data.get("profile_selection_id") is not None
+            or payload not in allowed):
+        await call.answer("Эта кнопка относится к другой анкете. Используйте текущую или начните заново через /start.", show_alert=True)
+        return None
+    if remove_markup:
+        await call.message.edit_reply_markup(reply_markup=None)
+        if (_form_identity(await state.get_data()) != _form_identity(data)
+                or await state.get_state() != expected_state):
+            await call.answer("Анкета уже изменилась.", show_alert=True)
+            return None
+    return payload.split(":", 1)[1]
+
+
 def kb_age() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=str(a), callback_data=f"age:{a}") for a in range(3, 7)],
@@ -713,7 +744,7 @@ async def form_name(message: Message, state: FSMContext):
     await _answer_step(
         message, 'ask_age',
         f"Замечательно, {name}! 🌟\n\nСколько лет ребёнку?",
-        reply_markup=kb_age(),
+        reply_markup=await _question_keyboard(state, kb_age()),
     )
     await state.set_state(Form.age)
 
@@ -724,15 +755,17 @@ async def form_name(message: Message, state: FSMContext):
 
 @dp.callback_query(Form.age, F.data.startswith("age:"))
 async def cb_age(call: CallbackQuery, state: FSMContext):
-    age = int(call.data.split(":")[1])
+    age_value = await _question_button(call, state, kb_age(), Form.age)
+    if age_value is None:
+        return
+    age = int(age_value)
     await state.update_data(age=age)
-    await call.message.edit_reply_markup(reply_markup=None)
+    await state.set_state(Form.gender)
     await _answer_step(
         call.message, 'ask_gender',
         f"Отлично, {age_word(age)} — запомнил! 👶\n\nМальчик или девочка?",
-        reply_markup=kb_gender(),
+        reply_markup=await _question_keyboard(state, kb_gender()),
     )
-    await state.set_state(Form.gender)
     await call.answer()
 
 
@@ -742,18 +775,19 @@ async def cb_age(call: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(Form.gender, F.data.startswith("gender:"))
 async def cb_gender(call: CallbackQuery, state: FSMContext):
-    gender = call.data.split(":")[1]
+    gender = await _question_button(call, state, kb_gender(), Form.gender)
+    if gender is None:
+        return
     gender_labels = {"male": "Мальчик 👦", "female": "Девочка 👧"}
     await state.update_data(gender=gender)
-    await call.message.edit_reply_markup(reply_markup=None)
+    await state.set_state(Form.purpose)
     await _answer_step(
         call.message, 'ask_purpose',
         f"{gender_labels.get(gender, gender)} — понял!\n\n"
         "✨ Какую роль сыграет эта сказка для вашего ребёнка?\n\n"
         "Выбери то, что сейчас важнее всего:",
-        reply_markup=kb_purpose(),
+        reply_markup=await _question_keyboard(state, kb_purpose()),
     )
-    await state.set_state(Form.purpose)
     await call.answer()
 
 
@@ -763,15 +797,16 @@ async def cb_gender(call: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(Form.purpose, F.data.startswith("purpose:"))
 async def cb_purpose(call: CallbackQuery, state: FSMContext):
-    purpose = call.data.split(":")[1]
+    purpose = await _question_button(call, state, kb_purpose(), Form.purpose)
+    if purpose is None:
+        return
     await state.update_data(purpose=purpose)
-    await call.message.edit_reply_markup(reply_markup=None)
+    await state.set_state(Form.style)
     await _answer_step(
         call.message, 'ask_style',
         f"Цель — {PURPOSE_LABELS.get(purpose, purpose)}.\n\nКакой жанр сказки выбираем?",
-        reply_markup=kb_style(),
+        reply_markup=await _question_keyboard(state, kb_style()),
     )
-    await state.set_state(Form.style)
     await call.answer()
 
 
@@ -781,9 +816,11 @@ async def cb_purpose(call: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(Form.style, F.data.startswith("style:"))
 async def cb_style(call: CallbackQuery, state: FSMContext):
-    style = call.data.split(":")[1]
+    style = await _question_button(call, state, kb_style(), Form.style)
+    if style is None:
+        return
     await state.update_data(style=style)
-    await call.message.edit_reply_markup(reply_markup=None)
+    await state.set_state(Form.img_style)
     await _answer_step(
         call.message, 'ask_img_style',
         "🖼 Выбери стиль иллюстраций:\n\n"
@@ -793,9 +830,8 @@ async def cb_style(call: CallbackQuery, state: FSMContext):
         "• 🎬 Pixar — объёмный 3D-мультфильм\n"
         "• 🖍 Мультик — яркий плоский мультяшный стиль\n"
         "• 📖 Книжная — классическая книжная иллюстрация",
-        reply_markup=kb_img_style(),
+        reply_markup=await _question_keyboard(state, kb_img_style()),
     )
-    await state.set_state(Form.img_style)
     await call.answer()
 
 
@@ -805,7 +841,9 @@ async def cb_style(call: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(Form.img_style, F.data.startswith("img_style:"))
 async def cb_img_style(call: CallbackQuery, state: FSMContext):
-    img_style = call.data.split(":")[1]
+    img_style = await _question_button(call, state, kb_img_style(), Form.img_style)
+    if img_style is None:
+        return
     style_names = {
         'watercolor': 'Акварель 🎨',
         'ghibli':     'Студия Гибли 🌸',
@@ -815,7 +853,6 @@ async def cb_img_style(call: CallbackQuery, state: FSMContext):
         'storybook':  'Книжная 📖',
     }
     await state.update_data(image_style=img_style)
-    await call.message.edit_reply_markup(reply_markup=None)
 
     data = await state.get_data()
     if data.get("story_mode") == "continue":
@@ -824,6 +861,7 @@ async def cb_img_style(call: CallbackQuery, state: FSMContext):
         return
     name = data.get("child_name", "Герой")
 
+    await state.set_state(Form.animal)
     await _answer_step(
         call.message, 'ask_animal',
         f"{style_names.get(img_style, img_style)} — отличный выбор! 🌟\n\n"
@@ -831,7 +869,6 @@ async def cb_img_style(call: CallbackQuery, state: FSMContext):
         "Напиши любое — оно станет волшебным другом в сказке!\n"
         "(например: кот, дракон, единорог, лиса, черепаха...)",
     )
-    await state.set_state(Form.animal)
     await call.answer()
 
 
@@ -849,7 +886,7 @@ async def form_animal(message: Message, state: FSMContext):
     await _answer_step(
         message, 'ask_color',
         f"Отличный выбор — {animal}! 🌟\n\nКакой любимый цвет?",
-        reply_markup=kb_color(),
+        reply_markup=await _question_keyboard(state, kb_color()),
     )
     await state.set_state(Form.color)
 
@@ -866,21 +903,25 @@ async def _save_preference(message: Message, state: FSMContext, field: str, valu
     await state.update_data(**{field: value})
     if field == "favorite_color":
         await state.set_state(Form.hobby)
-        await _answer_step(message, "ask_hobby", "Чем ребёнок больше всего любит заниматься?", reply_markup=kb_hobby())
+        await _answer_step(message, "ask_hobby", "Чем ребёнок больше всего любит заниматься?", reply_markup=await _question_keyboard(state, kb_hobby()))
     elif field == "hobby":
         await state.set_state(Form.place)
-        await _answer_step(message, "ask_place", "Где ребёнку хотелось бы оказаться в сказке?", reply_markup=kb_place())
+        await _answer_step(message, "ask_place", "Где ребёнку хотелось бы оказаться в сказке?", reply_markup=await _question_keyboard(state, kb_place()))
     else:
         await _ask_photo(message, state)
 
 
-@dp.callback_query(Form.color, F.data == "custom:color")
-@dp.callback_query(Form.hobby, F.data == "custom:hobby")
-@dp.callback_query(Form.place, F.data == "custom:place")
-async def custom_preference(call: CallbackQuery):
+@dp.callback_query(Form.color, F.data.regexp(r"^custom:color(?::[0-9a-f]{32})?$"))
+@dp.callback_query(Form.hobby, F.data.regexp(r"^custom:hobby(?::[0-9a-f]{32})?$"))
+@dp.callback_query(Form.place, F.data.regexp(r"^custom:place(?::[0-9a-f]{32})?$"))
+async def custom_preference(call: CallbackQuery, state: FSMContext):
+    parts = call.data.split(":", 2)
+    keyboard = {"color": kb_color, "hobby": kb_hobby, "place": kb_place}.get(parts[1] if len(parts) > 1 else "")
+    if keyboard is None or await _question_button(call, state, keyboard(), getattr(Form, parts[1]), remove_markup=False) is None:
+        return
     prompts = {"custom:color": "Какой цвет любит ребёнок?", "custom:hobby": "Чем любит заниматься ребёнок?",
                "custom:place": "В каком месте будет происходить сказка?"}
-    await call.message.answer(prompts[call.data] + " Напишите свой вариант одним сообщением.")
+    await call.message.answer(prompts[f"custom:{parts[1]}"] + " Напишите свой вариант одним сообщением.")
     await call.answer()
 
 
@@ -895,8 +936,10 @@ async def written_preference(message: Message, state: FSMContext):
 
 @dp.callback_query(Form.color, F.data.startswith("color:"))
 async def cb_color(call: CallbackQuery, state: FSMContext):
-    await call.message.edit_reply_markup(reply_markup=None)
-    await _save_preference(call.message, state, "favorite_color", call.data.split(":", 1)[1])
+    value = await _question_button(call, state, kb_color(), Form.color)
+    if value is None:
+        return
+    await _save_preference(call.message, state, "favorite_color", value)
     await call.answer()
 
 
@@ -906,8 +949,10 @@ async def cb_color(call: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(Form.hobby, F.data.startswith("hobby:"))
 async def cb_hobby(call: CallbackQuery, state: FSMContext):
-    await call.message.edit_reply_markup(reply_markup=None)
-    await _save_preference(call.message, state, "hobby", call.data.split(":", 1)[1])
+    value = await _question_button(call, state, kb_hobby(), Form.hobby)
+    if value is None:
+        return
+    await _save_preference(call.message, state, "hobby", value)
     await call.answer()
 
 
@@ -917,8 +962,10 @@ async def cb_hobby(call: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(Form.place, F.data.startswith("place:"))
 async def cb_place(call: CallbackQuery, state: FSMContext):
-    await call.message.edit_reply_markup(reply_markup=None)
-    await _save_preference(call.message, state, "favorite_place", call.data.split(":", 1)[1])
+    value = await _question_button(call, state, kb_place(), Form.place)
+    if value is None:
+        return
+    await _save_preference(call.message, state, "favorite_place", value)
     await call.answer()
 
 
@@ -948,7 +995,7 @@ async def profile_options(call: CallbackQuery, state: FSMContext):
     else:
         await state.set_state(Form.purpose)
         await _answer_step(call.message, "ask_purpose", "Что вы хотите передать ребёнку этой сказкой?",
-                           reply_markup=kb_purpose())
+                           reply_markup=await _question_keyboard(state, kb_purpose()))
     await call.answer()
 
 
