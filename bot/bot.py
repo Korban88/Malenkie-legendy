@@ -956,8 +956,12 @@ async def custom_preference(call: CallbackQuery, state: FSMContext):
 @dp.message(Form.hobby)
 @dp.message(Form.place)
 async def written_preference(message: Message, state: FSMContext):
+    step = {Form.color.state: Form.color, Form.hobby.state: Form.hobby,
+            Form.place.state: Form.place}.get(await state.get_state())
+    if step is None or not await _text_step_current(state, step):
+        return
     field = {Form.color.state: "favorite_color", Form.hobby.state: "hobby",
-             Form.place.state: "favorite_place"}[await state.get_state()]
+             Form.place.state: "favorite_place"}[step.state]
     await _save_preference(message, state, field, (message.text or "").strip())
 
 
@@ -1058,6 +1062,8 @@ async def clear_parent_note(call: CallbackQuery, state: FSMContext):
 
 @dp.message(Form.parent_note)
 async def form_parent_note(message: Message, state: FSMContext):
+    if not await _text_step_current(state, Form.parent_note):
+        return
     note = (message.text or "").strip()
     if not note or len(note) > 4000:
         await message.answer("Напишите пожелание текстом, до 4000 знаков, или нажмите «Без пожелания».")
