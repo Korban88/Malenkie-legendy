@@ -324,6 +324,9 @@ async def _request_payment(trigger_message: Message, state: FSMContext, *, expec
         await trigger_message.answer("Оформите персональную книгу в личном чате с ботом.")
         return
     data = await state.get_data()
+    # A navigation token marks a selection in progress, not an invoiceable form.
+    if data.get("profile_selection_id") is not None:
+        return
     if expected_form is not None and _form_identity(data) != expected_form:
         return
     request_id = data.get("invoice_request_id") or uuid.uuid4().hex
