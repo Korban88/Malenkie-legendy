@@ -1,8 +1,7 @@
 """Regression tests for a locally recorded refund, not a payment provider refund.
 
-The test deliberately changes a synthetic order's status in the isolated test DB.
-No refund API, external payment, provider call or production entitlement policy
-is implied. Preserve the current paid-order guards when implementing refunds.
+Tests use synthetic confirmed refunds or directly staged terminal orders in an
+isolated DB. No refund API, live provider call or production policy is implied.
 """
 from unittest.mock import Mock
 
@@ -15,6 +14,7 @@ from backend.app.services import story_service, telegram_delivery, telegram_libr
 from backend.app.services.story_lineage import story_source
 from backend.app.services.telegram_checkout import (
     accept_telegram_receipt, check_telegram_invoice, create_telegram_invoice,
+    record_confirmed_telegram_refund,
 )
 from test_telegram_checkout import checkout_engine, checkout_postgres, payment, questionnaire
 from test_delivery_reservation import paid
@@ -38,11 +38,11 @@ def test_recorded_refund_cannot_reopen_paid_order(request, fixture, monkeypatch)
         next_invoice = create_telegram_invoice(db, questionnaire(
             story_mode='new', child_id=receipt['child_id'], client_request_id='b' * 32,
         ))
-    # A fixture for a confirmed external refund; the refund transition itself
-    # must be implemented and verified separately.
+    # Synthetic already-confirmed provider refund, not a live payment call.
     with Session(engine) as db:
-        db.get(Order, invoice['order_id']).status = 'refunded'
-        db.commit()
+        assert record_confirmed_telegram_refund(db, event) == {
+            'order_id': invoice['order_id'], 'status': 'refunded', 'replayed': False,
+        }
 
     for attempt in (
         lambda db: create_telegram_invoice(db, form),
@@ -137,3 +137,62 @@ def test_legacy_confirmation_preserves_terminal_state(request, fixture, status, 
         assert order.status == status
         assert order.provider_payment_id == 'synthetic-terminal-charge'
         assert observer.scalar(select(func.count()).select_from(Story)) == 0
+
+
+@pytest.mark.parametrize('fixture', ['checkout_engine', 'checkout_postgres'])
+@pytest.mark.parametrize('changes', [
+    {'external_user_id': 'synthetic-other-owner'},
+    {'currency': 'RUB'},
+    {'total_amount': 149},
+    {'total_amount': True},
+    {'telegram_payment_charge_id': 'synthetic-other-charge'},
+    {'invoice_payload': 'lk1:1:' + '0' * 32},
+])
+def test_confirmed_refund_rejects_mismatched_receipt(request, fixture, changes):
+    engine = request.getfixturevalue(fixture)
+    with Session(engine) as db:
+        invoice = create_telegram_invoice(db, questionnaire(story_mode='new'))
+        event = payment(invoice, telegram_payment_charge_id='synthetic-refund-bound')
+        accept_telegram_receipt(db, event)
+        before = dict(db.get(Order, invoice['order_id']).meta)
+    with Session(engine) as db:
+        with pytest.raises(ValueError):
+            record_confirmed_telegram_refund(db, {**event, **changes})
+        db.rollback()
+    with Session(engine) as db:
+        order = db.get(Order, invoice['order_id'])
+        assert order.status == 'paid'
+        assert order.meta == before
+        assert order.provider_payment_id == event['telegram_payment_charge_id']
+
+
+@pytest.mark.parametrize('fixture', ['checkout_engine', 'checkout_postgres'])
+def test_confirmed_refund_is_durable_and_replay_safe_with_cached_order(request, fixture):
+    engine = request.getfixturevalue(fixture)
+    with Session(engine) as db:
+        invoice = create_telegram_invoice(db, questionnaire(story_mode='new'))
+        event = payment(invoice, telegram_payment_charge_id='synthetic-refund-replay')
+    with Session(engine) as db:
+        with pytest.raises(ValueError):
+            record_confirmed_telegram_refund(db, event)
+        db.rollback()
+        accept_telegram_receipt(db, event)
+        before = dict(db.get(Order, invoice['order_id']).meta)
+    with Session(engine) as stale:
+        cached = stale.get(Order, invoice['order_id'])
+        assert cached.status == 'paid'
+        with Session(engine) as refund:
+            assert record_confirmed_telegram_refund(refund, event)['replayed'] is False
+        with pytest.raises(ValueError, match='no longer available'):
+            accept_telegram_receipt(stale, event)
+        stale.rollback()
+        assert record_confirmed_telegram_refund(stale, event)['replayed'] is True
+    with Session(engine) as db:
+        order = db.get(Order, invoice['order_id'])
+        assert order.status == 'refunded'
+        assert order.provider_payment_id == event['telegram_payment_charge_id']
+        assert order.meta == {**before, 'telegram_refund_v1': {
+            'version': 1, 'currency': 'XTR', 'minor_units': invoice['total_amount'],
+            'telegram_payment_charge_id': event['telegram_payment_charge_id'],
+        }}
+        assert db.scalar(select(func.count()).select_from(Story)) == 0
