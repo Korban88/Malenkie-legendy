@@ -26,6 +26,10 @@ def test_text_question_send_failure(monkeypatch, tmp_path, kind, next_kind, late
     monkeypatch.setattr(app, "_checkout_request", checkout)
     buyer = User(id=831608, first_name="Synthetic", is_bot=False)
     chat = Chat(id=buyer.id, type="private")
+    sender = User(id=app.bot.id, first_name="Synthetic bot", is_bot=True)
+    now = datetime.now(timezone.utc)
+    prompt = Message(message_id=80, chat=chat, date=now, from_user=sender,
+                     text="Synthetic question")
 
     async def exercise():
         state = app.dp.fsm.get_context(bot=app.bot, chat_id=buyer.id, user_id=buyer.id)
@@ -46,21 +50,25 @@ def test_text_question_send_failure(monkeypatch, tmp_path, kind, next_kind, late
                 entered.set()
                 await release.wait()
                 raise TelegramNetworkError(method=method, message="Synthetic send failure")
-            return True
+            return Message(message_id=200 + len(calls), chat=chat, date=now,
+                           from_user=sender, text=method.text).as_(bot)
 
         monkeypatch.setattr(app.bot.session, "make_request", send)
 
         async def feed(update_id):
             update = Update(update_id=update_id, message=Message(
                 message_id=update_id, chat=chat, date=datetime.now(timezone.utc),
-                from_user=buyer, text=answer))
+                from_user=buyer, text=answer, reply_to_message=prompt))
             return await app.dp.feed_update(app.bot, update)
 
         task = None
         try:
             await state.set_state(current)
             await state.set_data(dict(form_nonce=old, invoice_request_id=old, story_mode="new",
-                                      source_code="clip_01a", **{field: "before"}))
+                                      source_code="clip_01a", **{field: "before"},
+                                      text_question=dict(nonce=old, step=current.state,
+                                                         chat_id=chat.id, attempt="c" * 32,
+                                                         message_id=prompt.message_id)))
             original = await state.get_data()
             if case == "success":
                 await feed(81)
