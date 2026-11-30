@@ -105,3 +105,35 @@ def test_recorded_refund_blocks_fresh_and_stale_delivery_candidates(paid):
         assert db.get(Order, args['order_id']).status == 'refunded'
         assert db.get(Story, story_id).status == 'ready'
     assert path.read_bytes() == original_pdf
+
+
+@pytest.mark.parametrize('fixture', ['checkout_engine', 'checkout_postgres'])
+@pytest.mark.parametrize('status', ['refunded', 'cancelled', 'failed'])
+@pytest.mark.parametrize('cached', [False, True])
+def test_legacy_confirmation_preserves_terminal_state(request, fixture, status, cached):
+    from backend.app.services.payment_service import confirm_order
+
+    engine = request.getfixturevalue(fixture)
+    with Session(engine) as db:
+        invoice = create_telegram_invoice(db, questionnaire(story_mode='new'))
+        receipt = accept_telegram_receipt(db, payment(
+            invoice, telegram_payment_charge_id='synthetic-terminal-charge'))
+        order_id = receipt['order_id']
+
+    with Session(engine) as delayed:
+        if cached:
+            # Hold a strong reference to an outdated identity-map instance.
+            previous = delayed.get(Order, order_id)
+            assert previous.status == 'paid'
+        with Session(engine) as other:
+            other.get(Order, order_id).status = status
+            other.commit()
+        with pytest.raises(ValueError, match='no longer available'):
+            confirm_order(delayed, order_id, 'synthetic-delayed-confirmation')
+        delayed.rollback()
+
+    with Session(engine) as observer:
+        order = observer.get(Order, order_id)
+        assert order.status == status
+        assert order.provider_payment_id == 'synthetic-terminal-charge'
+        assert observer.scalar(select(func.count()).select_from(Story)) == 0
