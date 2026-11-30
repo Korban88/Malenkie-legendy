@@ -13,8 +13,16 @@ The existing backend owns order and amount validation; idempotency is still
 required on the backend. A storage failure stops the polling iterator instead
 of consuming the update. A supervisor must restart the process after repair.
 
-This patch is limited to durable receipt intake and replay. It does NOT yet
-coordinate pending refunds with automatic or manual PDF delivery, nor protect
-successful-payment events against the same outage, nor initiate real refunds.
-Do not treat this draft as commercial readiness. Verify delivery gating,
-multi-process behavior, end-to-end orders and recovery before release.
+Pending local refunds pause both automatic and manual PDF transport for the
+affected recipient, including while a retry is in backoff. The check is made
+before download, before automatic reservation and immediately before sending.
+Other recipients can still receive their books. If a refund arrives during an
+awaited reservation, no document is sent and the automatic reservation stays
+consumed; later authorized manual retrieval remains possible. An unreadable
+inbox fails closed. Backend authorization and refund state remain authoritative.
+
+This is a single-process delivery gate, not a way to recall a document whose
+transport has already started. It does not guard other independent processes,
+initiate real refunds, or protect successful-payment events against outages.
+Do not treat this draft as commercial readiness. Verify full orders and
+recovery before release.

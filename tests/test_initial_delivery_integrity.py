@@ -70,6 +70,7 @@ def test_first_delivery(case):
     download=AsyncMock(return_value=('fixture.pdf',changed if case=='changed_file' else verified))
     send_image=AsyncMock(return_value=case!='preview_failure')
     ctx=dict(Message=Message,FSMContext=FSMContext,TelegramAPIError=TelegramAPIError,re=re,hashlib=hashlib,httpx=httpx,
+             dp=SimpleNamespace(refund_inbox=None, refund_inbox_required=False),
              BufferedInputFile=lambda content,filename:SimpleNamespace(content=content,filename=filename),
              _download_private_media=download,_checkout_request=check,_send_image=send_image,
              _genitive=lambda s:s,kb_after_story=lambda *a:None)

@@ -104,6 +104,7 @@ else:
 
 class RefundDispatcher(Dispatcher):
     refund_inbox = None
+    refund_inbox_required = False
 
     async def _listen_updates(self, *args, **kwargs):
         # This is the aiogram 3.15 polling seam. Do not advance the upstream
@@ -1361,7 +1362,20 @@ async def _send_pdf(message: Message, pdf_url: str, episode: int, *,
                     recovered: bool = False, choices_for_story: int | None = None) -> bool:
     """Manual retrieval is repeatable; an automatic paid send is at most once."""
     try:
+        inbox = dp.refund_inbox
+
+        def refund_allows_delivery():
+            # Direct synthetic dispatcher tests do not start polling. In the
+            # running bot the durable inbox is mandatory, including shutdown.
+            if inbox is None:
+                return not dp.refund_inbox_required
+            if message.chat.type != "private":
+                return False
+            return inbox.delivery_allowed(str(message.chat.id))
+
         if recovered and automatic_order is None:
+            return False
+        if not refund_allows_delivery():
             return False
         _, content = await _download_private_media(pdf_url, "stories")
         if expected_sha256 is not None and hashlib.sha256(content).hexdigest() != expected_sha256:
@@ -1378,6 +1392,9 @@ async def _send_pdf(message: Message, pdf_url: str, episode: int, *,
                     or not isinstance(expected_sha256, str)
                     or re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None):
                 return False
+            # The refund may have been committed locally during PDF download.
+            if not refund_allows_delivery():
+                return False
             response = await _checkout_request("delivery/reserve-recovered" if recovered else "delivery/reserve", {
                 "order_id": order_id, "story_id": story_id,
                 "external_user_id": recipient, "expected_sha256": expected_sha256,
@@ -1393,6 +1410,11 @@ async def _send_pdf(message: Message, pdf_url: str, episode: int, *,
         if recovered:
             choices_for_story = story_id
         markup = {"reply_markup": kb_after_story(None, episode, "", choices_for_story)} if choices_for_story else {}
+        # Recheck after the awaited reservation/download and immediately
+        # before starting the transport. A consumed automatic reservation is
+        # not retried; authorized manual retrieval remains possible later.
+        if not refund_allows_delivery():
+            return False
         sent = await message.answer_document(
             document=attachment,
             caption="Ваша персональная сказка в PDF",
@@ -1753,6 +1775,7 @@ async def _run_bot():
         raise RuntimeError("Configure an absolute persistent private refund inbox path")
     inbox = await asyncio.to_thread(RefundInbox, path)
     dp.refund_inbox = inbox
+    dp.refund_inbox_required = True
     workers = [asyncio.create_task(_refund_reconciliation_loop(inbox))]
     if os.getenv("LEGENDKIDS_AUTO_RECOVERY_DELIVERY") == "1":
         workers.append(asyncio.create_task(_recovered_delivery_loop(bot)))

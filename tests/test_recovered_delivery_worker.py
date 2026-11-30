@@ -16,6 +16,7 @@ SOURCE = Path(__file__).resolve().parents[1] / 'bot' / 'bot.py'
 def load_handlers(**overrides):
     names = {'_send_pdf', '_dispatch_recovered_page', '_recovered_delivery_loop', '_run_bot'}
     ctx = dict(Message=object, hashlib=hashlib, re=re, asyncio=asyncio,
+               dp=SimpleNamespace(refund_inbox=None, refund_inbox_required=False),
                kb_after_story=lambda url, episode, name, story: ('book-actions', story),
                BufferedInputFile=lambda content, filename: SimpleNamespace(content=content, filename=filename))
     ctx.update(overrides)
@@ -83,3 +84,61 @@ def test_recovered_dispatch(case):
     assert 'delivery/reserve' not in calls
     if case in {'bad_recipient','bad_digest','invalid_page','cursor_only'}: download.assert_not_awaited()
     if case == 'changed': assert 'delivery/reserve-recovered' not in calls
+
+@pytest.mark.parametrize('case', ['pending', 'restart_backoff', 'during_download',
+                                  'during_reserve', 'other_family', 'manual_pending',
+                                  'manual_during_download', 'missing_db', 'required_missing'])
+def test_local_refund_gate_on_real_pdf_handler(case, tmp_path):
+    from bot.refund_inbox import RefundInbox
+
+    path = tmp_path / 'private' / 'refunds.sqlite3'
+    inbox = RefundInbox(path)
+    payload = dict(invoice_payload='synthetic-invoice', external_user_id='101',
+                   currency='XTR', total_amount=150, telegram_payment_charge_id='synthetic-charge')
+    if case in {'pending', 'restart_backoff', 'manual_pending', 'other_family'}:
+        inbox.enqueue({**payload, 'external_user_id': '102'} if case == 'other_family' else payload)
+    if case == 'restart_backoff':
+        assert asyncio.run(inbox.drain_once(AsyncMock(side_effect=TimeoutError()))) == (0, 1)
+        inbox = RefundInbox(path)
+        # Backoff must not open delivery even if no receipt is currently due.
+        assert inbox.pending(now=0) == []
+    if case == 'missing_db':
+        path.unlink()
+
+    buf = BytesIO(); writer = PdfWriter(); writer.add_blank_page(width=100, height=100); writer.write(buf)
+    content = buf.getvalue(); digest = hashlib.sha256(content).hexdigest()
+    locator = '/files/stories/fixture.pdf'
+    manual = case.startswith('manual_')
+    calls = []
+
+    async def download(*args):
+        if case in {'during_download', 'manual_during_download'}:
+            inbox.enqueue(payload)
+        return 'fixture.pdf', content
+
+    async def api(endpoint, data):
+        calls.append(endpoint)
+        if endpoint == 'delivery/reserve-recovered':
+            if case == 'during_reserve':
+                inbox.enqueue(payload)
+            return {'reservation': dict(order_id=3, story_id=4, recipient='101',
+                                        pdf_url=locator, pdf_sha256=digest, token='a'*32)}
+        assert endpoint == 'delivery/acknowledge'
+        return {'acknowledged': True}
+
+    async def send(**kwargs):
+        return SimpleNamespace(chat=SimpleNamespace(type='private', id=101), message_id=17,
+                               document=SimpleNamespace(file_name=kwargs['document'].filename,
+                               file_size=len(content), file_id='synthetic'))
+
+    target = SimpleNamespace(chat=SimpleNamespace(type='private', id=101),
+                             answer_document=AsyncMock(side_effect=send))
+    loader = load_handlers(dp=SimpleNamespace(refund_inbox=None if case == 'required_missing' else inbox,
+                                              refund_inbox_required=True),
+                           _checkout_request=api, _download_private_media=download)
+    result = asyncio.run(loader['_send_pdf'](target, locator, 1, expected_sha256=digest,
+                         automatic_order=None if manual else (3, 4, '101'), recovered=not manual))
+    assert result is (case == 'other_family')
+    assert target.answer_document.await_count == int(case == 'other_family')
+    assert calls == (['delivery/reserve-recovered', 'delivery/acknowledge'] if case == 'other_family'
+                     else ['delivery/reserve-recovered'] if case == 'during_reserve' else [])

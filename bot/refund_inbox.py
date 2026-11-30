@@ -7,6 +7,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import time
 from contextlib import aclosing, contextmanager
@@ -87,6 +88,24 @@ class RefundInbox:
         with self.db() as conn:
             return conn.execute('SELECT digest,payload,attempts FROM refund_inbox WHERE done=0 AND due<=? ORDER BY due,digest LIMIT ?',
                                 (time.time() if now is None else now, limit)).fetchall()
+
+    def delivery_allowed(self, recipient):
+        """Conservative recipient-scoped pause until all refunds are recorded.
+
+        Backoff controls when a receipt is retried, not whether a book can
+        be sent. A missing or unreadable local inbox must fail closed.
+        """
+        if not isinstance(recipient, str) or re.fullmatch(r'[1-9][0-9]{0,15}', recipient) is None:
+            return False
+        try:
+            with self.db() as conn:
+                return conn.execute(
+                    "SELECT 1 FROM refund_inbox WHERE done=0 "
+                    "AND json_extract(payload, '$.external_user_id')=? LIMIT 1",
+                    (recipient,),
+                ).fetchone() is None
+        except (sqlite3.Error, OSError):
+            return False
 
     def retry(self, digest, body, attempts):
         with self.db() as conn:
