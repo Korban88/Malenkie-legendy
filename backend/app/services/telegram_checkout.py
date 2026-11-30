@@ -11,7 +11,7 @@ import json
 import re
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -157,7 +157,7 @@ def _checked_invoice(db: Session, request: TelegramCheckoutCheck) -> Order:
     order = db.scalar(select(Order).where(
         Order.id == int(match.group(1)),
         Order.provider == 'telegram_stars',
-    ).with_for_update())
+    ).with_for_update().execution_options(populate_existing=True))
     if order is None:
         raise ValueError('Invoice or payment details do not match')
     invoice, _, money = _metadata(order)
@@ -250,4 +250,46 @@ def accept_telegram_receipt(db: Session, payload: dict) -> dict:
     except IntegrityError as exc:
         db.rollback()
         raise ValueError('Payment is bound to a different invoice') from exc
+    return response
+
+
+def record_confirmed_telegram_refund(db: Session, payload: dict) -> dict:
+    """Persist an already-confirmed full Stars refund; never initiate one.
+
+    Internal service only. Its caller must independently verify a successful
+    refund with Telegram before passing the original invoice/charge details.
+    Do not expose this as an unverified client refund request. No external
+    provider calls or file deletion occur here.
+    """
+    request = TelegramReceiptCreate.model_validate(payload)
+    _serialize_paid_generation(db, request.model_dump())
+    order = _checked_invoice(db, request)
+    charge = request.telegram_payment_charge_id
+    if order.provider_payment_id != charge or order.status not in ('paid', 'refunded'):
+        raise ValueError('Refund does not match an eligible paid invoice')
+
+    receipt = {'version': 1, 'currency': request.currency,
+               'minor_units': request.total_amount,
+               'telegram_payment_charge_id': charge}
+    meta = dict(order.meta or {})
+    previous = meta.get('telegram_refund_v1')
+    replayed = order.status == 'refunded'
+    if replayed:
+        if previous != receipt:
+            raise ValueError('Recorded refund is missing or does not match')
+    else:
+        if previous is not None:
+            raise ValueError('Refund state is inconsistent')
+        # PostgreSQL buyer/charge and row locks serialize this with generation
+        # and payment receipt processing. The conditional write also prevents
+        # an outdated order from overwriting a terminal status.
+        result = db.execute(update(Order).where(
+            Order.id == order.id, Order.provider == 'telegram_stars',
+            Order.status == 'paid', Order.provider_payment_id == charge,
+        ).values(status='refunded', meta={**meta, 'telegram_refund_v1': receipt})
+          .execution_options(synchronize_session=False))
+        if result.rowcount != 1:
+            raise ValueError('Refund state changed; retry with a fresh transaction')
+    response = {'order_id': order.id, 'status': 'refunded', 'replayed': replayed}
+    db.commit()
     return response
