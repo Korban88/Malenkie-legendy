@@ -964,7 +964,10 @@ async def cb_style(call: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(Form.img_style, F.data.startswith("img_style:"))
 async def cb_img_style(call: CallbackQuery, state: FSMContext):
-    img_style = await _question_button(call, state, kb_img_style(), Form.img_style)
+    before = await state.get_data()
+    is_continuation = before.get("story_mode") == "continue"
+    img_style = await _question_button(call, state, kb_img_style(), Form.img_style,
+                                       remove_markup=is_continuation)
     if img_style is None:
         return
     style_names = {
@@ -975,7 +978,8 @@ async def cb_img_style(call: CallbackQuery, state: FSMContext):
         'cartoon':    'Мультик 🖍',
         'storybook':  'Книжная 📖',
     }
-    await state.update_data(image_style=img_style)
+    before = await state.get_data()
+    advanced = await state.update_data(image_style=img_style)
 
     data = await state.get_data()
     if data.get("story_mode") == "continue":
@@ -985,13 +989,26 @@ async def cb_img_style(call: CallbackQuery, state: FSMContext):
     name = data.get("child_name", "Герой")
 
     await state.set_state(Form.animal)
-    await _send_text_question(
-        call.message, state, Form.animal, 'ask_animal',
-        f"{style_names.get(img_style, img_style)} — отличный выбор! 🌟\n\n"
-        f"🐾 Какое любимое животное у {_genitive(name)}?\n\n"
-        "Напиши любое — оно станет волшебным другом в сказке!\n"
-        "(например: кот, дракон, единорог, лиса, черепаха...)",
-    )
+    try:
+        await _send_text_question(
+            call.message, state, Form.animal, 'ask_animal',
+            f"{style_names.get(img_style, img_style)} — отличный выбор! 🌟\n\n"
+            f"🐾 Какое любимое животное у {_genitive(name)}?\n\n"
+            "Напиши любое — оно станет волшебным другом в сказке!\n"
+            "(например: кот, дракон, единорог, лиса, черепаха...)",
+        )
+    except (TelegramAPIError, asyncio.CancelledError, TextQuestionReceiptError):
+        await _rollback_owned_text_transition(state, Form.img_style, Form.animal, before, advanced,
+                                              {"image_style": img_style})
+        raise
+    # The prompt is now bound. Old choices are already rejected by the FSM.
+    # Optional UI cleanup must not undo the committed question.
+    current = await state.get_data()
+    if current.get("form_nonce") == before.get("form_nonce"):
+        try:
+            await call.message.edit_reply_markup(reply_markup=None)
+        except TelegramAPIError:
+            pass
     await call.answer()
 
 
@@ -1153,12 +1170,19 @@ async def _current_form_button(call: CallbackQuery, state: FSMContext) -> bool:
 async def ask_parent_note(call: CallbackQuery, state: FSMContext):
     if not await _current_form_button(call, state):
         return
+    if not await _text_step_current(state, Form.photo_choice):
+        return
+    before = await state.get_data()
     suffix = call.data.removeprefix("note:write")
     await state.set_state(Form.parent_note)
-    await _send_text_question(call.message, state, Form.parent_note, None,
-                              "Что важно учесть в этой книге? Напишите пожелание одним сообщением.",
-                              reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                                  InlineKeyboardButton(text="Без пожелания", callback_data=f"note:clear{suffix}")]]))
+    try:
+        await _send_text_question(call.message, state, Form.parent_note, None,
+                                  "Что важно учесть в этой книге? Напишите пожелание одним сообщением.",
+                                  reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                                      InlineKeyboardButton(text="Без пожелания", callback_data=f"note:clear{suffix}")]]))
+    except (TelegramAPIError, asyncio.CancelledError, TextQuestionReceiptError):
+        await _rollback_owned_text_transition(state, Form.photo_choice, Form.parent_note, before, before, {})
+        raise
     await call.answer()
 
 
