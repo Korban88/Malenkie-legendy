@@ -1363,15 +1363,24 @@ async def _send_pdf(message: Message, pdf_url: str, episode: int, *,
     """Manual retrieval is repeatable; an automatic paid send is at most once."""
     try:
         inbox = dp.refund_inbox
+        guard_recipient = None
+        ticket = None
+        if inbox is not None:
+            if message.chat.type != "private":
+                return False
+            guard_recipient = str(message.chat.id)
+            ticket = inbox.delivery_ticket(guard_recipient)
+            if ticket is None:
+                return False
 
         def refund_allows_delivery():
             # Direct synthetic dispatcher tests do not start polling. In the
             # running bot the durable inbox is mandatory, including shutdown.
+            if dp.refund_inbox is not inbox:
+                return False
             if inbox is None:
                 return not dp.refund_inbox_required
-            if message.chat.type != "private":
-                return False
-            return inbox.delivery_allowed(str(message.chat.id))
+            return inbox.delivery_allowed(guard_recipient, ticket=ticket)
 
         if recovered and automatic_order is None:
             return False
@@ -1406,6 +1415,21 @@ async def _send_pdf(message: Message, pdf_url: str, episode: int, *,
                     or claim.get("pdf_sha256") != expected_sha256
                     or not isinstance(claim.get("token"), str)
                     or re.fullmatch(r"[0-9a-f]{32}", claim["token"]) is None):
+                return False
+        if automatic_order is None and inbox is not None:
+            # The callback's first library authorization may already be stale.
+            # Reauthorize the exact book after downloading, within the ticket.
+            if (type(choices_for_story) is not int or choices_for_story <= 0
+                    or not isinstance(expected_sha256, str)
+                    or re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None
+                    or not refund_allows_delivery()):
+                return False
+            book = await _checkout_request(f"library/{choices_for_story}", {
+                "external_user_id": guard_recipient,
+            })
+            if (not isinstance(book, dict) or book.get("pdf_url") != pdf_url
+                    or book.get("pdf_sha256") != expected_sha256
+                    or book.get("episode_number") != episode):
                 return False
         if recovered:
             choices_for_story = story_id

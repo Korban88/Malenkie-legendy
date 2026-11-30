@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import time
 from contextlib import aclosing, contextmanager
 from pathlib import Path
@@ -55,6 +56,12 @@ class RefundInbox:
         fd = os.open(self.path, os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0), 0o600)
         os.close(fd)
         self._drain_lock = asyncio.Lock()
+        # A receipt can be reconciled while an authorized send awaits I/O.
+        # Keep a process-local generation per recipient so that clearing
+        # the pending row cannot reopen that already-started delivery.
+        self._delivery_lock = threading.RLock()
+        self._delivery_versions = {}
+        self._write_failed = False
         with self.db() as conn:
             conn.execute('''CREATE TABLE IF NOT EXISTS refund_inbox (
                 digest TEXT PRIMARY KEY, payload TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
@@ -77,9 +84,21 @@ class RefundInbox:
     def enqueue(self, payload):
         body = canonical(payload)
         digest = hashlib.sha256(body.encode()).hexdigest()
-        with self.db() as conn:
-            conn.execute('INSERT OR IGNORE INTO refund_inbox(digest,payload,due) VALUES(?,?,?)',
-                         (digest, body, time.time()))
+        with self._delivery_lock:
+            try:
+                with self.db() as conn:
+                    inserted = conn.execute(
+                        'INSERT OR IGNORE INTO refund_inbox(digest,payload,due) VALUES(?,?,?)',
+                        (digest, body, time.time()),
+                    ).rowcount == 1
+            except Exception:
+                # A failed durable write stops polling. Do not start new
+                # deliveries from this process before it is repaired/restarted.
+                self._write_failed = True
+                raise
+            if inserted:
+                owner = payload['external_user_id']
+                self._delivery_versions[owner] = self._delivery_versions.get(owner, 0) + 1
         return digest
 
     def pending(self, *, now=None, limit=16):
@@ -89,23 +108,36 @@ class RefundInbox:
             return conn.execute('SELECT digest,payload,attempts FROM refund_inbox WHERE done=0 AND due<=? ORDER BY due,digest LIMIT ?',
                                 (time.time() if now is None else now, limit)).fetchall()
 
-    def delivery_allowed(self, recipient):
+    def delivery_ticket(self, recipient):
+        """Capture a generation before any awaited delivery authorization."""
+        with self._delivery_lock:
+            if not self.delivery_allowed(recipient):
+                return None
+            return self._delivery_versions.get(recipient, 0)
+
+    def delivery_allowed(self, recipient, *, ticket=None):
         """Conservative recipient-scoped pause until all refunds are recorded.
 
         Backoff controls when a receipt is retried, not whether a book can
         be sent. A missing or unreadable local inbox must fail closed.
+        A ticket also rejects a refund that arrived and was already reconciled
+        after the authorization began. Tickets never leave this process.
         """
         if not isinstance(recipient, str) or re.fullmatch(r'[1-9][0-9]{0,15}', recipient) is None:
             return False
-        try:
-            with self.db() as conn:
-                return conn.execute(
-                    "SELECT 1 FROM refund_inbox WHERE done=0 "
-                    "AND json_extract(payload, '$.external_user_id')=? LIMIT 1",
-                    (recipient,),
-                ).fetchone() is None
-        except (sqlite3.Error, OSError):
-            return False
+        with self._delivery_lock:
+            if self._write_failed or (ticket is not None
+                    and ticket != self._delivery_versions.get(recipient, 0)):
+                return False
+            try:
+                with self.db() as conn:
+                    return conn.execute(
+                        "SELECT 1 FROM refund_inbox WHERE done=0 "
+                        "AND json_extract(payload, '$.external_user_id')=? LIMIT 1",
+                        (recipient,),
+                    ).fetchone() is None
+            except (sqlite3.Error, OSError):
+                return False
 
     def retry(self, digest, body, attempts):
         with self.db() as conn:

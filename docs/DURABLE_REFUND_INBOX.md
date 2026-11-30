@@ -16,10 +16,15 @@ of consuming the update. A supervisor must restart the process after repair.
 Pending local refunds pause both automatic and manual PDF transport for the
 affected recipient, including while a retry is in backoff. The check is made
 before download, before automatic reservation and immediately before sending.
-Other recipients can still receive their books. If a refund arrives during an
-awaited reservation, no document is sent and the automatic reservation stays
-consumed; later authorized manual retrieval remains possible. An unreadable
-inbox fails closed. Backend authorization and refund state remain authoritative.
+Other recipients can still receive their books. A process-local per-recipient
+ticket is captured before delivery I/O and invalidated by a new durable receipt,
+even if that receipt has already been reconciled by the time I/O completes.
+A manual send reauthorizes the exact book through the protected library after
+download, within the ticket. An automatic reservation consumed before a
+refund is not retried; later authorized manual retrieval remains possible.
+An unreadable inbox fails closed; a failed enqueue latches delivery closed in
+that process until restart. Backend authorization and refund state remain
+authoritative.
 
 This is a single-process delivery gate, not a way to recall a document whose
 transport has already started. It does not guard other independent processes,
