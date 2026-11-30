@@ -179,8 +179,25 @@ def test_synthetic_order_through_real_handlers_and_api(
                 from_user=SimpleNamespace(id=42),
                 text="Лена", answer=AsyncMock(), answer_photo=AsyncMock(),
                 answer_document=AsyncMock(), answer_invoice=AsyncMock(),
-                edit_reply_markup=AsyncMock(),
+                edit_reply_markup=AsyncMock(), reply_to_message=None,
             )
+
+            sent_questions = []
+
+            async def accept_message(text, **kwargs):
+                receipt = SimpleNamespace(chat=message.chat,
+                                          message_id=1000 + len(sent_questions),
+                                          text=text)
+                sent_questions.append(receipt)
+                return receipt
+
+            message.answer.side_effect = accept_message
+
+            def reply_to_latest_question():
+                receipt = sent_questions[-1]
+                assert receipt.chat.id == message.chat.id and type(receipt.message_id) is int
+                assert receipt.message_id > 0
+                message.reply_to_message = receipt
 
             async def accept_document(**kwargs):
                 attachment = kwargs["document"]
@@ -208,6 +225,7 @@ def test_synthetic_order_through_real_handlers_and_api(
             await bot.select_book(callback("new_story"), state)
             assert await state.get_state() == bot.Form.name.state
             assert len((await state.get_data())["form_nonce"]) == 32
+            reply_to_latest_question()
             await bot.form_name(message, state)
             await bot.cb_age(question("age:7"), state)
             await bot.cb_gender(question("gender:female"), state)
@@ -215,6 +233,7 @@ def test_synthetic_order_through_real_handlers_and_api(
             await bot.cb_style(question("style:magic"), state)
             await bot.cb_img_style(question("img_style:watercolor"), state)
             message.text = "лиса"
+            reply_to_latest_question()
             await bot.form_animal(message, state)
             await bot.cb_color(question("color:синий"), state)
             await bot.cb_hobby(question("hobby:рисование"), state)
