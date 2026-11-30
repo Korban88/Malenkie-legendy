@@ -69,7 +69,16 @@ def test_preference_text_current_form(monkeypatch, tmp_path, kind, field, follow
             else:
                 await app.dp.feed_update(app.bot, Update(update_id=81, message=message))
             if case in ("valid", "valid_continuation"):
-                assert await state.get_data() == {**data, field: "synthetic answer"}
+                actual = await state.get_data()
+                expected = {**data, field: "synthetic answer"}
+                if kind in ("color", "hobby"):
+                    prompt_binding = actual.pop("text_question")
+                    expected.pop("text_question")
+                    assert prompt_binding["nonce"] == key
+                    assert prompt_binding["step"] == getattr(app.Form, following).state
+                    assert prompt_binding["chat_id"] == chat.id
+                    assert prompt_binding["message_id"] == 201
+                assert actual == expected
                 assert await state.get_state() == getattr(app.Form, following).state
                 assert len(sends) == 1
             else:

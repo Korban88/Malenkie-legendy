@@ -367,7 +367,17 @@ def test_profile_confirmation_is_bound_to_form_nonce(monkeypatch, tmp_path, acti
     private = Chat(id=buyer.id, type="private")
     seq = count(1)
     invoices = []
-    sent = AsyncMock(return_value=True)
+    receipts = {}
+
+    async def transport(bot, method, **kwargs):
+        if method.__api_method__ == "sendMessage":
+            receipt = Message(message_id=next(seq), chat=private, date=datetime.now(timezone.utc),
+                              from_user=sender, text=method.text).as_(bot)
+            receipts[receipt.message_id] = receipt
+            return receipt
+        return True
+
+    sent = AsyncMock(side_effect=transport)
     monkeypatch.setattr(app.bot.session, "make_request", sent)
 
     async def exercise():
@@ -401,13 +411,16 @@ def test_profile_confirmation_is_bound_to_form_nonce(monkeypatch, tmp_path, acti
             await app.dp.feed_update(app.bot, Update(update_id=next(seq), callback_query=query))
 
         async def say(value):
+            binding = (await state.get_data())["text_question"]
+            receipt = receipts[binding["message_id"]]
+            assert receipt.chat.id == private.id
             msg = Message(message_id=next(seq), chat=private, date=datetime.now(timezone.utc),
-                          from_user=buyer, text=value)
+                          from_user=buyer, text=value, reply_to_message=receipt)
             await app.dp.feed_update(app.bot, Update(update_id=next(seq), message=msg))
 
         def current(prefix):
             return next(b.callback_data for c in reversed(sent.await_args_list)
-                        if c.args[1].__api_method__ == "sendMessage" and c.args[1].reply_markup
+                        if c.args[1].__api_method__ == "sendMessage" and getattr(c.args[1].reply_markup, "inline_keyboard", None)
                         for row in c.args[1].reply_markup.inline_keyboard for b in row
                         if b.callback_data and b.callback_data.startswith(prefix))
 

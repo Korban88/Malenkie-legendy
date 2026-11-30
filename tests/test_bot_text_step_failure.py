@@ -12,6 +12,10 @@ from aiogram.types import Chat, Message, Update, User
 @pytest.mark.parametrize("kind,next_kind,later_kind,field,answer,normalized", [
     ("name", "age", "gender", "child_name", "Synthetic", "Synthetic"),
     ("animal", "color", "hobby", "favorite_animal", "CAT", "cat"),
+    ("color", "hobby", "place", "favorite_color", "blue", "blue"),
+    ("hobby", "place", "photo_choice", "hobby", "drawing", "drawing"),
+    ("place", "photo_choice", "awaiting_payment", "favorite_place", "forest", "forest"),
+    ("parent_note", "photo_choice", "awaiting_payment", "parent_note", "quiet", "quiet"),
 ])
 @pytest.mark.parametrize("case", [
     "success", "failed_retry", "late_reset", "late_new_form",
@@ -94,10 +98,13 @@ def test_text_question_send_failure(monkeypatch, tmp_path, kind, next_kind, late
                 release.set()
                 with pytest.raises(TelegramNetworkError):
                     await asyncio.wait_for(task, 2)
-                if case == "failed_retry":
+                if case in ("failed_retry", "late_new_data"):
                     assert await state.get_state() == current.state
-                    assert await state.get_data() == original
+                    expected = original if case == "failed_retry" else {**original, "unrelated": "changed"}
+                    assert await state.get_data() == expected
                     await feed(82)
+                    if case == "late_new_data":
+                        assert (await state.get_data())["unrelated"] == "changed"
                 else:
                     assert await state.get_data() == expected_data
                     assert await state.get_state() == expected_step
@@ -107,7 +114,7 @@ def test_text_question_send_failure(monkeypatch, tmp_path, kind, next_kind, late
             data = await state.get_data()
             assert data[field] == normalized
             assert data["form_nonce"] == old and data["source_code"] == "clip_01a"
-            assert len(calls) == (2 if case == "failed_retry" else 1)
+            assert len(calls) == (2 if case in ("failed_retry", "late_new_data") else 1)
         finally:
             release.set()
             if task is not None:

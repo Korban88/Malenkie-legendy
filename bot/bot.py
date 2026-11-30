@@ -19,6 +19,7 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardMarkup,
     InlineKeyboardButton,
+    ForceReply,
     BufferedInputFile,
     FSInputFile,
     LabeledPrice,
@@ -514,7 +515,7 @@ async def _begin_new_hero(message: Message, state: FSMContext):
     form_key = uuid.uuid4().hex
     await state.update_data(story_mode="new", form_nonce=form_key, invoice_request_id=form_key, **source)
     await state.set_state(Form.name)
-    await _answer_step(message, "ask_name", "Как зовут ребёнка, который станет героем новой сказки?")
+    await _send_text_question(message, state, Form.name, "ask_name", "Как зовут ребёнка, который станет героем новой сказки?")
 
 
 async def _show_books(message: Message, reader_id: int, before: int | None = None,
@@ -742,6 +743,102 @@ async def _text_step_current(state: FSMContext, expected_step: "State") -> bool:
             and data.get("profile_selection_id") is None)
 
 
+class TextQuestionReceiptError(RuntimeError):
+    """The transport did not return a usable question identity."""
+
+
+async def _send_text_question(target: Message, state: FSMContext, step: "State",
+                              step_id: str | None, text: str, **kwargs):
+    if not await _text_step_current(state, step):
+        return
+    before = await state.get_data()
+    previous = before.get("text_question")
+    if (isinstance(previous, dict) and previous.get("nonce") == before.get("form_nonce")
+            and previous.get("step") == step.state and previous.get("chat_id") == target.chat.id
+            and previous.get("message_id") is None):
+        # The same question already has an in-flight send. Keep its ownership.
+        return
+    marker = {"nonce": before["form_nonce"], "step": step.state,
+              "chat_id": target.chat.id, "attempt": uuid.uuid4().hex,
+              "message_id": None}
+    await state.update_data(text_question=marker)
+    # ForceReply keeps the normal typing UI for text-only/custom questions.
+    # Hybrid questions retain their inline choices, with explicit reply guidance.
+    if kwargs.get("reply_markup") is None:
+        kwargs["reply_markup"] = ForceReply(force_reply=True)
+    else:
+        text += "\n\nЧтобы написать свой вариант, ответьте на это сообщение."
+    try:
+        sent = (await _answer_step(target, step_id, text, **kwargs) if step_id is not None
+                else await target.answer(text, **kwargs))
+    except (TelegramAPIError, asyncio.CancelledError):
+        current = await state.get_data()
+        if (await _text_step_current(state, step) and current.get("text_question") == marker):
+            if "text_question" in before:
+                current["text_question"] = before["text_question"]
+            else:
+                current.pop("text_question", None)
+            await state.set_data(current)
+        raise
+    current = await state.get_data()
+    if await _text_step_current(state, step) and current.get("text_question") == marker:
+        receipt_chat = getattr(getattr(sent, "chat", None), "id", None)
+        receipt_id = getattr(sent, "message_id", None)
+        if receipt_chat == marker["chat_id"] and type(receipt_id) is int and receipt_id > 0:
+            await state.update_data(text_question={**marker, "message_id": receipt_id})
+        else:
+            if "text_question" in before:
+                current["text_question"] = before["text_question"]
+            else:
+                current.pop("text_question", None)
+            await state.set_data(current)
+            # Returning normally would commit a transition to a question that
+            # cannot be answered. Let the caller's guarded rollback run.
+            raise TextQuestionReceiptError("Text question has no usable message identity")
+    return sent
+
+
+async def _text_answer_current(message: Message, state: FSMContext, step: "State") -> bool:
+    if not await _text_step_current(state, step):
+        return False
+    data = await state.get_data()
+    prompt = data.get("text_question")
+    if (not isinstance(prompt, dict) or prompt.get("nonce") != data.get("form_nonce")
+            or prompt.get("step") != step.state or prompt.get("chat_id") != message.chat.id
+            or type(prompt.get("message_id")) is not int
+            or prompt["message_id"] <= 0):
+        return False
+    reply = message.reply_to_message
+    # IDs identify messages; the Bot API does not promise chronological ordering.
+    # An unbound answer cannot establish which of two identical questions it answers.
+    if reply is not None and reply.chat.id == message.chat.id and reply.message_id == prompt["message_id"]:
+        return True
+    await message.answer("Ответьте на последний вопрос бота через «Ответить» или воспользуйтесь кнопками.")
+    return False
+
+
+async def _rollback_owned_text_transition(state: FSMContext, expected_step: "State",
+                                          next_step: "State", before: dict, advanced: dict,
+                                          changes: dict):
+    current = await state.get_data()
+    if (await state.get_state() != next_step.state
+            or current.get("form_nonce") != before.get("form_nonce")
+            or current.get("profile_selection_id") is not None
+            or current.get("text_question") != advanced.get("text_question")):
+        return
+    # Do not revert a newer write to a field this transition owns.
+    if any(key not in current or current[key] != advanced[key] for key in changes):
+        return
+    # An unrelated field is not ownership evidence. Retain its current value.
+    for key in changes:
+        if key in before:
+            current[key] = before[key]
+        else:
+            current.pop(key, None)
+    await state.set_data(current)
+    await state.set_state(expected_step)
+
+
 async def _advance_text_step(message: Message, state: FSMContext, expected_step: "State",
                              next_step: "State", step_id: str, text: str, keyboard, **changes):
     if not await _text_step_current(state, expected_step):
@@ -750,20 +847,19 @@ async def _advance_text_step(message: Message, state: FSMContext, expected_step:
     advanced = await state.update_data(**changes)
     await state.set_state(next_step)
     try:
-        await _answer_step(message, step_id, text,
-                           reply_markup=await _question_keyboard(state, keyboard))
-    except TelegramAPIError:
-        # Do not undo a newer selection or a callback that already used the prompt.
-        if (await state.get_state() == next_step.state
-                and await state.get_data() == advanced):
-            await state.set_data(before)
-            await state.set_state(expected_step)
+        markup = await _question_keyboard(state, keyboard)
+        if next_step in (Form.color, Form.hobby, Form.place):
+            await _send_text_question(message, state, next_step, step_id, text, reply_markup=markup)
+        else:
+            await _answer_step(message, step_id, text, reply_markup=markup)
+    except (TelegramAPIError, asyncio.CancelledError, TextQuestionReceiptError):
+        await _rollback_owned_text_transition(state, expected_step, next_step, before, advanced, changes)
         raise
 
 
 @dp.message(Form.name)
 async def form_name(message: Message, state: FSMContext):
-    if not await _text_step_current(state, Form.name):
+    if not await _text_answer_current(message, state, Form.name):
         return
     name = (message.text or "").strip()
     if not name or len(name) > 50:
@@ -889,8 +985,8 @@ async def cb_img_style(call: CallbackQuery, state: FSMContext):
     name = data.get("child_name", "Герой")
 
     await state.set_state(Form.animal)
-    await _answer_step(
-        call.message, 'ask_animal',
+    await _send_text_question(
+        call.message, state, Form.animal, 'ask_animal',
         f"{style_names.get(img_style, img_style)} — отличный выбор! 🌟\n\n"
         f"🐾 Какое любимое животное у {_genitive(name)}?\n\n"
         "Напиши любое — оно станет волшебным другом в сказке!\n"
@@ -905,7 +1001,7 @@ async def cb_img_style(call: CallbackQuery, state: FSMContext):
 
 @dp.message(Form.animal)
 async def form_animal(message: Message, state: FSMContext):
-    if not await _text_step_current(state, Form.animal):
+    if not await _text_answer_current(message, state, Form.animal):
         return
     animal = (message.text or "").strip().lower()
     if not animal or len(animal) > 50:
@@ -922,20 +1018,33 @@ async def form_animal(message: Message, state: FSMContext):
 # Шаг 8: Любимый цвет
 # ---------------------------------------------------------------------------
 
+async def _advance_to_photo(message: Message, state: FSMContext, expected_step: "State", **changes):
+    if not await _text_step_current(state, expected_step):
+        return
+    before = await state.get_data()
+    advanced = await state.update_data(**changes)
+    try:
+        await _ask_photo(message, state)
+    except (TelegramAPIError, asyncio.CancelledError):
+        await _rollback_owned_text_transition(state, expected_step, Form.photo_choice, before, advanced, changes)
+        raise
+
+
 async def _save_preference(message: Message, state: FSMContext, field: str, value: str):
     limit = 50 if field == "favorite_color" else 120
     if not value or len(value) > limit:
         await message.answer(f"Напишите свой вариант одним сообщением, до {limit} знаков.")
         return
-    await state.update_data(**{field: value})
     if field == "favorite_color":
-        await state.set_state(Form.hobby)
-        await _answer_step(message, "ask_hobby", "Чем ребёнок больше всего любит заниматься?", reply_markup=await _question_keyboard(state, kb_hobby()))
+        await _advance_text_step(message, state, Form.color, Form.hobby, "ask_hobby",
+                                 "Чем ребёнок больше всего любит заниматься?", kb_hobby(),
+                                 favorite_color=value)
     elif field == "hobby":
-        await state.set_state(Form.place)
-        await _answer_step(message, "ask_place", "Где ребёнку хотелось бы оказаться в сказке?", reply_markup=await _question_keyboard(state, kb_place()))
-    else:
-        await _ask_photo(message, state)
+        await _advance_text_step(message, state, Form.hobby, Form.place, "ask_place",
+                                 "Где ребёнку хотелось бы оказаться в сказке?", kb_place(),
+                                 hobby=value)
+    elif field == "favorite_place":
+        await _advance_to_photo(message, state, Form.place, favorite_place=value)
 
 
 @dp.callback_query(Form.color, F.data.regexp(r"^custom:color(?::[0-9a-f]{32})?$"))
@@ -948,7 +1057,8 @@ async def custom_preference(call: CallbackQuery, state: FSMContext):
         return
     prompts = {"custom:color": "Какой цвет любит ребёнок?", "custom:hobby": "Чем любит заниматься ребёнок?",
                "custom:place": "В каком месте будет происходить сказка?"}
-    await call.message.answer(prompts[f"custom:{parts[1]}"] + " Напишите свой вариант одним сообщением.")
+    await _send_text_question(call.message, state, getattr(Form, parts[1]), None,
+                              prompts[f"custom:{parts[1]}"] + " Напишите свой вариант одним сообщением.")
     await call.answer()
 
 
@@ -958,7 +1068,7 @@ async def custom_preference(call: CallbackQuery, state: FSMContext):
 async def written_preference(message: Message, state: FSMContext):
     step = {Form.color.state: Form.color, Form.hobby.state: Form.hobby,
             Form.place.state: Form.place}.get(await state.get_state())
-    if step is None or not await _text_step_current(state, step):
+    if step is None or not await _text_answer_current(message, state, step):
         return
     field = {Form.color.state: "favorite_color", Form.hobby.state: "hobby",
              Form.place.state: "favorite_place"}[step.state]
@@ -1045,7 +1155,8 @@ async def ask_parent_note(call: CallbackQuery, state: FSMContext):
         return
     suffix = call.data.removeprefix("note:write")
     await state.set_state(Form.parent_note)
-    await call.message.answer("Что важно учесть в этой книге? Напишите пожелание одним сообщением.",
+    await _send_text_question(call.message, state, Form.parent_note, None,
+                              "Что важно учесть в этой книге? Напишите пожелание одним сообщением.",
                               reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                                   InlineKeyboardButton(text="Без пожелания", callback_data=f"note:clear{suffix}")]]))
     await call.answer()
@@ -1062,14 +1173,13 @@ async def clear_parent_note(call: CallbackQuery, state: FSMContext):
 
 @dp.message(Form.parent_note)
 async def form_parent_note(message: Message, state: FSMContext):
-    if not await _text_step_current(state, Form.parent_note):
+    if not await _text_answer_current(message, state, Form.parent_note):
         return
     note = (message.text or "").strip()
     if not note or len(note) > 4000:
         await message.answer("Напишите пожелание текстом, до 4000 знаков, или нажмите «Без пожелания».")
         return
-    await state.update_data(parent_note=note)
-    await _ask_photo(message, state)
+    await _advance_to_photo(message, state, Form.parent_note, parent_note=note)
 
 # ---------------------------------------------------------------------------
 # Шаг 11: Выбор — добавить фото или нет

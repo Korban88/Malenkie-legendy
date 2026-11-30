@@ -21,7 +21,17 @@ def test_story_buttons_select_a_book_and_keep_custom_answers(monkeypatch, tmp_pa
     events = count(1)
     invoices = []
     invoice_attempts = []
-    sent = AsyncMock(return_value=True)
+    receipts = {}
+
+    async def transport(bot, method, **kwargs):
+        if method.__api_method__ == "sendMessage":
+            receipt = Message(message_id=next(events), chat=private, date=datetime.now(timezone.utc),
+                              from_user=sender, text=method.text).as_(bot)
+            receipts[receipt.message_id] = receipt
+            return receipt
+        return True
+
+    sent = AsyncMock(side_effect=transport)
     monkeypatch.setattr(app.bot.session, "make_request", sent)
     defaults = dict(age=7, gender="female", style="adventure", image_style="watercolor",
                     purpose="friendship", favorite_animal="улитка", favorite_color="бирюзовый",
@@ -65,7 +75,17 @@ def test_story_buttons_select_a_book_and_keep_custom_answers(monkeypatch, tmp_pa
                        from_user=author, text=text)
 
     async def say(text):
-        await app.dp.feed_update(app.bot, Update(update_id=next(events), message=message(buyer, text)))
+        incoming = message(buyer, text)
+        state = app.dp.fsm.get_context(bot=app.bot, chat_id=buyer.id, user_id=buyer.id)
+        if not text.startswith("/") and await state.get_state() in {
+                app.Form.name.state, app.Form.animal.state, app.Form.color.state,
+                app.Form.hobby.state, app.Form.place.state, app.Form.parent_note.state}:
+            binding = (await state.get_data())["text_question"]
+            receipt = receipts[binding["message_id"]]
+            assert receipt.chat.id == private.id
+            incoming = Message(message_id=incoming.message_id, chat=private, date=incoming.date,
+                               from_user=buyer, text=text, reply_to_message=receipt)
+        await app.dp.feed_update(app.bot, Update(update_id=next(events), message=incoming))
 
     async def tap(data):
         number = next(events)
@@ -76,7 +96,7 @@ def test_story_buttons_select_a_book_and_keep_custom_answers(monkeypatch, tmp_pa
     def buttons():
         for call in reversed(sent.await_args_list):
             method = call.args[1]
-            if method.__api_method__ == "sendMessage" and method.reply_markup:
+            if method.__api_method__ == "sendMessage" and getattr(method.reply_markup, "inline_keyboard", None):
                 return {b.callback_data: b.text for row in method.reply_markup.inline_keyboard for b in row}
         raise AssertionError("No menu")
 

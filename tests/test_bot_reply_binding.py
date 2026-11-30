@@ -1,8 +1,4 @@
-"""Pin known stale text-answer behavior through the actual dispatcher.
-
-Only the observed stale-answer mutation is an expected failure. Remove the
-strict xfail marks when the reply-binding fix is integrated. Synthetic transport.
-"""
+"""Protect text-question identity through the actual dispatcher (synthetic transport)."""
 import asyncio
 import importlib
 from datetime import datetime, timezone
@@ -26,10 +22,7 @@ class StaleReplyAccepted(AssertionError):
 ])
 @pytest.mark.parametrize("case", [
     "current",
-    pytest.param("old", marks=pytest.mark.xfail(
-        strict=True, raises=StaleReplyAccepted, reason="Known stale reply mutation")),
-    pytest.param("unbound", marks=pytest.mark.xfail(
-        strict=True, raises=StaleReplyAccepted, reason="Known unbound reply mutation")),
+    "old", "unbound",
 ])
 def test_text_reply_binding_dispatcher(monkeypatch, tmp_path, kind, field, following, answer, case):
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456789:SYNTHETIC_TEST_ONLY")
