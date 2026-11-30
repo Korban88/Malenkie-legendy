@@ -110,3 +110,46 @@ def test_bad_backend_receipt_not_acknowledged(tmp_path,bad):
     inbox.enqueue(PAYLOAD)
     assert asyncio.run(inbox.drain_once(AsyncMock(return_value=bad))) == (0,1)
     assert len(inbox.pending(now=float('inf'))) == 1
+
+
+def test_successful_payment_is_durable_before_real_dispatcher_offset(tmp_path, monkeypatch):
+    from aiogram.types import SuccessfulPayment
+    from bot.paid_inbox import PaidReceiptInbox
+
+    monkeypatch.setenv('TELEGRAM_BOT_TOKEN', '123456789:SYNTHETIC_TEST_ONLY')
+    app = importlib.import_module('bot.bot')
+    refund = RefundInbox(tmp_path / 'private' / 'events.sqlite3')
+    paid = PaidReceiptInbox(refund)
+    monkeypatch.setattr(app.dp, 'refund_inbox', refund)
+    monkeypatch.setattr(app.dp, 'paid_inbox', paid)
+    monkeypatch.setattr(app.dp, 'refund_inbox_required', True)
+    first = Update(update_id=71, message=Message(
+        message_id=71, date=datetime.now(timezone.utc), chat=Chat(id=801, type='private'),
+        from_user=User(id=801, is_bot=False, first_name='Synthetic'),
+        successful_payment=SuccessfulPayment(currency='XTR', total_amount=150,
+            invoice_payload='lk1:7:'+'a'*32, telegram_payment_charge_id='synthetic-charge',
+            provider_payment_charge_id='synthetic-provider')))
+    offsets = []
+
+    async def request(bot, method, **kwargs):
+        offsets.append(method.offset)
+        if len(offsets) == 1:
+            return [first]
+        assert len(PaidReceiptInbox(RefundInbox(refund.path)).pending(now=float('inf'))) == 1
+        return [update(72, refunded=False)]
+
+    monkeypatch.setattr(app.bot.session, 'make_request', AsyncMock(side_effect=request))
+
+    async def run():
+        events = app.dp._listen_updates(app.bot, polling_timeout=1)
+        try:
+            assert (await anext(events)).update_id == 71
+            assert offsets == [None]
+            assert len(paid.pending(now=float('inf'))) == 1
+            # Deliberately do not dispatch the payment handler.
+            assert (await anext(events)).update_id == 72
+            assert offsets == [None, 72]
+        finally:
+            await events.aclose()
+
+    asyncio.run(run())

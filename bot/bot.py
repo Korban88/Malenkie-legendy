@@ -98,12 +98,15 @@ async def _answer_step(target: Message, step_id: str, text: str, **kwargs) -> Me
 # Support both the package import in CI and the standalone bot entry point.
 if __package__:
     from .refund_inbox import RefundInbox, persist_before_yield, refund_payload
+    from .paid_inbox import PaidReceiptInbox
 else:
     from refund_inbox import RefundInbox, persist_before_yield, refund_payload
+    from paid_inbox import PaidReceiptInbox
 
 
 class RefundDispatcher(Dispatcher):
     refund_inbox = None
+    paid_inbox = None
     refund_inbox_required = False
 
     async def _listen_updates(self, *args, **kwargs):
@@ -112,8 +115,11 @@ class RefundDispatcher(Dispatcher):
         from contextlib import aclosing
         if self.refund_inbox is None:
             raise RuntimeError("Durable refund inbox is not configured")
+        if self.refund_inbox_required and self.paid_inbox is None:
+            raise RuntimeError("Durable payment inbox is not configured")
         upstream = super()._listen_updates(*args, **kwargs)
-        async with aclosing(persist_before_yield(upstream, self.refund_inbox)) as updates:
+        async with aclosing(persist_before_yield(upstream, self.refund_inbox,
+                                                 paid_inbox=self.paid_inbox)) as updates:
             async for update in updates:
                 yield update
 
@@ -1791,6 +1797,19 @@ async def _refund_reconciliation_loop(inbox):
         await asyncio.sleep(2)
 
 
+async def _paid_reconciliation_loop(inbox):
+    # Only receipt registration and ready-state reconciliation. This worker
+    # never calls generation, payment initiation or Telegram transport.
+    while True:
+        try:
+            _, failed = await inbox.drain_once(_checkout_request)
+            if failed:
+                logging.getLogger(__name__).warning("Payment reconciliation remains pending")
+        except Exception:
+            logging.getLogger(__name__).warning("Payment inbox scan failed")
+        await asyncio.sleep(2)
+
+
 async def _run_bot():
     # A missing/unwritable durable directory is a startup error, not permission
     # to consume payment service events with memory-only state.
@@ -1798,9 +1817,12 @@ async def _run_bot():
     if not path or not Path(path).is_absolute():
         raise RuntimeError("Configure an absolute persistent private refund inbox path")
     inbox = await asyncio.to_thread(RefundInbox, path)
+    paid_inbox = await asyncio.to_thread(PaidReceiptInbox, inbox)
     dp.refund_inbox = inbox
+    dp.paid_inbox = paid_inbox
     dp.refund_inbox_required = True
-    workers = [asyncio.create_task(_refund_reconciliation_loop(inbox))]
+    workers = [asyncio.create_task(_refund_reconciliation_loop(inbox)),
+               asyncio.create_task(_paid_reconciliation_loop(paid_inbox))]
     if os.getenv("LEGENDKIDS_AUTO_RECOVERY_DELIVERY") == "1":
         workers.append(asyncio.create_task(_recovered_delivery_loop(bot)))
     try:
@@ -1810,6 +1832,7 @@ async def _run_bot():
             worker.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
         dp.refund_inbox = None
+        dp.paid_inbox = None
 
 
 if __name__ == "__main__":

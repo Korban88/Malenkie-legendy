@@ -172,11 +172,14 @@ class RefundInbox:
         return confirmed, failed
 
 
-async def persist_before_yield(updates, inbox):
+async def persist_before_yield(updates, inbox, *, paid_inbox=None):
     """Persist before the underlying aiogram iterator can advance its offset."""
     async with aclosing(updates):
         async for update in updates:
-            payload = refund_payload(getattr(update, 'message', None))
+            message = getattr(update, 'message', None)
+            payload = refund_payload(message)
             if payload is not None:
                 await asyncio.to_thread(inbox.enqueue, payload)
+            if paid_inbox is not None and getattr(message, 'successful_payment', None) is not None:
+                await asyncio.to_thread(paid_inbox.capture, message)
             yield update

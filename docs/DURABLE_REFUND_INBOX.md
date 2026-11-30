@@ -31,3 +31,26 @@ transport has already started. It does not guard other independent processes,
 initiate real refunds, or protect successful-payment events against outages.
 Do not treat this draft as commercial readiness. Verify full orders and
 recovery before release.
+
+
+## Successful-payment reconciliation (draft)
+
+The same persistent SQLite file now includes a paid receipt table. A private
+successful-payment update is committed before the polling iterator yields it.
+A bounded reconciliation loop retries the existing authenticated receipts
+endpoint after a timeout or restart; it does not initiate a payment, invoke a
+model, or send a book. A response must match the invoice order, child, payer,
+and charge. Registration without a ready story retains the minimal receipt for
+recovery. A ready story response retires the receipt payload, not the delivery
+obligation. A confirmed exact refund also retires the payload; an unresolved
+refund does not prevent registering the original charge. Completed digests
+prevent replay from resurrecting an event.
+
+The existing successful-payment handler still starts generation on live
+updates. This change does not yet restart generation when the process stopped
+after receipt registration but before generation. A subsequent recovery
+worker must use the authoritative paid snapshot, enforce generation budgets and
+refund eligibility, and avoid reissuing provider work after a partial failure.
+Unsupported legacy invoices and rejected receipts still need operator
+reconciliation. Do not equate this local SQLite test or backend receipt status
+with a complete, delivered family order.
