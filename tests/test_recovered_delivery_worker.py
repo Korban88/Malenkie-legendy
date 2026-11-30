@@ -93,7 +93,7 @@ def test_local_refund_gate_on_real_pdf_handler(case, tmp_path):
 
     path = tmp_path / 'private' / 'refunds.sqlite3'
     inbox = RefundInbox(path)
-    payload = dict(invoice_payload='synthetic-invoice', external_user_id='101',
+    payload = dict(invoice_payload='lk1:3:'+'a'*32, external_user_id='101',
                    currency='XTR', total_amount=150, telegram_payment_charge_id='synthetic-charge')
     if case in {'pending', 'restart_backoff', 'manual_pending', 'other_family'}:
         inbox.enqueue({**payload, 'external_user_id': '102'} if case == 'other_family' else payload)
@@ -153,7 +153,7 @@ def test_inflight_refund_ticket_and_manual_reauthorization(case, tmp_path):
     path = tmp_path / 'private' / 'refunds.sqlite3'
     inbox = RefundInbox(path)
     dispatcher = SimpleNamespace(refund_inbox=inbox, refund_inbox_required=True)
-    payload = dict(invoice_payload='synthetic-invoice', external_user_id='101',
+    payload = dict(invoice_payload='lk1:3:'+'a'*32, external_user_id='101',
                    currency='XTR', total_amount=150, telegram_payment_charge_id='synthetic-charge')
     manual = case.startswith('manual_') or case == 'reconciled_during_download'
     buf = BytesIO(); writer = PdfWriter(); writer.add_blank_page(width=100, height=100); writer.write(buf)

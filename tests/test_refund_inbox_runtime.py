@@ -9,7 +9,7 @@ from aiogram.types import Chat, Message, RefundedPayment, Update, User
 
 from bot.refund_inbox import RefundInbox
 
-PAYLOAD = dict(invoice_payload='synthetic-invoice', external_user_id='801',
+PAYLOAD = dict(invoice_payload='lk1:7:'+'a'*32, external_user_id='801',
                currency='XTR', total_amount=150, telegram_payment_charge_id='synthetic-charge')
 
 
@@ -18,7 +18,7 @@ def update(uid=71, refunded=True):
         message_id=uid, date=datetime.now(timezone.utc), chat=Chat(id=801, type='private'),
         from_user=User(id=801, is_bot=False, first_name='Synthetic'),
         **({'refunded_payment': RefundedPayment(currency='XTR', total_amount=150,
-            invoice_payload='synthetic-invoice', telegram_payment_charge_id='synthetic-charge')}
+            invoice_payload='lk1:7:'+'a'*32, telegram_payment_charge_id='synthetic-charge')}
            if refunded else {'text': 'Synthetic'})))
 
 

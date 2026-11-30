@@ -156,9 +156,13 @@ class RefundInbox:
         async with self._drain_lock:
             for digest, body, attempts in await asyncio.to_thread(self.pending, now=now, limit=limit):
                 try:
-                    receipt = await request('refund-receipts', json.loads(body))
-                    if (not isinstance(receipt,dict) or receipt.get('status') != 'refunded'
-                        or type(receipt.get('order_id')) is not int or receipt['order_id'] <= 0
+                    payload = json.loads(body)
+                    receipt = await request('refund-receipts', payload)
+                    invoice = re.fullmatch(r'lk1:([1-9][0-9]{0,18}):[a-f0-9]{32}', payload['invoice_payload'])
+                    if (not invoice or not isinstance(receipt,dict) or receipt.get('status') != 'refunded'
+                        or type(receipt.get('order_id')) is not int
+                        or not 0 < receipt['order_id'] <= 2147483647
+                        or receipt['order_id'] != int(invoice.group(1))
                         or type(receipt.get('replayed')) is not bool):
                         raise ValueError('Invalid refund acknowledgement')
                 except asyncio.CancelledError:

@@ -169,3 +169,32 @@ def test_polling_disk_failure_closes_upstream_without_ack(tmp_path):
     asyncio.run(run())
     assert offsets == [] and closed == [True]
     assert not refund.path.exists()
+
+
+@pytest.mark.parametrize('bad_order',[8,2147483648,True,0])
+def test_refund_ack_for_other_order_does_not_retire_paid_event(tmp_path,bad_order):
+    refund, inbox = make(tmp_path)
+    refund.enqueue(PAYLOAD)
+    inbox.capture(message())
+    wrong = AsyncMock(return_value=dict(status='refunded',order_id=bad_order,replayed=True))
+    assert asyncio.run(refund.drain_once(wrong,now=float('inf'))) == (0,1)
+    assert len(RefundInbox(refund.path).pending(now=float('inf'))) == 1
+    assert not refund.delivery_allowed('801')
+    assert refund.delivery_allowed('802')
+    assert len(PaidReceiptInbox(RefundInbox(refund.path)).pending(now=float('inf'))) == 1
+    correct = AsyncMock(return_value=dict(status='refunded',order_id=7,replayed=True))
+    assert asyncio.run(refund.drain_once(correct,now=float('inf'))) == (1,0)
+    assert refund.pending(now=float('inf')) == []
+    assert inbox.pending(now=float('inf')) == []
+    assert rows(inbox) == [(0,1,'')]
+
+
+def test_unknown_invoice_cannot_be_retired_by_refund_ack(tmp_path):
+    refund, inbox = make(tmp_path)
+    legacy = {**PAYLOAD,'invoice_payload':'unknown-invoice'}
+    refund.enqueue(legacy)
+    inbox.enqueue(legacy)
+    ack = AsyncMock(return_value=dict(status='refunded',order_id=7,replayed=False))
+    assert asyncio.run(refund.drain_once(ack,now=float('inf'))) == (0,1)
+    assert len(refund.pending(now=float('inf'))) == 1
+    assert len(inbox.pending(now=float('inf'))) == 1
