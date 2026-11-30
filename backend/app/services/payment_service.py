@@ -1,7 +1,7 @@
 import hashlib
 import json
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from ..models import Child, Order, User
@@ -108,11 +108,17 @@ def create_order(
 
 
 def confirm_order(db: Session, order_id: int, provider_payment_id: str | None = None) -> Order:
-    order = db.get(Order, order_id)
-    if not order:
-        raise ValueError('Order not found')
-    order.status = 'paid'
-    order.provider_payment_id = provider_payment_id
+    # The predicate is part of the write: a cached Order or concurrent refund
+    # must not allow a terminal state to be overwritten.
+    result = db.execute(update(Order).where(
+        Order.id == order_id, Order.status.in_(('created', 'paid')),
+    ).values(status='paid', provider_payment_id=provider_payment_id)
+      .execution_options(synchronize_session=False))
+    if result.rowcount != 1:
+        if db.scalar(select(Order.id).where(Order.id == order_id)) is None:
+            raise ValueError('Order not found')
+        raise ValueError('Order is no longer available for confirmation')
     db.commit()
+    order = db.get(Order, order_id)
     db.refresh(order)
     return order
