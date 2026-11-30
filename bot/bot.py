@@ -95,9 +95,31 @@ async def _answer_step(target: Message, step_id: str, text: str, **kwargs) -> Me
     return await target.answer(text, **kwargs)
 
 
+# Support both the package import in CI and the standalone bot entry point.
+if __package__:
+    from .refund_inbox import RefundInbox, persist_before_yield, refund_payload
+else:
+    from refund_inbox import RefundInbox, persist_before_yield, refund_payload
+
+
+class RefundDispatcher(Dispatcher):
+    refund_inbox = None
+
+    async def _listen_updates(self, *args, **kwargs):
+        # This is the aiogram 3.15 polling seam. Do not advance the upstream
+        # offset on a failed local write, even when handlers run as tasks.
+        from contextlib import aclosing
+        if self.refund_inbox is None:
+            raise RuntimeError("Durable refund inbox is not configured")
+        upstream = super()._listen_updates(*args, **kwargs)
+        async with aclosing(persist_before_yield(upstream, self.refund_inbox)) as updates:
+            async for update in updates:
+                yield update
+
+
 bot = Bot(BOT_TOKEN)
 storage = MemoryStorage()
-dp = Dispatcher(storage=storage)
+dp = RefundDispatcher(storage=storage)
 
 
 # ---------------------------------------------------------------------------
@@ -445,27 +467,18 @@ async def pre_checkout(query: PreCheckoutQuery, state: FSMContext):
 
 @dp.message(F.refunded_payment)
 async def refunded_payment_handler(message: Message):
-    # The payer is the private chat, not necessarily the service message sender.
-    # This is an incoming Telegram service event, never a request to pay/refund.
-    if message.chat.type != "private" or message.chat.id <= 0:
+    payload = refund_payload(message)
+    if payload is None:
         return
-    refund = message.refunded_payment
-    if refund is None:
-        return
-    try:
-        receipt = await _checkout_request("refund-receipts", {
-            "invoice_payload": refund.invoice_payload,
-            "external_user_id": str(message.chat.id),
-            "currency": refund.currency,
-            "total_amount": refund.total_amount,
-            "telegram_payment_charge_id": refund.telegram_payment_charge_id,
-        })
-        if receipt.get("status") != "refunded":
-            raise ValueError("Refund recording not confirmed")
-    except Exception:
-        # Never claim persistence or change a newer questionnaire on failure.
-        # Durable inbox / reconciliation of an unavailable backend is separate.
-        logging.getLogger(__name__).warning("Confirmed Telegram refund could not be recorded")
+    inbox = dp.refund_inbox
+    if inbox is None:
+        raise RuntimeError("Durable refund inbox is not configured")
+    # Polling already persisted the event. Direct dispatcher calls must also
+    # persist it, and an exact replay is harmless.
+    await asyncio.to_thread(inbox.enqueue, payload)
+    _, failed = await inbox.drain_once(_checkout_request)
+    if failed:
+        logging.getLogger(__name__).warning("Confirmed Telegram refund could not be recorded; queued for retry")
 
 
 @dp.message(F.successful_payment)
@@ -1721,16 +1734,35 @@ async def _recovered_delivery_loop(transport):
         await asyncio.sleep(15)
 
 
+async def _refund_reconciliation_loop(inbox):
+    while True:
+        try:
+            _, failed = await inbox.drain_once(_checkout_request)
+            if failed:
+                logging.getLogger(__name__).warning("Refund reconciliation remains pending")
+        except Exception:
+            logging.getLogger(__name__).warning("Refund inbox scan failed")
+        await asyncio.sleep(2)
+
+
 async def _run_bot():
-    worker = None
+    # A missing/unwritable durable directory is a startup error, not permission
+    # to consume payment service events with memory-only state.
+    path = os.getenv("LEGENDKIDS_REFUND_INBOX_PATH", "")
+    if not path or not Path(path).is_absolute():
+        raise RuntimeError("Configure an absolute persistent private refund inbox path")
+    inbox = await asyncio.to_thread(RefundInbox, path)
+    dp.refund_inbox = inbox
+    workers = [asyncio.create_task(_refund_reconciliation_loop(inbox))]
     if os.getenv("LEGENDKIDS_AUTO_RECOVERY_DELIVERY") == "1":
-        worker = asyncio.create_task(_recovered_delivery_loop(bot))
+        workers.append(asyncio.create_task(_recovered_delivery_loop(bot)))
     try:
         await dp.start_polling(bot)
     finally:
-        if worker is not None:
+        for worker in workers:
             worker.cancel()
-            await asyncio.gather(worker, return_exceptions=True)
+        await asyncio.gather(*workers, return_exceptions=True)
+        dp.refund_inbox = None
 
 
 if __name__ == "__main__":

@@ -21,7 +21,7 @@ from test_telegram_checkout import checkout_engine, checkout_postgres, payment, 
 
 
 @pytest.mark.parametrize("fixture", ["checkout_engine", "checkout_postgres"])
-def test_refund_service_message_is_authenticated_and_durable(request, fixture, monkeypatch):
+def test_refund_service_message_is_authenticated_and_durable(request, fixture, monkeypatch, tmp_path):
     engine = request.getfixturevalue(fixture)
     buyer_id = 831722
     key = "test-only-confirmed-refund-" + "x" * 32
@@ -42,6 +42,8 @@ def test_refund_service_message_is_authenticated_and_durable(request, fixture, m
     api.dependency_overrides[get_db] = sessions
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456789:SYNTHETIC_TEST_ONLY")
     bot = importlib.import_module("bot.bot")
+    inbox = bot.RefundInbox(tmp_path / "private" / "refunds.sqlite3")
+    monkeypatch.setattr(bot.dp, "refund_inbox", inbox)
     monkeypatch.setattr(bot, "BACKEND_URL", "http://refund.test")
     monkeypatch.setattr(bot, "BACKEND_INTERNAL_TOKEN", key)
     original_client = httpx.AsyncClient
@@ -85,7 +87,8 @@ def test_refund_service_message_is_authenticated_and_durable(request, fixture, m
                 message = Message(message_id=500 + index, chat=chat, date=datetime.now(timezone.utc),
                                   from_user=sender, refunded_payment=refunded)
                 await bot.dp.feed_update(bot.bot, Update(update_id=500 + index, message=message))
-            assert requests == [path, path]
+            assert requests == [path]
+            assert inbox.pending(now=float('inf')) == []
             assert await state.get_state() == bot.Form.name.state
             assert await state.get_data() == form
             with Session(engine) as db:
@@ -108,9 +111,11 @@ def test_refund_service_message_is_authenticated_and_durable(request, fixture, m
     asyncio.run(exercise())
 
 
-def test_refund_backend_unavailable_does_not_change_form_or_send_success(monkeypatch, caplog):
+def test_refund_backend_unavailable_does_not_change_form_or_send_success(monkeypatch, caplog, tmp_path):
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456789:SYNTHETIC_TEST_ONLY")
     bot = importlib.import_module("bot.bot")
+    inbox = bot.RefundInbox(tmp_path / "private" / "refunds.sqlite3")
+    monkeypatch.setattr(bot.dp, "refund_inbox", inbox)
     backend = AsyncMock(side_effect=OSError("Synthetic backend outage"))
     monkeypatch.setattr(bot, "_checkout_request", backend)
     outgoing = AsyncMock(side_effect=AssertionError("Unexpected outgoing Telegram call"))
@@ -131,6 +136,7 @@ def test_refund_backend_unavailable_does_not_change_form_or_send_success(monkeyp
                 message_id=601, chat=chat, date=datetime.now(timezone.utc), from_user=buyer,
                 refunded_payment=refund)))
             assert backend.await_count == 1
+            assert len(inbox.pending(now=float('inf'))) == 1
             assert await state.get_state() == bot.Form.name.state and await state.get_data() == before
             outgoing.assert_not_awaited()
         finally:
