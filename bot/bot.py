@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import logging
 import os
 import asyncio
 import uuid
@@ -440,6 +441,31 @@ async def pre_checkout(query: PreCheckoutQuery, state: FSMContext):
         ok=valid,
         error_message=None if valid else "Не удалось подтвердить счёт. Оплата не принята; попробуйте позже.",
     )
+
+
+@dp.message(F.refunded_payment)
+async def refunded_payment_handler(message: Message):
+    # The payer is the private chat, not necessarily the service message sender.
+    # This is an incoming Telegram service event, never a request to pay/refund.
+    if message.chat.type != "private" or message.chat.id <= 0:
+        return
+    refund = message.refunded_payment
+    if refund is None:
+        return
+    try:
+        receipt = await _checkout_request("refund-receipts", {
+            "invoice_payload": refund.invoice_payload,
+            "external_user_id": str(message.chat.id),
+            "currency": refund.currency,
+            "total_amount": refund.total_amount,
+            "telegram_payment_charge_id": refund.telegram_payment_charge_id,
+        })
+        if receipt.get("status") != "refunded":
+            raise ValueError("Refund recording not confirmed")
+    except Exception:
+        # Never claim persistence or change a newer questionnaire on failure.
+        # Durable inbox / reconciliation of an unavailable backend is separate.
+        logging.getLogger(__name__).warning("Confirmed Telegram refund could not be recorded")
 
 
 @dp.message(F.successful_payment)

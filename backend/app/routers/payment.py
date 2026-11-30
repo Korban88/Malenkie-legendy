@@ -11,6 +11,7 @@ from ..services.telegram_checkout import (
     accept_telegram_receipt,
     check_telegram_invoice,
     create_telegram_invoice,
+    record_confirmed_telegram_refund,
 )
 from ..telegram_checkout_schemas import (
     Identifier,
@@ -20,6 +21,7 @@ from ..telegram_checkout_schemas import (
     TelegramPrecheckoutResponse,
     TelegramReceiptCreate,
     TelegramReceiptResponse,
+    TelegramRefundResponse,
 )
 
 router = APIRouter(prefix='/api/payments', tags=['payments'], dependencies=[Depends(require_internal_token)])
@@ -101,6 +103,16 @@ def accept_telegram_receipt_endpoint(payload: TelegramReceiptCreate, db: Session
         return accept_telegram_receipt(db, payload.model_dump())
     except ValueError as exc:
         raise HTTPException(status_code=400, detail='Invoice or payment details do not match') from exc
+
+
+@router.post('/telegram/refund-receipts', response_model=TelegramRefundResponse)
+def record_telegram_refund_endpoint(payload: TelegramReceiptCreate, db: Session = Depends(get_db)):
+    # Trusted bot-to-backend receipt only. This endpoint never initiates a refund.
+    try:
+        return record_confirmed_telegram_refund(db, payload.model_dump())
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail='Refund or payment details do not match') from exc
 
 
 @router.post('/orders')

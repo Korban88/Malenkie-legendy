@@ -85,3 +85,9 @@ class TelegramReceiptResponse(BaseModel):
     ready_story_id: int | None = None
     generation_payload: dict
     photo_file_id: str | None
+
+
+class TelegramRefundResponse(BaseModel):
+    order_id: int
+    status: Literal['refunded']
+    replayed: bool
