@@ -368,10 +368,14 @@ def generate_story(db: Session, payload: dict) -> Story:
     purpose = questionnaire['purpose']
 
     # Record the irreversible boundary before the first potentially billable
-    # request. This is a conservative evidence marker, not a retry lease.
-    # An interrupted attempt may have incurred costs even if no Story survives.
-    if isinstance(paid_order.meta, dict) and paid_order.meta.get('telegram_production_v1') == 'unstarted':
-        paid_order.meta = {**paid_order.meta, 'telegram_production_v1': 'started'}
+    # request. A started attempt without staged assets has an ambiguous cost:
+    # even a duplicate paid event must not start another provider request.
+    # The paid-order lock was reacquired after every earlier checkpoint.
+    production = paid_order.meta if isinstance(paid_order.meta, dict) else {}
+    if 'telegram_production_v1' in production:
+        if production['telegram_production_v1'] != 'unstarted':
+            raise ValueError('Production attempt requires reconciliation before retry')
+        paid_order.meta = {**production, 'telegram_production_v1': 'started'}
         paid_order = _checkpoint_paid_order(db, payload, order_id, user_id, child_id)
         concurrent = db.scalar(order_story)
         if concurrent is not None:
