@@ -124,6 +124,7 @@ def create_telegram_invoice(db: Session, payload: dict) -> dict:
         meta={
             'currency': 'XTR',
             'telegram_auto_delivery_v1': 'enabled',  # New invoices only; never backfill.
+            'telegram_production_v1': 'unstarted',  # Only new invoices have a known pre-provider state.
             'money_v1': money.to_metadata(),
             'telegram_invoice_v1': {
                 'version': 1,

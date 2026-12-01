@@ -367,6 +367,18 @@ def generate_story(db: Session, payload: dict) -> Story:
     image_style = questionnaire['image_style']
     purpose = questionnaire['purpose']
 
+    # Record the irreversible boundary before the first potentially billable
+    # request. This is a conservative evidence marker, not a retry lease.
+    # An interrupted attempt may have incurred costs even if no Story survives.
+    if isinstance(paid_order.meta, dict) and paid_order.meta.get('telegram_production_v1') == 'unstarted':
+        paid_order.meta = {**paid_order.meta, 'telegram_production_v1': 'started'}
+        paid_order = _checkpoint_paid_order(db, payload, order_id, user_id, child_id)
+        concurrent = db.scalar(order_story)
+        if concurrent is not None:
+            if concurrent.child_id != child_id:
+                raise ValueError('Saved story does not belong to this paid child')
+            return _finish_paid_pdf(db, concurrent, questionnaire)
+
     story = Story(
         child_id=child.id,
         order_id=order_id,

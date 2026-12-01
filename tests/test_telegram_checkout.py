@@ -447,3 +447,53 @@ def test_only_new_invoice_enables_automatic_delivery(checkout_engine):
         assert create_telegram_invoice(db, questionnaire()) == invoice
         accept_telegram_receipt(db, payment(invoice, telegram_payment_charge_id='synthetic-legacy'))
         assert 'telegram_auto_delivery_v1' not in db.get(Order, invoice['order_id']).meta
+
+
+def test_production_boundary_survives_provider_failure_and_receipt_replay(checkout_engine, monkeypatch):
+    """Distinguish a saved payment from an attempt that may have incurred costs."""
+    with Session(checkout_engine) as db:
+        invoice = create_telegram_invoice(db, questionnaire(story_mode='new'))
+        request = payment(invoice, telegram_payment_charge_id='synthetic-production-boundary')
+        receipt = accept_telegram_receipt(db, request)
+    order_id = receipt['order_id']
+    with Session(checkout_engine) as observer:
+        assert observer.get(Order, order_id).meta['telegram_production_v1'] == 'unstarted'
+    calls = []
+    def unavailable(*args, **kwargs):
+        with Session(checkout_engine) as observer:
+            assert observer.get(Order, order_id).meta['telegram_production_v1'] == 'started'
+        calls.append('synthetic')
+        raise story_service.PersonalizedTextUnavailable('synthetic provider interruption')
+    monkeypatch.setattr(story_service, 'generate_story_payload', unavailable)
+    images = Mock(side_effect=AssertionError('unexpected image provider'))
+    monkeypatch.setattr(story_service, 'generate_images', images)
+    with Session(checkout_engine) as db:
+        with pytest.raises(story_service.PersonalizedTextUnavailable):
+            story_service.generate_story(db, receipt['generation_payload'])
+    with Session(checkout_engine) as db:
+        replay = accept_telegram_receipt(db, request)
+        assert replay['replayed'] is True
+        assert db.get(Order, order_id).status == 'paid'
+        assert db.get(Order, order_id).meta['telegram_production_v1'] == 'started'
+        assert db.scalar(select(func.count()).select_from(Story)) == 0
+    assert calls == ['synthetic']
+    images.assert_not_called()
+
+
+def test_production_boundary_never_backfilled_or_started_by_pdf_only_replay(checkout_engine, monkeypatch):
+    provider = Mock(side_effect=AssertionError('unexpected text provider'))
+    monkeypatch.setattr(story_service, 'generate_story_payload', provider)
+    with Session(checkout_engine) as db:
+        invoice = create_telegram_invoice(db, questionnaire(story_mode='new'))
+        request = payment(invoice, telegram_payment_charge_id='synthetic-production-legacy')
+        receipt = accept_telegram_receipt(db, request)
+        with pytest.raises(ValueError, match='Saved PDF inputs'):
+            story_service.generate_story(db, {**receipt['generation_payload'], 'resume_pdf_only': True})
+        order = db.get(Order, receipt['order_id'])
+        assert order.meta['telegram_production_v1'] == 'unstarted'
+        order.meta = {k: v for k, v in order.meta.items() if k != 'telegram_production_v1'}
+        db.commit()
+        assert create_telegram_invoice(db, questionnaire(story_mode='new')) == invoice
+        accept_telegram_receipt(db, request)
+        assert 'telegram_production_v1' not in db.get(Order, order.id).meta
+    provider.assert_not_called()
