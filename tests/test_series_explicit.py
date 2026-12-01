@@ -163,7 +163,7 @@ def test_legacy_without_series_uses_exact_existing_book_and_missing_text_blocks_
         assert independent.episode_number == 1
 
 
-def test_paid_source_digest_and_text_failure_hold_receipt_for_retry(checkout_engine, manuscripts, monkeypatch):
+def test_paid_source_digest_and_text_failure_hold_receipt_for_reconciliation(checkout_engine, manuscripts, monkeypatch):
     with Session(checkout_engine) as db:
         first, _ = publish(db, FIRST)
         continuation = {'external_user_id': FIRST['external_user_id'], 'story_mode': 'continue',
@@ -186,8 +186,17 @@ def test_paid_source_digest_and_text_failure_hold_receipt_for_retry(checkout_eng
                 story_service.generate_story(db, receipt['generation_payload'])
         assert db.scalar(select(Story.id).where(Story.order_id == receipt['order_id'])) is None
         recovered = accept_telegram_receipt(db, event)
-        completed = story_service.generate_story(db, recovered['generation_payload'])
-        assert completed.episode_number == 2 and manuscripts[-1]['previous_story']['next_hook'] == original
+        assert recovered['replayed'] is True
+        assert recovered['generation_payload']['source_story_id'] == first.id
+        with pytest.raises(ValueError, match='requires reconciliation'):
+            story_service.generate_story(db, recovered['generation_payload'])
+        paid = db.get(Order, receipt['order_id'])
+        assert paid.status == 'paid'
+        assert paid.meta['telegram_production_v1'] == 'started'
+        assert paid.meta['series_v1']['parent_story_id'] == first.id
+        assert paid.meta['questionnaire_v1']['source_story_id'] == first.id
+        assert db.scalar(select(Story.id).where(Story.order_id == receipt['order_id'])) is None
+        assert len(manuscripts) == 1
 
 
 def test_paid_snapshot_with_empty_series_recovers_explicit_source_without_latest_lookup(checkout_engine, manuscripts):

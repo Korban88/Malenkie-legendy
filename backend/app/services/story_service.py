@@ -448,8 +448,9 @@ def generate_story(db: Session, payload: dict) -> Story:
         story.images_urls = images_urls
         story.status = 'pdf_pending'
     except PersonalizedTextUnavailable:
-        # The durable receipt and its source predate this transaction. A new
-        # paid-event replay can retry text without a failed story blocking it.
+        # The durable receipt and its source predate this transaction.
+        # New invoices keep the started marker: ambiguous provider costs must
+        # be reconciled before another attempt. Older orders have no marker.
         db.rollback()
         raise
     except Exception as exc:
