@@ -54,7 +54,11 @@ class RefundInbox:
         if self.path.parent.stat().st_mode & 0o077:
             raise PermissionError('Refund inbox directory is not private')
         fd = os.open(self.path, os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0), 0o600)
-        os.close(fd)
+        try:
+            st = os.fstat(fd)
+            self._storage_identity = (st.st_dev, st.st_ino)
+        finally:
+            os.close(fd)
         self._drain_lock = asyncio.Lock()
         # A receipt can be reconciled while an authorized send awaits I/O.
         # Keep a process-local generation per recipient so that clearing
@@ -67,13 +71,26 @@ class RefundInbox:
                 digest TEXT PRIMARY KEY, payload TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
                 due REAL NOT NULL, done INTEGER NOT NULL DEFAULT 0)''')
 
+    def _check_storage_identity(self):
+        # A valid but different database at the same path must not erase a
+        # pending refund or reopen an already authorized delivery in this process.
+        try:
+            st = self.path.lstat()
+            if self.path.is_symlink() or st.st_mode & 0o077:
+                raise PermissionError('Refund inbox file is not private')
+            if (st.st_dev, st.st_ino) != self._storage_identity:
+                raise OSError('Refund inbox storage identity changed')
+        except OSError:
+            self._write_failed = True
+            raise
+
     @contextmanager
     def db(self):
-        if self.path.is_symlink() or self.path.stat().st_mode & 0o077:
-            raise PermissionError('Refund inbox file is not private')
+        self._check_storage_identity()
         # Never silently create a replacement database after a storage failure.
         conn = sqlite3.connect(self.path.as_uri() + '?mode=rw', uri=True, timeout=5)
         try:
+            self._check_storage_identity()
             conn.execute('PRAGMA synchronous=FULL')
             conn.execute('PRAGMA secure_delete=ON')
             with conn:
