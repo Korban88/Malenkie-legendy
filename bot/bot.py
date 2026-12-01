@@ -1350,9 +1350,11 @@ async def _download_private_media(locator: str, kind: str) -> tuple[str, bytes]:
     return filename, content
 
 
-async def _send_image(message: Message, img_url: str, caption: str = '') -> bool:
+async def _send_image(message: Message, img_url: str, caption: str = '', *, allowed=None) -> bool:
     try:
         filename, content = await _download_private_media(img_url, "images")
+        if allowed is not None and not allowed():
+            return False
         await message.answer_photo(
             photo=BufferedInputFile(content, filename=filename),
             caption=caption,
@@ -1647,6 +1649,31 @@ async def _deliver_generated_book(trigger_message: Message, state: FSMContext,
     title       = result.get("title", "")
     next_hook   = result.get("next_hook")
 
+    # Carry the refund generation across the PDF and all optional previews.
+    inbox = dp.refund_inbox
+    recipient = str(sender.id)
+    preview_ticket = inbox.delivery_ticket(recipient) if inbox is not None else None
+
+    def preview_allowed():
+        if dp.refund_inbox is not inbox:
+            return False
+        if inbox is None:
+            return not dp.refund_inbox_required
+        return preview_ticket is not None and inbox.delivery_allowed(recipient, ticket=preview_ticket)
+
+    class PreviewStopped(Exception):
+        pass
+
+    async def preview_answer(*args, **kwargs):
+        if not preview_allowed():
+            raise PreviewStopped()
+        return await trigger_message.answer(*args, **kwargs)
+
+    async def preview_image(url, **kwargs):
+        if not preview_allowed():
+            raise PreviewStopped()
+        return await _send_image(trigger_message, url, allowed=preview_allowed, **kwargs)
+
     # Reuse the same ownership, technical PDF gate and byte digest as /books.
     # The generation response alone does not bind the later downloaded bytes.
     story_id = result.get("story_id")
@@ -1661,6 +1688,8 @@ async def _deliver_generated_book(trigger_message: Message, state: FSMContext,
                 or book.get("pdf_url") != pdf_url or book.get("episode_number") != episode):
             raise ValueError("Paid book verification failed")
     except (httpx.HTTPError, RuntimeError, ValueError):
+        if not preview_allowed():
+            return
         await trigger_message.answer(
             "Оплата получена, но книгу пока не удалось проверить. "
             "Повторно платить не нужно. Попробуйте /books позже."
@@ -1669,8 +1698,12 @@ async def _deliver_generated_book(trigger_message: Message, state: FSMContext,
 
     # Reserve and deliver the exact paid PDF before optional previews. A replay
     # (including an unknown transport outcome) may only use explicit /books.
+    if not preview_allowed():
+        return
     if not await _send_pdf(trigger_message, pdf_url, episode, expected_sha256=digest,
                            automatic_order=(data.get("order_id"), story_id, str(sender.id))):
+        if not preview_allowed():
+            return
         await trigger_message.answer(
             "Автоматическая выдача не подтверждена или уже была начата. "
             "Повторно платить не нужно. Готовую книгу можно получить через /books."
@@ -1687,7 +1720,7 @@ async def _deliver_generated_book(trigger_message: Message, state: FSMContext,
     preview_text_budget = 14 - 2 - 5 - int(episode > 1) - int(bool(next_hook))
     try:
         if episode > 1:
-            await trigger_message.answer(
+            await preview_answer(
                 f"📚 *Эпизод {episode}: продолжение приключений {_genitive(child_name)}!*\n\n"
                 "История продолжается с того места, где остановилась...",
                 parse_mode="Markdown",
@@ -1695,7 +1728,7 @@ async def _deliver_generated_book(trigger_message: Message, state: FSMContext,
 
         # ── Разбиваем текст на главы ──────────────────────────────────────────
         # ── Обложка: images[0] с названием сказки ────────────────────────────
-        if not await _send_image(trigger_message, cover_url, caption=f"📖 {title}"):
+        if not await preview_image(cover_url, caption=f"📖 {title}"):
             preview_complete = False
 
         # ── Главы: картинка → текст (images[1-4] для первых 4 глав) ──────────
@@ -1711,7 +1744,7 @@ async def _deliver_generated_book(trigger_message: Message, state: FSMContext,
         for ch_title, ch_text in zip(["", *parts[1::2]], parts[::2]):
             scene = next(scenes, None) if ch_title else None
             if scene:
-                if not await _send_image(trigger_message, scene, caption=ch_title.strip()[:1024]):
+                if not await preview_image(scene, caption=ch_title.strip()[:1024]):
                     preview_complete = False
 
             full_chapter = (ch_title.strip() + '\n\n' + ch_text.strip()).strip()
@@ -1719,25 +1752,25 @@ async def _deliver_generated_book(trigger_message: Message, state: FSMContext,
                 if preview_text_budget <= 0:
                     preview_complete = False
                     break
-                await trigger_message.answer(full_chapter[i:i + 4000])
+                await preview_answer(full_chapter[i:i + 4000])
                 preview_text_budget -= 1
 
         # ── Анонс следующей серии ─────────────────────────────────────────────
         if next_hook:
-            await trigger_message.answer(f"💫 _{next_hook}_", parse_mode="Markdown")
+            await preview_answer(f"💫 _{next_hook}_", parse_mode="Markdown")
 
-    except TelegramAPIError:
+    except (TelegramAPIError, PreviewStopped):
         preview_complete = False
 
     confirmation = "Сказка доставлена документом выше. Его можно открыть повторно в этом чате."
     if not preview_complete:
         confirmation += " Предпросмотр в чате мог быть неполным; полная книга находится в PDF."
     try:
-        await trigger_message.answer(
+        await preview_answer(
             confirmation,
             reply_markup=kb_after_story(None, episode, child_name, story_id),
         )
-    except TelegramAPIError:
+    except (TelegramAPIError, PreviewStopped):
         # The verified document already contains the selected-book actions.
         pass
     # A late payment for an old invoice must not erase a newer questionnaire.

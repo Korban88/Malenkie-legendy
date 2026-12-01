@@ -57,11 +57,13 @@ def test_four_chapter_delivery_message_count(episode, preface, count, chapter_co
         events.append(('pdf', pdf))
         return True
 
-    async def send_image(target, url, caption):
+    async def send_image(target, url, caption, *, allowed=None):
+        assert allowed is not None and allowed()
         events.append(('image', url))
         return True
 
     ns = dict(Message=Message, FSMContext=State, re=re, httpx=httpx,
+              dp=SimpleNamespace(refund_inbox=None, refund_inbox_required=False),
               TelegramAPIError=RuntimeError, _checkout_request=checkout, _send_pdf=send_pdf,
               _send_image=send_image, _genitive=lambda s: s, kb_after_story=lambda *a: 'menu')
     function = next(n for n in BOT_TREE.body if isinstance(n, ast.AsyncFunctionDef)
