@@ -909,7 +909,7 @@ async def form_name(message: Message, state: FSMContext):
         return
     name = (message.text or "").strip()
     if not name or len(name) > 50:
-        await message.answer("Пожалуйста, напиши имя ребёнка (до 50 символов).")
+        await message.answer("Пожалуйста, напишите имя ребёнка (до 50 символов).")
         return
     await _advance_text_step(
         message, state, Form.name, Form.age, 'ask_age',
@@ -954,7 +954,7 @@ async def cb_gender(call: CallbackQuery, state: FSMContext):
         call.message, 'ask_purpose',
         f"{gender_labels.get(gender, gender)} — понял!\n\n"
         "✨ Какую роль сыграет эта сказка для вашего ребёнка?\n\n"
-        "Выбери то, что сейчас важнее всего:",
+        "Выберите то, что сейчас важнее всего:",
         reply_markup=await _question_keyboard(state, kb_purpose()),
     )
     await call.answer()
@@ -992,7 +992,7 @@ async def cb_style(call: CallbackQuery, state: FSMContext):
     await state.set_state(Form.img_style)
     await _answer_step(
         call.message, 'ask_img_style',
-        "🖼 Выбери стиль иллюстраций:\n\n"
+        "🖼 Выберите стиль иллюстраций:\n\n"
         "• 🎨 Акварель — нежная ручная акварель\n"
         "• 🌸 Студия Гибли — аниме, «Мой сосед Тоторо»\n"
         "• 🎭 Советская анимация — тёплая классика советских мультфильмов\n"
@@ -1040,7 +1040,7 @@ async def cb_img_style(call: CallbackQuery, state: FSMContext):
             call.message, state, Form.animal, 'ask_animal',
             f"{style_names.get(img_style, img_style)} — отличный выбор! 🌟\n\n"
             f"🐾 Какое любимое животное у {_genitive(name)}?\n\n"
-            "Напиши любое — оно станет волшебным другом в сказке!\n"
+            "Напишите название — это животное станет волшебным другом в сказке!\n"
             "(например: кот, дракон, единорог, лиса, черепаха...)",
         )
     except (TelegramAPIError, asyncio.CancelledError, TextQuestionReceiptError):
@@ -1068,7 +1068,7 @@ async def form_animal(message: Message, state: FSMContext):
         return
     animal = (message.text or "").strip().lower()
     if not animal or len(animal) > 50:
-        await message.answer("Напиши название любимого животного 🐾")
+        await message.answer("Напишите название любимого животного 🐾")
         return
     await _advance_text_step(
         message, state, Form.animal, Form.color, 'ask_color',
