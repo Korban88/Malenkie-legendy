@@ -83,6 +83,7 @@ class TelegramReceiptResponse(BaseModel):
     status: Literal['paid']
     replayed: bool
     ready_story_id: int | None = None
+    production_recovery_eligible: bool = False
     generation_payload: dict
     photo_file_id: str | None
 

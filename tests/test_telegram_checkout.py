@@ -564,3 +564,48 @@ def test_started_attempt_with_staged_pdf_remains_recoverable(checkout_engine, mo
     render.assert_called_once()
     provider.assert_not_called()
     images.assert_not_called()
+
+
+
+@pytest.mark.parametrize('marker,story_status,expected', [
+    ('unstarted', None, True),
+    ('started', None, False),
+    (None, None, False),
+    ('unknown', None, False),
+    ('unstarted', 'failed', False),
+    ('unstarted', 'generating', False),
+    ('unstarted', 'pdf_pending', False),
+    ('unstarted', 'ready', False),
+])
+def test_receipt_classifies_only_known_unstarted_explicit_orders(
+        checkout_engine, marker, story_status, expected):
+    from backend.app.telegram_checkout_schemas import TelegramReceiptResponse
+    with Session(checkout_engine) as db:
+        invoice = create_telegram_invoice(db, questionnaire(story_mode='new'))
+        request = payment(invoice, telegram_payment_charge_id='synthetic-recovery-eligibility')
+        receipt = accept_telegram_receipt(db, request)
+        assert receipt['production_recovery_eligible'] is True
+        order = db.get(Order, invoice['order_id'])
+        meta = {**order.meta}
+        if marker is None:
+            meta.pop('telegram_production_v1')
+        else:
+            meta['telegram_production_v1'] = marker
+        order.meta = meta
+        if story_status is not None:
+            db.add(Story(order_id=order.id, child_id=order.child_id,
+                         episode_number=1, status=story_status))
+        db.commit()
+    with Session(checkout_engine) as db:
+        response = accept_telegram_receipt(db, request)
+        assert response['production_recovery_eligible'] is expected
+        assert TelegramReceiptResponse.model_validate(response).production_recovery_eligible is expected
+        assert db.get(Order, invoice['order_id']).status == 'paid'
+
+
+def test_receipt_never_enables_automatic_production_for_implicit_legacy_choice(checkout_engine):
+    with Session(checkout_engine) as db:
+        invoice = create_telegram_invoice(db, questionnaire())
+        receipt = accept_telegram_receipt(
+            db, payment(invoice, telegram_payment_charge_id='synthetic-implicit-choice'))
+        assert receipt['production_recovery_eligible'] is False
