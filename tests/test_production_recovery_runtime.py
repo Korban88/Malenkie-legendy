@@ -58,6 +58,10 @@ def test_missing_recovery_flag_does_not_make_backend_request(monkeypatch):
                                                        (False,True,False),(True,True,True)])
 def test_startup_recovery_requires_both_explicit_flags(monkeypatch,tmp_path,production,delivery,expected):
     module=load(monkeypatch)
+    # Startup deliberately leaves the production dispatcher fail-closed after
+    # shutdown. Restore its singleton state at test teardown, not in product code.
+    for field in ('refund_inbox', 'paid_inbox', 'refund_inbox_required'):
+        monkeypatch.setattr(module.dp, field, getattr(module.dp, field))
     monkeypatch.setenv('LEGENDKIDS_REFUND_INBOX_PATH',str(tmp_path/'private'/'events.sqlite3'))
     monkeypatch.setenv('LEGENDKIDS_AUTO_RECOVERY_PRODUCTION','1' if production else '0')
     monkeypatch.setenv('LEGENDKIDS_AUTO_RECOVERY_DELIVERY','1' if delivery else '0')
@@ -73,4 +77,6 @@ def test_startup_recovery_requires_both_explicit_flags(monkeypatch,tmp_path,prod
         monkeypatch.setattr(module,'_recovered_delivery_loop',wait)
         monkeypatch.setattr(module.dp,'start_polling',polling)
         await module._run_bot()
+        assert module.dp.refund_inbox_required is True
+        assert module.dp.refund_inbox is None and module.dp.paid_inbox is None
     asyncio.run(scenario()); assert seen==[expected]
