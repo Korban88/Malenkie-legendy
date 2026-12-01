@@ -27,7 +27,7 @@ def pdf(width):
     writer = PdfWriter(); writer.add_blank_page(width=width,height=100)
     buf=BytesIO(); writer.write(buf); return buf.getvalue()
 
-@pytest.mark.parametrize('case', ['valid','changed_file','invalid_digest','unowned','different_locator','different_episode','group','wrong_buyer','preview_failure','newer_questionnaire','duplicate','wrong_claim','send_timeout','wrong_receipt','ack_timeout','ack_retry'])
+@pytest.mark.parametrize('case', ['valid','changed_file','invalid_digest','unowned','different_locator','different_episode','group','wrong_buyer','preview_failure','newer_questionnaire','duplicate','wrong_claim','send_timeout','wrong_receipt','ack_timeout','ack_retry','final_rejected','early_selection'])
 def test_first_delivery(case):
     verified = pdf(100); changed = pdf(101)
     buyer=Message(user=999 if case=='wrong_buyer' else 101,
@@ -62,10 +62,17 @@ def test_first_delivery(case):
     async def send(**kwargs):
         if case=='send_timeout': raise TimeoutError('synthetic ambiguous delivery')
         attachment=kwargs['document']
+        assert kwargs['reply_markup'] == ('book-actions', 4)
+        if case == 'early_selection':
+            state.get_data.return_value = {'order_id': 3, 'profile_selection_id': 'synthetic-choice'}
         return SimpleNamespace(chat=SimpleNamespace(type='private',id=999 if case=='wrong_receipt' else 101),
                                message_id=17,document=SimpleNamespace(file_name=attachment.filename,
                                file_size=len(attachment.content),file_id='synthetic-file-id'))
     buyer.answer_document.side_effect=send
+    async def answer(text, **kwargs):
+        if case == 'final_rejected' and kwargs.get('reply_markup'):
+            raise TelegramAPIError('synthetic final message rejection')
+    buyer.answer.side_effect = answer
     check=AsyncMock(side_effect=lookup)
     download=AsyncMock(return_value=('fixture.pdf',changed if case=='changed_file' else verified))
     send_image=AsyncMock(return_value=case!='preview_failure')
@@ -73,7 +80,7 @@ def test_first_delivery(case):
              dp=SimpleNamespace(refund_inbox=None, refund_inbox_required=False),
              BufferedInputFile=lambda content,filename:SimpleNamespace(content=content,filename=filename),
              _download_private_media=download,_checkout_request=check,_send_image=send_image,
-             _genitive=lambda s:s,kb_after_story=lambda *a:None)
+             _genitive=lambda s:s,kb_after_story=lambda *a:('book-actions', a[-1]))
     # Compile only these real handlers; importing the bot would initialize
     # its Telegram client. All I/O is synthetic and no network call is made.
     parsed = ast.parse(BOT_SOURCE.read_text(encoding='utf-8'))
@@ -82,10 +89,10 @@ def test_first_delivery(case):
     assert {node.name for node in funcs} == wanted
     exec(compile(ast.Module(body=funcs, type_ignores=[]), str(BOT_SOURCE), 'exec'), ctx)
     asyncio.run(ctx['_deliver_generated_book'](buyer,state,data,result))
-    success=case in ('valid','preview_failure','newer_questionnaire','ack_retry')
+    success=case in ('valid','preview_failure','newer_questionnaire','ack_retry','final_rejected','early_selection')
     attempted=success or case in ('send_timeout','wrong_receipt','ack_timeout')
     assert buyer.answer_document.await_count==int(attempted)
-    assert state.clear.await_count==int(success and case!='newer_questionnaire')
+    assert state.clear.await_count==int(success and case not in ('newer_questionnaire','early_selection'))
     if attempted: assert buyer.answer_document.await_args.kwargs['document'].content==verified
     if not success: send_image.assert_not_awaited()
     assert len(ack_calls)==(2 if case in ('ack_timeout','ack_retry') else int(success))

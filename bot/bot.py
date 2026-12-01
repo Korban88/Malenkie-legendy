@@ -1437,7 +1437,8 @@ async def _send_pdf(message: Message, pdf_url: str, episode: int, *,
                     or book.get("pdf_sha256") != expected_sha256
                     or book.get("episode_number") != episode):
                 return False
-        if recovered:
+        if claim is not None:
+            # Automatic actions refer only to the authenticated reserved book.
             choices_for_story = story_id
         markup = {"reply_markup": kb_after_story(None, episode, "", choices_for_story)} if choices_for_story else {}
         # Recheck after the awaited reservation/download and immediately
@@ -1731,10 +1732,14 @@ async def _deliver_generated_book(trigger_message: Message, state: FSMContext,
     confirmation = "Сказка доставлена документом выше. Его можно открыть повторно в этом чате."
     if not preview_complete:
         confirmation += " Предпросмотр в чате мог быть неполным; полная книга находится в PDF."
-    await trigger_message.answer(
-        confirmation,
-        reply_markup=kb_after_story(None, episode, child_name, story_id),
-    )
+    try:
+        await trigger_message.answer(
+            confirmation,
+            reply_markup=kb_after_story(None, episode, child_name, story_id),
+        )
+    except TelegramAPIError:
+        # The verified document already contains the selected-book actions.
+        pass
     # A late payment for an old invoice must not erase a newer questionnaire.
     current = await state.get_data()
     if (current.get("order_id") == data["order_id"]
