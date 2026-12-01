@@ -28,8 +28,9 @@ from test_family_library import books_dir, engine, family, illustrated_pdf, purc
 
 
 @pytest.mark.parametrize('refund_after_continuation', [False, True])
+@pytest.mark.parametrize('recover_continuation', [False, True])
 def test_parent_can_continue_an_exact_book_or_start_over_after_payment(
-        engine, books_dir, tmp_path, monkeypatch, refund_after_continuation):
+        engine, books_dir, tmp_path, monkeypatch, refund_after_continuation, recover_continuation):
     images_dir = tmp_path / 'images'
     images_dir.mkdir()
     key = 'only-for-the-in-process-series-test-' + 'x' * 32
@@ -100,10 +101,12 @@ def test_parent_can_continue_an_exact_book_or_start_over_after_payment(
     monkeypatch.setattr(bot, 'BACKEND_URL', 'http://series.test')
     monkeypatch.setattr(bot, 'BACKEND_INTERNAL_TOKEN', key)
     monkeypatch.setattr(bot, 'STEP_IMAGES_DIR', tmp_path / 'no-step-images')
-    if refund_after_continuation:
+    if refund_after_continuation or recover_continuation:
         refund_path = tmp_path / 'private' / 'refunds.sqlite3'
         monkeypatch.setattr(bot.dp, 'refund_inbox', bot.RefundInbox(refund_path))
         monkeypatch.setattr(bot.dp, 'refund_inbox_required', True)
+    if recover_continuation:
+        monkeypatch.setattr(bot.dp, 'paid_inbox', bot.PaidReceiptInbox(bot.dp.refund_inbox))
     transport = httpx.ASGITransport(app=main.app)
     client = lambda **kwargs: httpx.AsyncClient(transport=transport, **kwargs)
     monkeypatch.setattr(bot, 'httpx', SimpleNamespace(AsyncClient=client, HTTPError=httpx.HTTPError,
@@ -119,6 +122,7 @@ def test_parent_can_continue_an_exact_book_or_start_over_after_payment(
     async def sent(bot_instance, method, **kwargs):
         outgoing.append(method)
         if method.__api_method__ == 'sendDocument':
+            assert method.chat_id == account.id
             data = method.document
             return message(service, document=Document(file_id='synthetic-pdf', file_unique_id='unique',
                                                        file_name=data.filename, file_size=len(data.data)))
@@ -171,7 +175,38 @@ def test_parent_can_continue_an_exact_book_or_start_over_after_payment(
                                       provider_payment_charge_id='fake-provider-' + mode)
             await dispatch(pre_checkout_query=PreCheckoutQuery(id='synthetic', from_user=account, **checkout_data))
             assert of_kind('answerPreCheckoutQuery')[-1].ok is True
-            await dispatch(message=message(account, successful_payment=saved))
+            if recover_continuation and mode == 'continue':
+                # Persist the incoming payment before any generation, then reopen
+                # both inboxes and clear the FSM as at a restart. No second update.
+                assert bot.dp.paid_inbox.capture(message(account, successful_payment=saved))
+                assert await bot.dp.paid_inbox.drain_once(bot._checkout_request, now=float('inf')) == (1, 0)
+                assert not generations and not of_kind('sendDocument')
+                with Session(engine) as db:
+                    paid_order = db.scalar(select(Order).where(Order.provider_payment_id == saved.telegram_payment_charge_id))
+                    assert paid_order.status == 'paid'
+                    assert paid_order.meta['series_v1']['parent_story_id'] == bridge
+                    assert db.scalar(select(Story).where(Story.order_id == paid_order.id)) is None
+                reopened = bot.RefundInbox(refund_path)
+                paid_inbox = bot.PaidReceiptInbox(reopened)
+                monkeypatch.setattr(bot.dp, 'refund_inbox', reopened)
+                monkeypatch.setattr(bot.dp, 'paid_inbox', paid_inbox)
+                await dispatch(message=message(account, text='/start'))
+                worker = bot.ProductionRecovery(reopened, bot._recover_unstarted_order)
+                try:
+                    assert await paid_inbox.drain_once(bot._checkout_request, now=float('inf'), recovery=worker) == (1, 0)
+                    assert worker.task is not None
+                    await asyncio.wait_for(worker.task, timeout=30)
+                    assert len(generations) == 1 and not of_kind('sendDocument')
+                    await bot._dispatch_recovered_page(bot.bot)
+                    assert len(of_kind('sendDocument')) == 1
+                    assert await paid_inbox.drain_once(bot._checkout_request, now=float('inf'), recovery=worker) == (1, 0)
+                    assert not paid_inbox.pending(now=float('inf'))
+                    await bot._dispatch_recovered_page(bot.bot)
+                    assert len(of_kind('sendDocument')) == 1 and len(generations) == 1
+                finally:
+                    await worker.close()
+            else:
+                await dispatch(message=message(account, successful_payment=saved))
             documents = of_kind('sendDocument')
             assert len(documents) == len(generations)
             rendered = documents[-1].document.data
@@ -188,6 +223,11 @@ def test_parent_can_continue_an_exact_book_or_start_over_after_payment(
                 assert order.meta['series_v1']['parent_story_id'] == (bridge if mode == 'continue' else None)
                 assert (books_dir / book.pdf_url.rsplit('/', 1)[1]).read_bytes() == rendered
                 issued_id, issued_order = book.id, order.id
+            if recover_continuation and mode == 'continue':
+                from backend.app.models import DeliveryReservation
+                with Session(engine) as db:
+                    claim = db.scalar(select(DeliveryReservation).where(DeliveryReservation.story_id == issued_id))
+                    assert claim is not None and claim.telegram_message_id == 701
             # Telegram sends the same charge again after the client's state is cleared.
             await dispatch(message=message(account, successful_payment=saved))
             assert len(of_kind('sendDocument')) == len(documents)
