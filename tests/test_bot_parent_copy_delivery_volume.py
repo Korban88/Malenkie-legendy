@@ -21,8 +21,16 @@ def test_questionnaire_uses_polite_parent_address(name):
     assert any(re.search(r'\b(?:напишите|выберите)\b', s, re.I) for s in strings)
 
 
-@pytest.mark.parametrize('episode,preface,count', [(1, '', 12), (2, '', 13), (2, 'Вступление.\n', 14)])
-def test_four_chapter_delivery_message_count(episode, preface, count):
+@pytest.mark.parametrize('episode,preface,count,chapter_count,body,hook,cut', [
+    (1, '', 12, 4, 'Тестовая сцена.', 'Тестовый вопрос', False),
+    (2, '', 13, 4, 'Тестовая сцена.', 'Тестовый вопрос', False),
+    (2, 'Вступление.\n', 14, 4, 'Тестовая сцена.', 'Тестовый вопрос', False),
+    (1, '', 14, 4, 'x' * 12000, 'Тестовый вопрос', True),
+    (2, 'Вступление.\n', 14, 4, 'x' * 12000, 'Тестовый вопрос', True),
+    (2, '', 14, 8, 'Тестовая сцена.', None, True),
+    (1, 'x' * 12000 + '\n', 14, 4, 'x' * 12000, None, True),
+])
+def test_four_chapter_delivery_message_count(episode, preface, count, chapter_count, body, hook, cut):
     events = []
 
     class Message:
@@ -59,13 +67,15 @@ def test_four_chapter_delivery_message_count(episode, preface, count):
     function = next(n for n in BOT_TREE.body if isinstance(n, ast.AsyncFunctionDef)
                     and n.name == '_deliver_generated_book')
     exec(compile(ast.Module(body=[function], type_ignores=[]), 'bot/bot.py', 'exec'), ns)
-    text = preface + '\n'.join(f'Глава {i}.\nТестовая сцена.' for i in range(1, 5))
+    text = preface + '\n'.join(f'Глава {i}.\n{body}' for i in range(1, chapter_count + 1))
     result = dict(status='ready', pdf_url='synthetic.pdf', story_text=text,
                   images_urls=[f'image{i}' for i in range(5)], episode_number=episode,
-                  title='Тест', next_hook='Тестовый вопрос', story_id=9)
+                  title='Тест', next_hook=hook, story_id=9)
     asyncio.run(ns['_deliver_generated_book'](Message(), State(),
                 {'external_user_id': '101', 'order_id': 3}, result))
     assert len(events) == count
     assert events[0][0] == 'pdf'
     assert sum(x[0] == 'image' for x in events) == 5
     assert sum(x[0] == 'pdf' for x in events) == 1
+    assert len(events) <= 14
+    assert ('Предпросмотр в чате мог быть неполным' in events[-1][1]) == cut

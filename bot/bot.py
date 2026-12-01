@@ -1680,6 +1680,10 @@ async def _deliver_generated_book(trigger_message: Message, state: FSMContext,
     # preview message (for example malformed generated Markdown) or photo.
     # Such a failure must not prevent the existing PDF from being delivered.
     preview_complete = True
+    # Count the PDF, confirmation, five images, and optional intro/hook first.
+    # The complete story is in the PDF; bound duplicate chat text to 14 total
+    # delivery messages, even for long or legacy chapters.
+    preview_text_budget = 14 - 2 - 5 - int(episode > 1) - int(bool(next_hook))
     try:
         if episode > 1:
             await trigger_message.answer(
@@ -1694,8 +1698,8 @@ async def _deliver_generated_book(trigger_message: Message, state: FSMContext,
             preview_complete = False
 
         # ── Главы: картинка → текст (images[1-4] для первых 4 глав) ──────────
-        # A legacy ready book may have a preface or mixed line endings. Its
-        # text is still delivered in full; only a numbered heading uses a scene.
+        # A legacy ready book may have a preface or mixed line endings.
+        # Only a numbered heading uses a scene; the PDF retains all text.
         text = story_text.replace('\r\n', '\n').replace('\r', '\n').strip()
         parts = re.split(
             r"^[ \t]*(Глава[ \t]+(?:\d+|[IVXLCDM]+|первая|вторая|третья|четв[её]ртая|"
@@ -1711,7 +1715,11 @@ async def _deliver_generated_book(trigger_message: Message, state: FSMContext,
 
             full_chapter = (ch_title.strip() + '\n\n' + ch_text.strip()).strip()
             for i in range(0, len(full_chapter), 4000):
+                if preview_text_budget <= 0:
+                    preview_complete = False
+                    break
                 await trigger_message.answer(full_chapter[i:i + 4000])
+                preview_text_budget -= 1
 
         # ── Анонс следующей серии ─────────────────────────────────────────────
         if next_hook:
