@@ -10,7 +10,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
-from aiogram.types import CallbackQuery, Chat, Document, Message, PreCheckoutQuery, SuccessfulPayment, Update
+import pytest
+from aiogram.types import CallbackQuery, Chat, Document, Message, PreCheckoutQuery, RefundedPayment, SuccessfulPayment, Update
 from aiogram.types import User as TelegramUser
 from PIL import Image
 from pypdf import PdfReader
@@ -26,7 +27,9 @@ from backend.app.services import pdf_service, story_service
 from test_family_library import books_dir, engine, family, illustrated_pdf, purchase
 
 
-def test_parent_can_continue_an_exact_book_or_start_over_after_payment(engine, books_dir, tmp_path, monkeypatch):
+@pytest.mark.parametrize('refund_after_continuation', [False, True])
+def test_parent_can_continue_an_exact_book_or_start_over_after_payment(
+        engine, books_dir, tmp_path, monkeypatch, refund_after_continuation):
     images_dir = tmp_path / 'images'
     images_dir.mkdir()
     key = 'only-for-the-in-process-series-test-' + 'x' * 32
@@ -97,6 +100,10 @@ def test_parent_can_continue_an_exact_book_or_start_over_after_payment(engine, b
     monkeypatch.setattr(bot, 'BACKEND_URL', 'http://series.test')
     monkeypatch.setattr(bot, 'BACKEND_INTERNAL_TOKEN', key)
     monkeypatch.setattr(bot, 'STEP_IMAGES_DIR', tmp_path / 'no-step-images')
+    if refund_after_continuation:
+        refund_path = tmp_path / 'private' / 'refunds.sqlite3'
+        monkeypatch.setattr(bot.dp, 'refund_inbox', bot.RefundInbox(refund_path))
+        monkeypatch.setattr(bot.dp, 'refund_inbox_required', True)
     transport = httpx.ASGITransport(app=main.app)
     client = lambda **kwargs: httpx.AsyncClient(transport=transport, **kwargs)
     monkeypatch.setattr(bot, 'httpx', SimpleNamespace(AsyncClient=client, HTTPError=httpx.HTTPError,
@@ -180,10 +187,59 @@ def test_parent_can_continue_an_exact_book_or_start_over_after_payment(engine, b
                 assert book.status == 'ready' and book.episode_number == (2 if mode == 'continue' else 1)
                 assert order.meta['series_v1']['parent_story_id'] == (bridge if mode == 'continue' else None)
                 assert (books_dir / book.pdf_url.rsplit('/', 1)[1]).read_bytes() == rendered
+                issued_id, issued_order = book.id, order.id
             # Telegram sends the same charge again after the client's state is cleared.
             await dispatch(message=message(account, successful_payment=saved))
             assert len(of_kind('sendDocument')) == len(documents)
             assert len(generations) == len(documents)
+            if refund_after_continuation and mode == 'continue':
+                refund = RefundedPayment(**checkout_data,
+                                         telegram_payment_charge_id=saved.telegram_payment_charge_id)
+                real_checkout = bot._checkout_request
+
+                async def unavailable_refund(endpoint, payload, **kwargs):
+                    if endpoint == 'refund-receipts':
+                        raise httpx.ReadTimeout('synthetic refund endpoint outage')
+                    return await real_checkout(endpoint, payload, **kwargs)
+
+                # Only refund registration fails; the old paid library row is
+                # still visible. The private local inbox must block the PDF.
+                with patch.object(bot, '_checkout_request', unavailable_refund):
+                    await dispatch(message=message(service, refunded_payment=refund))
+                assert len(bot.dp.refund_inbox.pending(now=float('inf'))) == 1
+                with Session(engine) as db:
+                    assert db.get(Order, issued_order).status == 'paid'
+                await tap(f'book:{issued_id}')
+                assert len(of_kind('sendDocument')) == len(documents)
+
+                # Reopen the real SQLite file to model a bot process restart.
+                monkeypatch.setattr(bot.dp, 'refund_inbox', bot.RefundInbox(refund_path))
+                await dispatch(message=message(account, text='/start'))
+                await tap(f'book:{issued_id}')
+                assert len(of_kind('sendDocument')) == len(documents)
+                assert await bot.dp.refund_inbox.drain_once(
+                    real_checkout, now=float('inf')) == (1, 0)
+                assert not bot.dp.refund_inbox.pending(now=float('inf'))
+                with Session(engine) as db:
+                    assert db.get(Order, issued_order).status == 'refunded'
+                    assert db.get(Story, issued_id).status == 'ready'
+                # The backend now refuses a delayed payment replay and a guessed book
+                # callback cannot bypass the current paid-library policy.
+                await dispatch(message=message(service, refunded_payment=refund))
+                await dispatch(message=message(account, successful_payment=saved))
+                await tap(f'book:{issued_id}')
+                assert len(of_kind('sendDocument')) == len(documents)
+                assert len(generations) == 1
+            if refund_after_continuation and mode == 'new':
+                # The other paid order remains accessible, with byte-identical
+                # PDF and no new provider calls after navigation/reset.
+                await dispatch(message=message(account, text='/start'))
+                await dispatch(message=message(account, text='/books'))
+                assert f'book:{issued_id}' in buttons()
+                await tap(f'book:{issued_id}')
+                assert len(of_kind('sendDocument')) == len(documents) + 1
+                assert of_kind('sendDocument')[-1].document.data == rendered
+                assert len(generations) == 2
         continued, fresh = generations
         assert continued['previous_story'] == {'title': 'Мостик', 'story_text': 'Мостик. Мастер закрепил красную ленточку.',
                                               'next_hook': 'Мостик: кто перенёс колокольчик?'}
