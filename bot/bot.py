@@ -98,10 +98,10 @@ async def _answer_step(target: Message, step_id: str, text: str, **kwargs) -> Me
 # Support both the package import in CI and the standalone bot entry point.
 if __package__:
     from .refund_inbox import RefundInbox, persist_before_yield, refund_payload
-    from .paid_inbox import PaidReceiptInbox
+    from .paid_inbox import PaidReceiptInbox, ProductionRecovery
 else:
     from refund_inbox import RefundInbox, persist_before_yield, refund_payload
-    from paid_inbox import PaidReceiptInbox
+    from paid_inbox import PaidReceiptInbox, ProductionRecovery
 
 
 class RefundDispatcher(Dispatcher):
@@ -1797,12 +1797,35 @@ async def _refund_reconciliation_loop(inbox):
         await asyncio.sleep(2)
 
 
-async def _paid_reconciliation_loop(inbox):
-    # Only receipt registration and ready-state reconciliation. This worker
-    # never calls generation, payment initiation or Telegram transport.
+async def _recover_unstarted_order(data, photo_file_id, allowed):
+    """No FSM, payment initiation or Telegram message; delivery has its own worker."""
+    if (data.get('resume_unstarted_only') is not True or not allowed()
+            or not BACKEND_INTERNAL_TOKEN or len(BACKEND_INTERNAL_TOKEN) < 32):
+        return
+    payload = dict(data)
+    if photo_file_id is not None:
+        file = await bot.get_file(photo_file_id)
+        downloaded = await bot.download_file(file.file_path)
+        photo_bytes = downloaded.read(10 * 1024 * 1024 + 1)
+        if not photo_bytes or len(photo_bytes) > 10 * 1024 * 1024:
+            raise ValueError('Photo is empty or too large')
+        payload['photo_base64'] = base64.b64encode(photo_bytes).decode()
+    if not allowed():
+        return
+    async with httpx.AsyncClient(timeout=480) as client:
+        if not allowed():
+            return
+        response = await client.post(f"{BACKEND_URL.rstrip('/')}/api/story/generate", json=payload,
+                                     headers={'X-Legend-Internal-Key': BACKEND_INTERNAL_TOKEN})
+        response.raise_for_status()
+
+
+async def _paid_reconciliation_loop(inbox, recovery=None):
+    # The default remains receipt-only. An explicitly enabled headless worker
+    # accepts at most one recovery offer, independently of reconciliation.
     while True:
         try:
-            _, failed = await inbox.drain_once(_checkout_request)
+            _, failed = await inbox.drain_once(_checkout_request, recovery=recovery)
             if failed:
                 logging.getLogger(__name__).warning("Payment reconciliation remains pending")
         except Exception:
@@ -1821,9 +1844,12 @@ async def _run_bot():
     dp.refund_inbox = inbox
     dp.paid_inbox = paid_inbox
     dp.refund_inbox_required = True
+    delivery_enabled = os.getenv("LEGENDKIDS_AUTO_RECOVERY_DELIVERY") == "1"
+    production_enabled = os.getenv("LEGENDKIDS_AUTO_RECOVERY_PRODUCTION") == "1"
+    recovery = ProductionRecovery(inbox, _recover_unstarted_order) if delivery_enabled and production_enabled else None
     workers = [asyncio.create_task(_refund_reconciliation_loop(inbox)),
-               asyncio.create_task(_paid_reconciliation_loop(paid_inbox))]
-    if os.getenv("LEGENDKIDS_AUTO_RECOVERY_DELIVERY") == "1":
+               asyncio.create_task(_paid_reconciliation_loop(paid_inbox, recovery))]
+    if delivery_enabled:
         workers.append(asyncio.create_task(_recovered_delivery_loop(bot)))
     try:
         await dp.start_polling(bot)
@@ -1831,6 +1857,8 @@ async def _run_bot():
         for worker in workers:
             worker.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
+        if recovery is not None:
+            await recovery.close()
         dp.refund_inbox = None
         dp.paid_inbox = None
 

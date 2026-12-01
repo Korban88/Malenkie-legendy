@@ -6,6 +6,7 @@ reconciler, not a payment initiator or a generation worker.
 import asyncio
 import hashlib
 import json
+import logging
 import re
 import time
 
@@ -105,11 +106,13 @@ class PaidReceiptInbox:
                          'WHERE digest=? AND payload=? AND done=0',
                          (time.time()+min(300,2**min(attempts,8)),digest,body))
 
-    async def drain_once(self, request, *, now=None, limit=16):
+    async def drain_once(self, request, *, now=None, limit=16, recovery=None):
         confirmed = failed = 0
         async with self._drain_lock:
             for digest, body, attempts in await asyncio.to_thread(self.pending, now=now, limit=limit):
                 payload = json.loads(body)
+                ticket = (self.storage.delivery_ticket(payload['external_user_id'])
+                          if recovery is not None else None)
                 try:
                     response = await request('receipts', payload)
                     ready = _ready_receipt(response, payload)
@@ -121,4 +124,67 @@ class PaidReceiptInbox:
                 else:
                     await asyncio.to_thread(self._record,digest,body,ready=ready)
                     confirmed += 1
+                    if recovery is not None and not ready:
+                        recovery.offer(response, payload, ticket)
         return confirmed, failed
+
+
+class ProductionRecovery:
+    """One optional headless attempt at a time; the durable inbox remains the queue.
+
+    Only an explicitly eligible receipt authorizes an offer. The server must
+    independently recheck the paid order under its lock before provider work.
+    """
+    def __init__(self, storage, generate):
+        self.storage = storage
+        self.generate = generate
+        self.task = None
+        self.closed = False
+
+    def offer(self, receipt, payment, ticket):
+        if self.closed or self.task is not None and not self.task.done():
+            return False
+        if ticket is None or receipt.get('production_recovery_eligible') is not True:
+            return False
+        if _ready_receipt(receipt, payment):
+            return False
+        data = dict(receipt['generation_payload'])
+        mode, source = data.get('story_mode'), data.get('source_story_id')
+        if (mode not in ('new', 'continue') or (mode == 'new' and source is not None)
+                or (mode == 'continue' and (type(source) is not int or not 0 < source <= 2147483647))
+                or data.get('resume_pdf_only') or data.get('photo_base64') is not None):
+            return False
+        photo = receipt.get('photo_file_id')
+        if type(data.get('photo_enabled')) is not bool:
+            return False
+        if data['photo_enabled']:
+            if data.get('photo_consent') is not True or not isinstance(photo, str) or not photo or len(photo) > 1024:
+                return False
+        elif photo is not None:
+            return False
+        owner = payment['external_user_id']
+
+        def allowed():
+            return not self.closed and self.storage.delivery_allowed(owner, ticket=ticket)
+
+        if not allowed():
+            return False
+        data['resume_unstarted_only'] = True
+        self.task = asyncio.create_task(self._run(data, photo, allowed))
+        return True
+
+    async def _run(self, data, photo, allowed):
+        try:
+            if allowed():
+                await self.generate(data, photo, allowed)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Never log a private snapshot or assume a timeout did not spend.
+            logging.getLogger(__name__).warning('Automatic production recovery remains unconfirmed')
+
+    async def close(self):
+        self.closed = True
+        if self.task is not None:
+            self.task.cancel()
+            await asyncio.gather(self.task, return_exceptions=True)
