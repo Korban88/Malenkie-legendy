@@ -267,16 +267,33 @@ def test_concurrent_postgres_replays_and_different_sources_remain_separate(check
         expected = {one['order_id']: first.id, two['order_id']: another.id}
     barrier = Barrier(3)
 
+    def result_for(db, receipt):
+        book = story_service.generate_story(db, receipt['generation_payload'])
+        return book.id, book.order_id, db.get(Order, book.order_id).meta['series_v1']['parent_story_id']
+
     def generate(receipt):
         with Session(checkout_postgres) as db:
             barrier.wait(timeout=10)
-            book = story_service.generate_story(db, receipt['generation_payload'])
-            return book.id, book.order_id, db.get(Order, book.order_id).meta['series_v1']['parent_story_id']
+            try:
+                return result_for(db, receipt)
+            except ValueError as exc:
+                # A duplicate can arrive in the commit-to-lock gap after the
+                # first attempt marker. It must not call providers. It may
+                # temporarily be held until the original request stages assets.
+                assert receipt['order_id'] == one['order_id']
+                assert 'requires reconciliation' in str(exc)
+                return None
 
     with ThreadPoolExecutor(max_workers=3) as workers:
         same, replayed, different = workers.map(generate, [one, one, two])
-    assert same == replayed and same[0] != different[0]
-    assert {order_id: source for _, order_id, source in (same, different)} == expected
+    assert same is not None or replayed is not None
+    assert different is not None
+    with Session(checkout_postgres) as db:
+        settled = result_for(db, one)
+        assert all(result is None or result == settled for result in (same, replayed))
+        assert result_for(db, two) == different
+    assert settled[0] != different[0]
+    assert {order_id: source for _, order_id, source in (settled, different)} == expected
     assert len(manuscripts) == 4
 
 
