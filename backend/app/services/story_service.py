@@ -283,7 +283,42 @@ def _check_saved_choice(order, payload):
         raise ValueError('Story selection cannot change after the order is saved')
 
 
+def production_recovery_eligible(db, order, generation):
+    """Classify a known unstarted order; callers must hold the paid-order lock
+    when using this predicate to authorize a provider attempt.
+    """
+    meta = order.meta
+    if (order.status != 'paid' or order.provider != 'telegram_stars'
+            or not isinstance(meta, dict)
+            or meta.get('telegram_production_v1') != 'unstarted'
+            or generation.get('channel') != 'telegram'
+            or generation.get('order_id') != order.id
+            or generation.get('child_id') != order.child_id
+            or not order.provider_payment_id
+            or generation.get('telegram_payment_charge_id') != order.provider_payment_id
+            or generation.get('resume_pdf_only')):
+        return False
+    snapshot = meta.get('questionnaire_v1')
+    if not isinstance(snapshot, dict) or snapshot.get('version') != 1:
+        return False
+    try:
+        series = saved_series(order)
+    except ValueError:
+        return False
+    if (series is None or snapshot.get('story_mode') != series['mode']
+            or snapshot.get('source_story_id') != series.get('parent_story_id')
+            or generation.get('story_mode') != series['mode']
+            or generation.get('source_story_id') != series.get('parent_story_id')):
+        return False
+    # Existing rows (even failed/inconsistent) belong to separate reconciliation.
+    return db.scalar(select(Story.id).where(Story.order_id == order.id).limit(1)) is None
+
+
 def generate_story(db: Session, payload: dict) -> Story:
+    recovery_only = payload.get('resume_unstarted_only') is True
+    if recovery_only and (not payload.get('order_id') or not payload.get('telegram_payment_charge_id')
+                          or payload.get('channel') != 'telegram' or payload.get('resume_pdf_only')):
+        raise ValueError('Automatic production recovery requires an explicit paid Telegram order')
     if payload.get('resume_pdf_only') and not payload.get('order_id'):
         raise ValueError('A saved paid order is required for PDF recovery')
     _serialize_paid_generation(db, payload)
@@ -331,11 +366,19 @@ def generate_story(db: Session, payload: dict) -> Story:
         if payload.get('story_mode'):
             bind_series(paid_order, source, source.Story.episode_number + 1 if source else 1)
 
+    # Do not let a recovery-only request backfill a legacy questionnaire.
+    if recovery_only and not production_recovery_eligible(db, paid_order, payload):
+        raise ValueError('Order is not eligible for automatic production recovery')
+
     # Commit the paid receipt before expensive provider requests. Recheck ownership
     # after the transaction boundary while holding the paid-order lock.
     questionnaire = _paid_questionnaire(paid_order, child, payload)
     user_id, child_id = user.id, child.id
     paid_order = _checkpoint_paid_order(db, payload, order_id, user_id, child_id)
+    # The checkpoint releases transaction locks. Re-evaluate the authoritative
+    # state after reacquiring them; a stale receipt is never a spend permit.
+    if recovery_only and not production_recovery_eligible(db, paid_order, payload):
+        raise ValueError('Order is not eligible for automatic production recovery')
 
     # A paid order is an idempotency key: never create a second story for it.
     order_story = select(Story).where(Story.order_id == order_id).execution_options(populate_existing=True)

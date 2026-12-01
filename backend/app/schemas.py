@@ -36,6 +36,7 @@ class StoryGenerateRequest(StoryChoice):
     favorite_place: str | None = None
     telegram_payment_charge_id: str | None = None
     resume_pdf_only: bool = False
+    resume_unstarted_only: bool = Field(default=False, strict=True)
 
 
 class StoryGenerateResponse(BaseModel):

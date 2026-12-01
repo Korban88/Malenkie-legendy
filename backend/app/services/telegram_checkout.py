@@ -30,6 +30,7 @@ from .story_service import (
     bind_untracked_order,
     get_or_create_child,
     get_or_create_user,
+    production_recovery_eligible,
 )
 
 
@@ -191,25 +192,6 @@ def check_telegram_invoice(db: Session, payload: dict) -> dict:
     return result
 
 
-def _production_recovery_eligible(db, order, generation):
-    """Advisory classification only; generate_story must recheck under its lock."""
-    meta = order.meta
-    if (order.status != 'paid' or order.provider != 'telegram_stars'
-            or not isinstance(meta, dict)
-            or meta.get('telegram_production_v1') != 'unstarted'):
-        return False
-    try:
-        series = saved_series(order)
-    except ValueError:
-        return False
-    if (series is None or generation.get('story_mode') != series['mode']
-            or generation.get('source_story_id') != series.get('parent_story_id')):
-        return False
-    # Any existing row, even failed or bound to an inconsistent child, must
-    # prevent an automatic new provider attempt. PDF recovery is separate.
-    return db.scalar(select(Story.id).where(Story.order_id == order.id).limit(1)) is None
-
-
 def accept_telegram_receipt(db: Session, payload: dict) -> dict:
     request = TelegramReceiptCreate.model_validate(payload)
     data = request.model_dump()
@@ -261,7 +243,7 @@ def accept_telegram_receipt(db: Session, payload: dict) -> dict:
         'status': 'paid',
         'ready_story_id': saved_story.id if saved_story is not None and saved_story.status == 'ready' else None,
         'replayed': replayed,
-        'production_recovery_eligible': _production_recovery_eligible(db, order, generation),
+        'production_recovery_eligible': production_recovery_eligible(db, order, generation),
         'generation_payload': generation,
         'photo_file_id': invoice.get('photo_file_id'),
     }

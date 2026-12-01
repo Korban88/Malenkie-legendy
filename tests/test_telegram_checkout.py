@@ -609,3 +609,87 @@ def test_receipt_never_enables_automatic_production_for_implicit_legacy_choice(c
         receipt = accept_telegram_receipt(
             db, payment(invoice, telegram_payment_charge_id='synthetic-implicit-choice'))
         assert receipt['production_recovery_eligible'] is False
+
+
+@pytest.mark.parametrize('case', ['started', 'missing_marker', 'unknown_marker',
+                                  'failed', 'generating', 'pdf_pending', 'ready',
+                                  'refunded', 'legacy', 'wrong_charge', 'wrong_choice',
+                                  'missing_order', 'pdf_only', 'checkpoint_race'])
+def test_recovery_only_reauthorizes_stale_receipt_under_paid_lock(checkout_engine, monkeypatch, case):
+    from backend.app.schemas import StoryGenerateRequest
+    provider = Mock(side_effect=AssertionError('unexpected text provider'))
+    images = Mock(side_effect=AssertionError('unexpected image provider'))
+    render = Mock(side_effect=AssertionError('unexpected PDF renderer'))
+    monkeypatch.setattr(story_service, 'generate_story_payload', provider)
+    monkeypatch.setattr(story_service, 'generate_images', images)
+    monkeypatch.setattr(story_service, 'generate_pdf', render)
+    with Session(checkout_engine) as db:
+        form = questionnaire() if case == 'legacy' else questionnaire(story_mode='new')
+        invoice = create_telegram_invoice(db, form)
+        receipt = accept_telegram_receipt(db, payment(
+            invoice, telegram_payment_charge_id='synthetic-recovery-stale'))
+        assert receipt['production_recovery_eligible'] is (case != 'legacy')
+        order = db.get(Order, invoice['order_id'])
+        meta = {**order.meta}
+        if case in ('started', 'unknown_marker'):
+            meta['telegram_production_v1'] = 'started' if case == 'started' else 'unknown'
+        elif case == 'missing_marker':
+            meta.pop('telegram_production_v1')
+        order.meta = meta
+        if case in ('failed', 'generating', 'pdf_pending', 'ready'):
+            db.add(Story(order_id=order.id, child_id=order.child_id, episode_number=1, status=case))
+        if case == 'refunded':
+            order.status = 'refunded'
+        db.commit()
+    generation = {**receipt['generation_payload'], 'resume_unstarted_only': True}
+    if case == 'legacy':
+        generation['story_mode'] = 'new'
+    if case == 'wrong_charge':
+        generation['telegram_payment_charge_id'] = 'synthetic-wrong'
+    if case == 'wrong_choice':
+        generation.update(story_mode='continue', source_story_id=123)
+    if case == 'missing_order':
+        generation.pop('order_id')
+    if case == 'pdf_only':
+        generation['resume_pdf_only'] = True
+    if case == 'checkpoint_race':
+        original_checkpoint = story_service._checkpoint_paid_order
+        def competing_attempt(*args, **kwargs):
+            locked = original_checkpoint(*args, **kwargs)
+            locked.meta = {**locked.meta, 'telegram_production_v1': 'started'}
+            return locked
+        monkeypatch.setattr(story_service, '_checkpoint_paid_order', competing_attempt)
+    validated = StoryGenerateRequest.model_validate(generation).model_dump(exclude_unset=True)
+    assert validated['resume_unstarted_only'] is True
+    with Session(checkout_engine) as db:
+        with pytest.raises(ValueError):
+            story_service.generate_story(db, validated)
+    provider.assert_not_called()
+    images.assert_not_called()
+    render.assert_not_called()
+
+
+def test_recovery_only_starts_once_and_refuses_the_same_stale_receipt(checkout_engine, monkeypatch):
+    from backend.app.schemas import StoryGenerateRequest
+    provider = Mock(side_effect=story_service.PersonalizedTextUnavailable('synthetic interruption'))
+    images = Mock(side_effect=AssertionError('unexpected image provider'))
+    monkeypatch.setattr(story_service, 'generate_story_payload', provider)
+    monkeypatch.setattr(story_service, 'generate_images', images)
+    with Session(checkout_engine) as db:
+        invoice = create_telegram_invoice(db, questionnaire(story_mode='new'))
+        receipt = accept_telegram_receipt(db, payment(
+            invoice, telegram_payment_charge_id='synthetic-recovery-once'))
+        assert receipt['production_recovery_eligible'] is True
+    generation = StoryGenerateRequest.model_validate({
+        **receipt['generation_payload'], 'resume_unstarted_only': True,
+    }).model_dump(exclude_unset=True)
+    with Session(checkout_engine) as db:
+        with pytest.raises(story_service.PersonalizedTextUnavailable):
+            story_service.generate_story(db, generation)
+    with Session(checkout_engine) as db:
+        with pytest.raises(ValueError, match='not eligible'):
+            story_service.generate_story(db, generation)
+        assert db.get(Order, receipt['order_id']).meta['telegram_production_v1'] == 'started'
+        assert db.scalar(select(func.count()).select_from(Story)) == 0
+    provider.assert_called_once()
+    images.assert_not_called()
