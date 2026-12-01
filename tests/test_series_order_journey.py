@@ -224,7 +224,7 @@ def test_parent_can_continue_an_exact_book_or_start_over_after_payment(
                 assert (books_dir / book.pdf_url.rsplit('/', 1)[1]).read_bytes() == rendered
                 issued_id, issued_order = book.id, order.id
             if recover_continuation and mode == 'continue':
-                from backend.app.models import DeliveryReservation
+                from backend.app.services.telegram_delivery import DeliveryReservation
                 with Session(engine) as db:
                     claim = db.scalar(select(DeliveryReservation).where(DeliveryReservation.story_id == issued_id))
                     assert claim is not None and claim.telegram_message_id == 701
