@@ -100,30 +100,6 @@ _TEX_POINTS = [
 ]
 
 
-def _to_genitive(name: str) -> str:
-    if not name:
-        return name
-    n = name.strip()
-    if len(n) < 2:
-        return n
-    last = n[-1].lower()
-    pre = n[-2].lower() if len(n) > 1 else ''
-    if last == 'а':
-        # After sibilants / velars (г,к,х,ж,ш,щ,ч,ц) → и (Маша→Маши, Наташа→Наташи)
-        # After other consonants → ы (Лера→Леры, Нина→Нины, Алина→Алины)
-        return n[:-1] + ('и' if pre in 'гкхжшщчц' else 'ы')
-    if last == 'я':
-        return n[:-1] + 'и'
-    if last == 'й':
-        return n[:-1] + 'я'
-    if last == 'ь':
-        return n[:-1] + 'я'
-    consonants = 'бвгджзклмнпрстфхцчшщ'
-    if last in consonants:
-        return n + 'а'
-    return n
-
-
 def _find_font(candidates: list[str], label: str) -> str:
     for path in candidates:
         if Path(path).exists():
@@ -318,8 +294,8 @@ def generate_pdf(title: str, story_text: str, image_urls: list[str],
         local_images: list[Path | None] = [_url_to_local_path(u) for u in image_urls]
 
         chapters = story_sections(_without_closing_notice(story_text))
-        name_gen = _to_genitive(child_name) if child_name else ''
-        dedication = f'Персональная сказка для {name_gen}' if name_gen else 'Персональная сказка'
+        child_name = (child_name or '').strip()
+        dedication = f'{child_name}, эта сказка для тебя.' if child_name else 'Персональная сказка'
         farewell = f'{child_name}, до встречи в будущих приключениях!' if child_name else 'До встречи в будущих приключениях!'
         render_a5(pdf, title=title, chapters=chapters, images=local_images,
                   episode_number=episode_number, dedication=dedication,

@@ -85,3 +85,16 @@ def test_crowded_page_keeps_a_wrapped_personal_farewell_with_the_notice(render_b
     assert sum(p.extract_text().count('Лодка ждёт у берега.') for p in pages) == 14
     final_page = ' '.join(pages[-1].extract_text().split())
     assert name in final_page and 'Конец' in final_page and NOTICE in final_page
+
+
+@pytest.mark.parametrize('name', ['Павел', 'Лев', 'Любовь', 'Анна-Мария', ''])
+def test_book_addresses_child_by_the_entered_name(render_book, name):
+    pages = render_book('Глава 1. Причал\n\nЛодка ждёт у берега.', child_name=name)
+    cover = ' '.join(pages[0].extract_text().split())
+    ending = ' '.join(pages[-1].extract_text().split())
+    if name:
+        assert f'{name}, эта сказка для тебя.' in cover
+        assert f'{name}, до встречи в будущих приключениях!' in ending
+    else:
+        assert 'Персональная сказка' in cover
+        assert 'До встречи в будущих приключениях!' in ending
