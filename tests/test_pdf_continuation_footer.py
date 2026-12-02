@@ -50,9 +50,13 @@ def test_last_page_notice_appears_once_after_the_story(render_book, crowded, hoo
     assert NOTICE in texts[-1]
     all_text = '\n'.join(texts)
     assert all_text.index('Лодка осталась у причала.') < all_text.index(NOTICE)
-    assert all_text.count(HOOK) == int(HOOK in hook)
+    # A5 can wrap the artistic hook over physical lines. Preserve the exact
+    # one-line notice check above; normalize whitespace only for prose.
+    normalized = ' '.join(all_text.split())
+    assert normalized.count(HOOK) == int(HOOK in hook)
     if HOOK in hook:
-        assert all_text.index(HOOK) < all_text.index(NOTICE)
+        final = ' '.join(texts[-1].split())
+        assert HOOK in final and final.index(HOOK) < final.index(NOTICE)
     assert all_text.count('По реке плыли листья.') == 16 * int(crowded)
 
     placements = {}
