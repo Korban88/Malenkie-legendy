@@ -36,11 +36,12 @@ def test_generated_book_shares_one_interior_stock_and_counts_only_art(tmp_path, 
     form = papers[0].get_object()
     assert form["/Subtype"] == "/Form" and "/Shading" in form["/Resources"]
     for page in interiors:
-        assert tuple(map(float, page.mediabox)) == pytest.approx((0, 0, 595.28, 841.89), abs=.02)
+        assert tuple(map(float, page.mediabox)) == pytest.approx((0, 0, 148 * 72 / 25.4, 210 * 72 / 25.4), abs=.02)
         assert b"/LegendKidsPaper Do" in page["/Contents"][0].get_object().get_data()
     assert sum(len(page.images) for page in reader.pages) == scenes
     assert "Бумажный дом" in "".join(page.extract_text() or "" for page in interiors)
     if scenes == 5:
+        assert len(reader.pages) == 9
         assert book_release.require_complete_pdf(locator) == hashlib.sha256(path.read_bytes()).hexdigest()
     else:
         with pytest.raises(ValueError, match="distinct embedded illustrations"):
