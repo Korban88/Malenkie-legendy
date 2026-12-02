@@ -75,6 +75,43 @@ def test_web_rejects_foreign_profile(checkout_engine, books_dir):
         assert db.scalar(select(func.count()).select_from(Order)) == 2
 
 
+def test_unconfigured_payment_is_not_offered_and_paid_replay_never_prompts(checkout_engine, books_dir):
+    child, *_ = seed(checkout_engine, books_dir)
+    req = checkout_request(child)
+    with Session(checkout_engine) as db:
+        draft = create_order_endpoint(req, db)
+        assert draft['payment_url'] is None
+        assert draft['instructions'] == 'Заказ сохранён. Оплата пока недоступна.'
+        stored = db.get(Order, draft['order_id'])
+        assert stored.meta['payment_url'].startswith('https://pay.example/')
+        stored.status = 'paid'
+        db.commit()
+    with Session(checkout_engine) as db:
+        paid = create_order_endpoint(req, db)
+        assert paid['order_id'] == draft['order_id']
+        assert paid['payment_url'] is None
+        assert paid['instructions'] == 'Заказ уже оплачен. Повторный платёж не требуется.'
+
+
+@pytest.mark.parametrize('saved_text, expected', [
+    ('Инструкция провайдера', 'Инструкция провайдера'),
+    ('После оплаты вызовите /api/payments/confirm', None),
+])
+def test_existing_payment_link_keeps_usable_details(checkout_engine, books_dir, saved_text, expected):
+    child, *_ = seed(checkout_engine, books_dir)
+    req = checkout_request(child)
+    with Session(checkout_engine) as db:
+        draft = create_order_endpoint(req, db)
+        stored = db.get(Order, draft['order_id'])
+        stored.meta = {**stored.meta, 'payment_url': 'https://sandbox.invalid/test-invoice',
+                       'instructions': saved_text}
+        db.commit()
+    with Session(checkout_engine) as db:
+        replay = create_order_endpoint(req, db)
+        assert replay['payment_url'] == 'https://sandbox.invalid/test-invoice'
+        assert replay['instructions'] == expected
+
+
 @pytest.mark.parametrize('fixture', ['checkout_engine', 'checkout_postgres'])
 @pytest.mark.parametrize('conflict', [False, True])
 def test_concurrent_web_selected_book(request, books_dir, fixture, conflict):

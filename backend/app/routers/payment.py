@@ -137,13 +137,24 @@ def create_order_endpoint(payload: OrderCreateRequest, db: Session = Depends(get
     except ValueError as exc:
         db.rollback()
         raise HTTPException(status_code=400, detail='Checkout request is invalid') from exc
+    payment_url = order.meta.get('payment_url')
+    instructions = order.meta.get('instructions')
+    if order.status == 'paid':
+        payment_url = None
+        instructions = 'Заказ уже оплачен. Повторный платёж не требуется.'
+    elif not payment_url or payment_url.startswith('https://pay.example/'):
+        # Older receipts keep these placeholder values for accounting compatibility.
+        payment_url = None
+        instructions = 'Заказ сохранён. Оплата пока недоступна.'
+    elif instructions == 'После оплаты вызовите /api/payments/confirm':
+        instructions = None
     return {
         'order_id': order.id,
         'status': order.status,
         'amount_rub': order.amount_rub,
         'provider': order.provider,
-        'payment_url': order.meta.get('payment_url'),
-        'instructions': order.meta.get('instructions'),
+        'payment_url': payment_url,
+        'instructions': instructions,
     }
 
 
