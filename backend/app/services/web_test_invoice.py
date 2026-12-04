@@ -92,3 +92,70 @@ def bind_test_invoice(db: Session, *, order_id: int, owner_id: int, account_id: 
     except Exception:
         db.rollback()
         raise
+
+
+def _saved_invoice(db: Session, *, order_id: int, owner_id: int,
+                   account_id: str, lock: bool):
+    if type(order_id) is not int or order_id <= 0 or type(owner_id) is not int or owner_id <= 0:
+        raise ValueError('Invalid order identity')
+    row = db.scalar(select(Order).where(Order.id == order_id, Order.user_id == owner_id)
+                    .execution_options(populate_existing=True))
+    if row is None or not isinstance(row.meta, dict):
+        raise ValueError('Reserved invoice unavailable')
+    saved = row.meta.get('yookassa_test_invoice_v1')
+    if not isinstance(saved, dict):
+        raise ValueError('Reserved invoice unavailable')
+    order, binding = _binding(db, order_id=order_id, owner_id=owner_id,
+        account_id=account_id, payment_id=saved.get('payment_id'),
+        quote_digest=saved.get('quote_digest'), lock=lock)
+    if (order.meta.get('yookassa_test_invoice_v1') != _record(binding)
+            or order.provider_payment_id != binding.payment_id):
+        raise ValueError('Reserved invoice mismatch')
+    return order, binding
+
+
+def confirm_test_invoice(db: Session, *, order_id: int, owner_id: int,
+                         account_id: str, secret: str) -> TestInvoiceBinding:
+    """Server-only test confirmation; credentials must come from trusted configuration.
+
+    Use a fresh dedicated session. No HTTP write, generation or delivery here.
+    Re-read the provider before each confirmation, then revalidate under a lock.
+    """
+    from .yookassa_test_readback import read_verified_test_payment, VerifiedTestPayment
+
+    if db.in_transaction():
+        raise ValueError('Invoice confirmation requires a fresh session')
+    try:
+        dialect = db.get_bind().dialect.name
+        if dialect not in ('sqlite', 'postgresql'):
+            raise ValueError('Unsupported invoice storage')
+        _, expected = _saved_invoice(db, order_id=order_id, owner_id=owner_id,
+                                    account_id=account_id, lock=False)
+        db.rollback()  # No database lock or transaction during provider I/O.
+        verified = read_verified_test_payment(account_id=expected.account_id, secret=secret,
+            payment_id=expected.payment_id, order_id=expected.order_id,
+            amount_minor=expected.amount_minor, quote_digest=expected.quote_digest)
+        if verified != VerifiedTestPayment(expected.payment_id, expected.account_id,
+                expected.order_id, expected.amount_minor, expected.quote_digest):
+            raise ValueError('Verified payment mismatch')
+        if dialect == 'sqlite':
+            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+        order, binding = _saved_invoice(db, order_id=order_id, owner_id=owner_id,
+                                       account_id=account_id, lock=True)
+        if binding != expected:
+            raise ValueError('Invoice changed during provider readback')
+        receipt = _record(binding)
+        old = order.meta.get('yookassa_test_receipt_v1')
+        if order.status == 'paid':
+            if old != receipt:
+                raise ValueError('Paid order lacks matching verified receipt')
+        else:
+            if old is not None:
+                raise ValueError('Unexpected prior receipt')
+            order.meta = {**order.meta, 'yookassa_test_receipt_v1': receipt}
+            order.status = 'paid'
+        db.commit()
+        return binding
+    except Exception:
+        db.rollback()
+        raise

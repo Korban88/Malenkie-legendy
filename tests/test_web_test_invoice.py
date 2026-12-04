@@ -136,3 +136,120 @@ def test_unbound_order_legacy_confirmation_unchanged(prepared):
     with Session(engine) as db:
         assert confirm_order(db, first['order_id'], PAYMENT).status == 'paid'
         assert confirm_order(db, first['order_id'], PAYMENT).status == 'paid'
+
+
+def _mock_invoice_readback(monkeypatch, args, *, change=None, callback=None):
+    import json
+    from types import SimpleNamespace
+    from backend.app.services import yookassa_test_readback as adapter
+
+    data = dict(id=args['payment_id'], test=True, paid=True, status='succeeded',
+                amount={'value': '350.00', 'currency': 'RUB'},
+                refunded_amount={'value': '0.00', 'currency': 'RUB'},
+                recipient={'account_id': args['account_id']},
+                metadata={'order_id': str(args['order_id']),
+                          'prepared_input_sha256': args['quote_digest']})
+    data.update(change or {})
+    calls = []
+
+    def connection(*a, **kw):
+        def request(method, path, headers):
+            calls.append((method, path))
+            if callback:
+                callback()
+        return SimpleNamespace(request=request,
+            getresponse=lambda: SimpleNamespace(status=200, read=lambda n: json.dumps(data).encode()),
+            close=lambda: None)
+
+    monkeypatch.setattr(adapter.http.client, 'HTTPSConnection', connection)
+    return calls
+
+
+def _confirm_reserved(engine, args, **overrides):
+    from backend.app.services.web_test_invoice import confirm_test_invoice
+
+    with Session(engine) as db:
+        return confirm_test_invoice(db, **{**{k: args[k] for k in ('order_id', 'owner_id', 'account_id')},
+                                         'secret': 'synthetic-key', **overrides})
+
+
+def test_verified_invoice_confirmation_and_retry(prepared, monkeypatch):
+    engine, (first, _) = prepared
+    with Session(engine) as db:
+        bind_test_invoice(db, **first)
+    calls = _mock_invoice_readback(monkeypatch, first)
+    assert _confirm_reserved(engine, first) == _confirm_reserved(engine, first)
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        assert order.status == 'paid'
+        assert order.meta['yookassa_test_receipt_v1'] == order.meta['yookassa_test_invoice_v1']
+    assert calls == [('GET', '/v3/payments/' + first['payment_id'])] * 2
+
+
+@pytest.mark.parametrize('change', [{'status': 'pending'}, {'test': False},
+    {'refunded_amount': {'value': '1.00', 'currency': 'RUB'}},
+    {'amount': {'value': '1.00', 'currency': 'RUB'}}])
+def test_verified_invoice_provider_rejection(prepared, monkeypatch, change):
+    engine, (first, _) = prepared
+    with Session(engine) as db:
+        bind_test_invoice(db, **first)
+    _mock_invoice_readback(monkeypatch, first, change=change)
+    with pytest.raises(ValueError):
+        _confirm_reserved(engine, first)
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        assert order.status == 'created'
+        assert 'yookassa_test_receipt_v1' not in order.meta
+
+
+@pytest.mark.parametrize('wrong', ['owner', 'shop'])
+def test_verified_invoice_wrong_binding(prepared, monkeypatch, wrong):
+    engine, (first, second) = prepared
+    with Session(engine) as db:
+        bind_test_invoice(db, **first)
+    calls = _mock_invoice_readback(monkeypatch, first)
+    overrides = {'owner_id': second['owner_id']} if wrong == 'owner' else {'account_id': '999'}
+    with pytest.raises(ValueError):
+        _confirm_reserved(engine, first, **overrides)
+    assert calls == []
+
+
+@pytest.mark.parametrize('change', ['refund', 'price', 'questionnaire', 'payment', 'receipt'])
+def test_verified_invoice_change_during_readback(prepared, monkeypatch, change):
+    engine, (first, _) = prepared
+    with Session(engine) as db:
+        bind_test_invoice(db, **first)
+
+    def mutate():
+        with Session(engine) as db:
+            order = db.get(Order, first['order_id'])
+            if change == 'refund':
+                order.status = 'refunded'
+            elif change == 'price':
+                order.amount_rub = 500
+            elif change == 'questionnaire':
+                order.meta = {**order.meta, 'questionnaire_v1': {'purpose': 'fear'}}
+            elif change == 'payment':
+                order.provider_payment_id = OTHER_PAYMENT
+            else:
+                order.meta = {**order.meta, 'yookassa_test_receipt_v1': {'fake': True}}
+            db.commit()
+
+    _mock_invoice_readback(monkeypatch, first, callback=mutate)
+    with pytest.raises(ValueError):
+        _confirm_reserved(engine, first)
+    with Session(engine) as db:
+        assert db.get(Order, first['order_id']).status != 'paid'
+
+
+def test_verified_invoice_paid_without_receipt_rejected(prepared, monkeypatch):
+    engine, (first, _) = prepared
+    with Session(engine) as db:
+        bind_test_invoice(db, **first)
+    _mock_invoice_readback(monkeypatch, first)
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        order.status = 'paid'
+        db.commit()
+    with pytest.raises(ValueError):
+        _confirm_reserved(engine, first)
