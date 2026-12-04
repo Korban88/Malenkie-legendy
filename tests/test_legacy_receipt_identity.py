@@ -81,3 +81,36 @@ def test_same_receipt_replay_and_cross_family_uniqueness(receipt_identity_db):
     with Session(engine) as db:
         assert db.get(Order, second).status == 'created'
         assert db.get(Order, first).provider_payment_id == 'original-charge'
+
+
+@pytest.mark.parametrize('provider', ['link', 'telegram_stars'])
+@pytest.mark.parametrize('status', ['created', 'paid'])
+@pytest.mark.parametrize('charge', [None, '', '  ', ' x', 'x ', 'x\x00', 'x'*129, 123, True])
+def test_invalid_initial_identifier_no_mutation(receipt_identity_db, provider, status, charge):
+    engine, (first, _) = receipt_identity_db
+    with Session(engine) as db:
+        row = db.get(Order, first)
+        row.provider = provider
+        row.status = status
+        db.commit()
+    with Session(engine) as db:
+        with pytest.raises(ValueError):
+            confirm_order(db, first, charge)
+        db.rollback()
+    with Session(engine) as db:
+        row = db.get(Order, first)
+        assert (row.status, row.provider_payment_id, row.meta) == (
+            status, None, {'synthetic': True})
+
+
+@pytest.mark.parametrize('provider', ['link', 'telegram_stars'])
+@pytest.mark.parametrize('charge', ['x', 'x'*128])
+def test_valid_initial_identifier_and_repeat(receipt_identity_db, provider, charge):
+    engine, (first, _) = receipt_identity_db
+    with Session(engine) as db:
+        db.get(Order, first).provider = provider
+        db.commit()
+    for _ in range(2):
+        with Session(engine) as db:
+            row = confirm_order(db, first, charge)
+            assert (row.status, row.provider_payment_id) == ('paid', charge)

@@ -170,6 +170,13 @@ def create_order(
 
 
 def confirm_order(db: Session, order_id: int, provider_payment_id: str | None = None) -> Order:
+    # Receipt identity is required even for the first confirmation. This is
+    # input validation, not authentication of the payment provider.
+    if (not isinstance(provider_payment_id, str) or not provider_payment_id
+            or provider_payment_id != provider_payment_id.strip()
+            or len(provider_payment_id) > 128
+            or any(ord(char) < 32 or ord(char) == 127 for char in provider_payment_id)):
+        raise ValueError('Invalid payment identifier')
     # The predicate is part of the write: a cached Order or concurrent refund
     # must not allow a terminal state to be overwritten or release an already
     # bound payment identifier for reuse by another order.
