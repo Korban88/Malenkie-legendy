@@ -1,0 +1,119 @@
+"""Synthetic invoice binding; no provider call, payment or generation."""
+import pytest
+from sqlalchemy.orm import Session
+
+from backend.app.models import Child, Order, User
+from backend.app.money import Money
+from backend.app.services.payment_service import prepared_input_digest
+from backend.app.services.web_test_invoice import bind_test_invoice
+from test_telegram_checkout import checkout_engine, checkout_postgres
+
+
+PAYMENT = '12345678-1234-1234-1234-123456789abc'
+OTHER_PAYMENT = '22345678-1234-1234-1234-123456789abc'
+
+
+@pytest.fixture(params=['checkout_engine', 'checkout_postgres'])
+def prepared(request):
+    engine = request.getfixturevalue(request.param)
+    rows = []
+    with Session(engine) as db:
+        for i in (1, 2):
+            user = User(external_id=f'synthetic-invoice-parent-{i}', channel='web')
+            db.add(user)
+            db.flush()
+            child = Child(user_id=user.id, name='Synthetic', age=7)
+            db.add(child)
+            db.flush()
+            order = Order(user_id=user.id, child_id=child.id, provider='link', tariff='story',
+                          amount_rub=350, status='created', meta={
+                              'money_v1': Money.from_rubles(350).to_metadata(),
+                              'web_checkout_v1': {'client_request_id': str(i)*32},
+                              'questionnaire_v1': {'purpose': 'friendship'},
+                              'series_v1': {'mode': 'new'},
+                          })
+            db.add(order)
+            db.flush()
+            digest = prepared_input_digest(order.meta, order_id=order.id, owner_id=user.id,
+                child_id=child.id, tariff=order.tariff, amount_rub=order.amount_rub, provider=order.provider)
+            order.meta = {**order.meta, 'prepared_input_v1': digest}
+            rows.append(dict(order_id=order.id, owner_id=user.id, account_id='12345',
+                             payment_id=PAYMENT, quote_digest=digest))
+        db.commit()
+    return engine, rows
+
+
+def test_bind_reopen_retry_and_no_payment(prepared):
+    engine, (first, _) = prepared
+    with Session(engine) as db:
+        saved = bind_test_invoice(db, **first)
+        assert saved.amount_minor == 35000
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        assert order.status == 'created' and order.provider_payment_id == PAYMENT
+        assert order.meta['yookassa_test_invoice_v1']['quote_digest'] == first['quote_digest']
+    with Session(engine) as db:
+        assert bind_test_invoice(db, **first) == saved
+
+
+@pytest.mark.parametrize('change', [{'account_id': '67890'}, {'payment_id': OTHER_PAYMENT},
+                                    {'quote_digest': '0'*64}])
+def test_binding_cannot_change(prepared, change):
+    engine, (first, _) = prepared
+    with Session(engine) as db:
+        bind_test_invoice(db, **first)
+    with Session(engine) as db, pytest.raises(ValueError):
+        bind_test_invoice(db, **{**first, **change})
+    with Session(engine) as db:
+        assert bind_test_invoice(db, **first).payment_id == PAYMENT
+
+
+def test_other_family_and_duplicate_payment(prepared):
+    engine, (first, second) = prepared
+    with Session(engine) as db, pytest.raises(ValueError):
+        bind_test_invoice(db, **{**first, 'owner_id': second['owner_id']})
+    with Session(engine) as db:
+        bind_test_invoice(db, **first)
+    with Session(engine) as db, pytest.raises(ValueError):
+        bind_test_invoice(db, **second)
+    with Session(engine) as db:
+        order = db.get(Order, second['order_id'])
+        assert order.status == 'created' and order.provider_payment_id is None
+        assert 'yookassa_test_invoice_v1' not in order.meta
+
+
+@pytest.mark.parametrize('change', ['amount', 'questionnaire', 'money', 'provider', 'refunded',
+                                    'paid', 'existing_id'])
+def test_reject_invalid_prepared_order(prepared, change):
+    engine, (first, _) = prepared
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        if change == 'amount':
+            order.amount_rub = 500
+        elif change == 'questionnaire':
+            order.meta = {**order.meta, 'questionnaire_v1': {'purpose': 'fear'}}
+        elif change == 'money':
+            order.meta = {**order.meta, 'money_v1': Money('XTR', 350).to_metadata()}
+        elif change == 'provider':
+            order.provider = 'telegram_stars'
+        elif change == 'existing_id':
+            order.provider_payment_id = OTHER_PAYMENT
+        else:
+            order.status = change
+        db.commit()
+    with Session(engine) as db, pytest.raises(ValueError):
+        bind_test_invoice(db, **first)
+    with Session(engine) as db:
+        assert 'yookassa_test_invoice_v1' not in db.get(Order, first['order_id']).meta
+
+
+def test_no_commit_of_unrelated_transaction(prepared):
+    engine, (first, _) = prepared
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        order.amount_rub = 999
+        with pytest.raises(ValueError):
+            bind_test_invoice(db, **first)
+        db.rollback()
+    with Session(engine) as db:
+        assert db.get(Order, first['order_id']).amount_rub == 350
