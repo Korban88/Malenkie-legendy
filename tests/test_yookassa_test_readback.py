@@ -1,3 +1,4 @@
+import base64
 import json
 from types import SimpleNamespace
 
@@ -39,9 +40,16 @@ def test_read_only_exact_binding(monkeypatch):
     calls = mock_readback(monkeypatch, payment())
     result = adapter.read_verified_test_payment(**BINDING)
     assert result == adapter.VerifiedTestPayment(ID, '123', 7, 35000, DIGEST)
-    assert calls == [('connect', 'api.yookassa.ru', 10),
-                     ('GET', '/v3/payments/' + ID, {'Authorization': 'Basic MTIzOnN5bnRoZXRpYy1rZXk=', 'Accept': 'application/json'}),
-                     ('close',)]
+    assert calls[0] == ('connect', 'api.yookassa.ru', 10)
+    assert calls[1][:2] == ('GET', '/v3/payments/' + ID)
+    headers = calls[1][2]
+    assert set(headers) == {'Authorization', 'Accept'}
+    assert headers['Accept'] == 'application/json'
+    scheme, encoded = headers['Authorization'].split(' ', 1)
+    assert scheme == 'Basic'
+    assert base64.b64decode(encoded, validate=True).decode('ascii') == (
+        BINDING['account_id'] + ':' + BINDING['secret'])
+    assert calls[2:] == [('close',)]
 
 
 @pytest.mark.parametrize('field,value', [
