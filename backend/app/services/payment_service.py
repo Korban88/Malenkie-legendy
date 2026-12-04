@@ -1,7 +1,7 @@
 import hashlib
 import json
 
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
 from ..models import Child, Order, User
@@ -171,9 +171,12 @@ def create_order(
 
 def confirm_order(db: Session, order_id: int, provider_payment_id: str | None = None) -> Order:
     # The predicate is part of the write: a cached Order or concurrent refund
-    # must not allow a terminal state to be overwritten.
+    # must not allow a terminal state to be overwritten or release an already
+    # bound payment identifier for reuse by another order.
     result = db.execute(update(Order).where(
         Order.id == order_id, Order.status.in_(('created', 'paid')),
+        or_(Order.provider_payment_id.is_(None),
+            Order.provider_payment_id == provider_payment_id),
     ).values(status='paid', provider_payment_id=provider_payment_id)
       .execution_options(synchronize_session=False))
     if result.rowcount != 1:
