@@ -20,6 +20,12 @@ from .services.story_service import health_db, recover_next_paid_pdf
 log = logging.getLogger("malenkie_legendy")
 
 settings = get_settings()
+# Do not register browser order routes by default. Import the model before
+# create_all only on an explicitly configured closed web installation.
+web_parent_router = None
+if settings.web_checkout_origin:
+    from .routers.web_parent_session import make_configured_parent_router
+    web_parent_router = make_configured_parent_router(settings)
 Base.metadata.create_all(bind=engine)
 
 # ── Startup cost-safety model validation ──────────────────────────────────────
@@ -70,6 +76,8 @@ app = FastAPI(title=settings.app_name, lifespan=lifespan)
 app.include_router(story_router)
 app.include_router(payment_router)
 app.include_router(delivery_router)
+if web_parent_router is not None:
+    app.include_router(web_parent_router)
 
 
 @app.get('/health')

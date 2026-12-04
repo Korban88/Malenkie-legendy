@@ -6,10 +6,24 @@ from sqlalchemy.orm import Session
 
 from ..models import Child, Order, User
 from ..money import Money
-from .story_lineage import bind_series, story_source
+from .story_lineage import bind_series, story_source, prepare_choice
 
 
 CLIP_SOURCE_CODES = frozenset(f"clip_0{i}{variant}" for i in range(1, 4) for variant in "ab")
+
+
+def prepared_input_digest(meta, *, order_id, owner_id, child_id, tariff, amount_rub, provider):
+    """Versioned canonical snapshot of a prepared web checkout.
+
+    This is an integrity check for accidental changes, not authentication
+    against a writer who can replace both the data and its digest.
+    """
+    payload = ["legendkids-prepared-input-v1", order_id, owner_id, child_id,
+               tariff, amount_rub, provider, meta.get("money_v1"),
+               meta.get("web_checkout_v1"), meta.get("questionnaire_v1"),
+               meta.get("series_v1"), meta.get("attribution_v1")]
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False,
+        separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
 class ChildNotAvailable(ValueError):
@@ -29,6 +43,7 @@ def create_order(
     source_story_id: int | None = None,
     source_code: str | None = None,
     client_request_id: str | None = None,
+    questionnaire: dict | None = None,
 ) -> Order:
     money = Money.from_rubles(amount_rub)
     # SQLite ignores SELECT FOR UPDATE. For an idempotent checkout on a fresh
@@ -57,8 +72,13 @@ def create_order(
         raise ValueError('A request identifier is required for explicit selection or attribution')
     if source_code is not None and story_mode is None:
         raise ValueError('Select a new story or a specific continuation')
+    fingerprint_data = [child_id, tariff, amount_rub, provider, story_mode, source_story_id, source_code]
+    if questionnaire is not None:
+        if channel != "web" or provider != "link" or not client_request_id or story_mode is None:
+            raise ValueError("Explicit web checkout required")
+        fingerprint_data.append(questionnaire)
     fingerprint = hashlib.sha256(json.dumps(
-        [child_id, tariff, amount_rub, provider, story_mode, source_story_id, source_code],
+        fingerprint_data, sort_keys=True,
         separators=(',', ':'),
     ).encode()).hexdigest()
     if client_request_id:
@@ -71,7 +91,17 @@ def create_order(
                 raise ValueError('Checkout request cannot change after it is saved')
             if previous[0].status not in ('created', 'paid'):
                 raise ValueError('Checkout request is no longer available')
-            return previous[0]
+            # A retry must not advertise a corrupted unpaid quote as valid.
+            # Paid orders can have a separately finalized production snapshot.
+            saved = previous[0]
+            if questionnaire is not None and saved.status == 'created':
+                expected = saved.meta.get('prepared_input_v1')
+                actual = prepared_input_digest(saved.meta, order_id=saved.id,
+                    owner_id=saved.user_id, child_id=saved.child_id, tariff=saved.tariff,
+                    amount_rub=saved.amount_rub, provider=saved.provider)
+                if expected != actual:
+                    raise ValueError('Prepared checkout integrity mismatch')
+            return saved
     source = None
     if story_mode == 'continue':
         if type(source_story_id) is not int or not 0 < source_story_id <= 2147483647:
@@ -79,6 +109,29 @@ def create_order(
         source = story_source(db, {'external_user_id': external_user_id, 'channel': channel,
                                    'child_id': child_id}, source_story_id, verify_pdf=True)
 
+    snapshot = None
+    if questionnaire is not None:
+        child = db.get(Child, child_id)
+        data = {**questionnaire, "external_user_id": external_user_id, "channel": channel,
+                "child_id": child_id, "story_mode": story_mode, "source_story_id": source_story_id}
+        if story_mode == "continue":
+            data, _ = prepare_choice(db, data)
+        else:
+            data.update(child_name=child.name, age=child.age, gender=child.gender)
+            # Inherit stable interests from the selected profile, never a
+            # previous story or its one-off instructions. Explicit null clears.
+            for key in ("favorite_animal", "favorite_color", "hobby", "favorite_place"):
+                data.setdefault(key, getattr(child, key))
+        # A saved profile or a historical book may predate input validation.
+        # Reject unusable identity before accepting money, without rewriting it.
+        if (type(data.get("age")) is not int or not 2 <= data["age"] <= 12
+                or any(not isinstance(data.get(key), str) or not data[key].strip()
+                       for key in ("child_name", "gender"))):
+            raise ValueError("Invalid saved child profile")
+        fields = ("child_name", "age", "gender", "style", "image_style", "purpose", "parent_note",
+                  "favorite_animal", "favorite_color", "hobby", "favorite_place", "story_mode", "source_story_id")
+        snapshot = {"version": 1, **{key: data.get(key) for key in fields},
+                    "episode_number": None, "photo_enabled": tariff == "story_with_photo", "photo_consent": False}
     order = Order(
         user_id=user.id,
         child_id=child_id,
@@ -98,10 +151,19 @@ def create_order(
         order.meta = {**order.meta, 'web_checkout_v1': {
             'client_request_id': client_request_id, 'request_sha256': fingerprint,
         }}
+    if snapshot is not None:
+        order.meta = {**order.meta, "questionnaire_v1": snapshot}
     db.add(order)
     db.flush()
     if story_mode is not None:
         bind_series(order, source, source.Story.episode_number + 1 if source else 1)
+    if snapshot is not None:
+        # Freeze the complete resolved input before the initial commit, not
+        # at a later invoice request (which could see changed data).
+        order.meta = {**order.meta, 'prepared_input_v1': prepared_input_digest(
+            order.meta, order_id=order.id, owner_id=order.user_id,
+            child_id=order.child_id, tariff=order.tariff,
+            amount_rub=order.amount_rub, provider=order.provider)}
     db.commit()
     db.refresh(order)
     return order
