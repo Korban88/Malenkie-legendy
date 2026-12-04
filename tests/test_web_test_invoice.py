@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 
 from backend.app.models import Child, Order, User
 from backend.app.money import Money
-from backend.app.services.payment_service import prepared_input_digest
+from backend.app.services.payment_service import confirm_order, prepared_input_digest
 from backend.app.services.web_test_invoice import bind_test_invoice
 from test_telegram_checkout import checkout_engine, checkout_postgres
 
@@ -117,3 +117,22 @@ def test_no_commit_of_unrelated_transaction(prepared):
         db.rollback()
     with Session(engine) as db:
         assert db.get(Order, first['order_id']).amount_rub == 350
+
+@pytest.mark.parametrize('identifier', [PAYMENT, OTHER_PAYMENT, None])
+def test_reserved_invoice_requires_provider_readback(prepared, identifier):
+    engine, (first, _) = prepared
+    with Session(engine) as db:
+        bind_test_invoice(db, **first)
+    with Session(engine) as db, pytest.raises(ValueError):
+        confirm_order(db, first['order_id'], identifier)
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        assert order.status == 'created'
+        assert order.provider_payment_id == PAYMENT
+
+
+def test_unbound_order_legacy_confirmation_unchanged(prepared):
+    engine, (first, _) = prepared
+    with Session(engine) as db:
+        assert confirm_order(db, first['order_id'], PAYMENT).status == 'paid'
+        assert confirm_order(db, first['order_id'], PAYMENT).status == 'paid'

@@ -182,6 +182,8 @@ def confirm_order(db: Session, order_id: int, provider_payment_id: str | None = 
     # bound payment identifier for reuse by another order.
     result = db.execute(update(Order).where(
         Order.id == order_id, Order.status.in_(('created', 'paid')),
+        # A reserved test invoice must be finalized by provider readback, not legacy confirmation.
+        Order.meta['yookassa_test_invoice_v1'].as_string().is_(None),
         or_(Order.provider_payment_id.is_(None),
             Order.provider_payment_id == provider_payment_id),
     ).values(status='paid', provider_payment_id=provider_payment_id)
