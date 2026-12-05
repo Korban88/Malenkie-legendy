@@ -426,3 +426,31 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
         assert client.post(download, headers=headers, json=body).status_code == 401
         assert calls == ["text", "images"]
 
+
+
+def test_closed_checkout_return_shell(tmp_path, monkeypatch):
+    from backend.app.routers import web_parent_session as parent
+    origin = "https://closed.example.invalid"
+    app = FastAPI()
+    app.include_router(make_parent_router(origin))
+    with TestClient(app, base_url=origin) as client:
+        # A redirect from the payment provider may arrive without a Strict cookie.
+        assert not client.cookies
+        page = client.get("/")
+        assert page.status_code == 200
+        assert page.content == parent.CLOSED_CHECKOUT_PAGE.read_bytes()
+        assert b"/api/web/" in page.content
+        assert page.headers["content-type"].startswith("text/html")
+        assert page.headers["cache-control"] == "private, no-store"
+        assert page.headers["x-content-type-options"] == "nosniff"
+        assert page.headers["referrer-policy"] == "no-referrer"
+        assert page.headers["x-frame-options"] == "DENY"
+        assert client.post("/").status_code == 405
+        missing = tmp_path / "missing.html"
+        monkeypatch.setattr(parent, "CLOSED_CHECKOUT_PAGE", missing)
+        response = client.get("/")
+        assert response.status_code == 503
+        assert response.headers["cache-control"] == "no-store"
+        assert str(missing) not in response.text
+    with TestClient(FastAPI()) as default:
+        assert default.get("/").status_code == 404

@@ -10,6 +10,7 @@ import hmac
 import re
 import secrets
 import time
+from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -26,6 +27,22 @@ from .web_prepare import (FirstChildProfile, WebBootstrapRequest,
 COOKIE = '__Host-legend-parent'
 TOKEN = re.compile(r'[A-Za-z0-9_-]{43}', re.ASCII)
 TTL = 3600
+
+
+CLOSED_CHECKOUT_PAGE = Path(__file__).resolve().parents[3] / 'prototype' / 'closed-checkout.html'
+
+
+def _closed_checkout_page() -> Response:
+    """Inert return shell; all family data and actions require the parent cookie."""
+    try:
+        content = CLOSED_CHECKOUT_PAGE.read_bytes()
+    except OSError:
+        raise HTTPException(503, 'Closed checkout page unavailable',
+                            headers={'Cache-Control': 'no-store'}) from None
+    return Response(content, media_type='text/html', headers={
+        'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY',
+    })
 
 
 class ParentSession(Base):
@@ -249,6 +266,10 @@ def make_parent_router(origin: str, *, test_generate=None) -> APIRouter:
             or parsed.path or parsed.query or parsed.fragment or origin != 'https://' + parsed.netloc):
         raise ValueError('An exact HTTPS origin is required')
     router = APIRouter()
+    # The payment return URL is the existing origin root. Its first cross-site
+    # navigation may omit a SameSite=Strict cookie. Serve only the inert shell;
+    # the subsequent same-origin API requests still require a trusted session.
+    router.add_api_route('/', _closed_checkout_page, methods=['GET'], include_in_schema=False)
 
     def same_origin(request: Request):
         if request.headers.getlist('origin') != [origin]:

@@ -5,6 +5,7 @@ on:
       - "backend/**"
       - "bot/**"
       - "tests/**"
+      - "prototype/**"
       - ".github/workflows/ci.yml"
   workflow_dispatch:
 
@@ -45,6 +46,11 @@ jobs:
       - name: Install isolated test dependencies
         run: |
           python -m pip install --disable-pip-version-check -r backend/requirements.txt -r bot/requirements.txt "pytest==8.3.4"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Closed checkout client logic (mock DOM and HTTP)
+        run: node prototype/test_closed_checkout.cjs
       - name: Syntax compile
         run: python -m compileall -q backend bot tests
       - name: Unit and service regression tests
