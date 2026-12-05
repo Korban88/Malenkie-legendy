@@ -31,6 +31,14 @@ class VerifiedTestPayment:
     quote_digest: str
 
 
+class VerifiedFullTestRefund(ReadbackRejected):
+    """The trusted provider reports a full refund of this exact test payment."""
+
+    def __init__(self, payment: VerifiedTestPayment):
+        super().__init__('Test payment fully refunded')
+        self.payment = payment
+
+
 def _object(pairs):
     result = {}
     for key, value in pairs:
@@ -72,11 +80,16 @@ def read_verified_test_payment(*, account_id: str, secret: str, payment_id: str,
             or data.get('test') is not True or data.get('paid') is not True
             or data.get('status') != 'succeeded'
             or data.get('amount') != {'value': expected_value, 'currency': 'RUB'}
-            or data.get('refunded_amount') != {'value': '0.00', 'currency': 'RUB'}
             or not isinstance(data.get('recipient'), dict)
             or data['recipient'].get('account_id') != account_id
             or not isinstance(data.get('metadata'), dict)
             or data['metadata'].get('order_id') != str(order_id)
             or data['metadata'].get('prepared_input_sha256') != quote_digest):
         raise ReadbackRejected('Payment does not match test invoice')
-    return VerifiedTestPayment(payment_id, account_id, order_id, amount_minor, quote_digest)
+    verified = VerifiedTestPayment(payment_id, account_id, order_id, amount_minor, quote_digest)
+    refunded = data.get('refunded_amount')
+    if refunded == {'value': expected_value, 'currency': 'RUB'}:
+        raise VerifiedFullTestRefund(verified)
+    if refunded != {'value': '0.00', 'currency': 'RUB'}:
+        raise ReadbackRejected('Payment does not match test invoice')
+    return verified

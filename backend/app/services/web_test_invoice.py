@@ -1,4 +1,4 @@
-"""Server-only binding for a prepared RUB test invoice; never marks it paid."""
+"""Server-only binding and readback confirmation of a prepared RUB test invoice."""
 from dataclasses import dataclass
 
 from sqlalchemy import select
@@ -121,7 +121,9 @@ def confirm_test_invoice(db: Session, *, order_id: int, owner_id: int,
     Use a fresh dedicated session. No HTTP write, generation or delivery here.
     Re-read the provider before each confirmation, then revalidate under a lock.
     """
-    from .yookassa_test_readback import read_verified_test_payment, VerifiedTestPayment
+    from .yookassa_test_readback import (
+        read_verified_test_payment, VerifiedTestPayment, VerifiedFullTestRefund,
+    )
 
     if db.in_transaction():
         raise ValueError('Invoice confirmation requires a fresh session')
@@ -132,9 +134,14 @@ def confirm_test_invoice(db: Session, *, order_id: int, owner_id: int,
         _, expected = _saved_invoice(db, order_id=order_id, owner_id=owner_id,
                                     account_id=account_id, lock=False)
         db.rollback()  # No database lock or transaction during provider I/O.
-        verified = read_verified_test_payment(account_id=expected.account_id, secret=secret,
-            payment_id=expected.payment_id, order_id=expected.order_id,
-            amount_minor=expected.amount_minor, quote_digest=expected.quote_digest)
+        full_refund = None
+        try:
+            verified = read_verified_test_payment(account_id=expected.account_id, secret=secret,
+                payment_id=expected.payment_id, order_id=expected.order_id,
+                amount_minor=expected.amount_minor, quote_digest=expected.quote_digest)
+        except VerifiedFullTestRefund as exc:
+            full_refund = exc
+            verified = exc.payment
         if verified != VerifiedTestPayment(expected.payment_id, expected.account_id,
                 expected.order_id, expected.amount_minor, expected.quote_digest):
             raise ValueError('Verified payment mismatch')
@@ -146,7 +153,12 @@ def confirm_test_invoice(db: Session, *, order_id: int, owner_id: int,
             raise ValueError('Invoice changed during provider readback')
         receipt = _record(binding)
         old = order.meta.get('yookassa_test_receipt_v1')
-        if order.status == 'paid':
+        if full_refund is not None:
+            # Keep the original receipt and payment ID for audit, but make the
+            # order terminal. A stale successful readback cannot reopen it.
+            order.meta = {**order.meta, 'yookassa_test_full_refund_v1': receipt}
+            order.status = 'refunded'
+        elif order.status == 'paid':
             if old != receipt:
                 raise ValueError('Paid order lacks matching verified receipt')
         else:
@@ -155,7 +167,9 @@ def confirm_test_invoice(db: Session, *, order_id: int, owner_id: int,
             order.meta = {**order.meta, 'yookassa_test_receipt_v1': receipt}
             order.status = 'paid'
         db.commit()
-        return binding
     except Exception:
         db.rollback()
         raise
+    if full_refund is not None:
+        raise full_refund  # Persist refund before reporting failed confirmation.
+    return binding

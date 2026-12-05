@@ -253,3 +253,114 @@ def test_verified_invoice_paid_without_receipt_rejected(prepared, monkeypatch):
         db.commit()
     with pytest.raises(ValueError):
         _confirm_reserved(engine, first)
+
+
+@pytest.mark.parametrize('previously_paid', [False, True])
+def test_verified_full_refund_is_terminal(prepared, monkeypatch, previously_paid):
+    engine, (first, _) = prepared
+    with Session(engine) as db:
+        bind_test_invoice(db, **first)
+    if previously_paid:
+        _mock_invoice_readback(monkeypatch, first)
+        _confirm_reserved(engine, first)
+    _mock_invoice_readback(monkeypatch, first, change={
+        'refunded_amount': {'value': '350.00', 'currency': 'RUB'}})
+    with pytest.raises(ValueError):
+        _confirm_reserved(engine, first)
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        assert order.status == 'refunded'
+        assert order.provider_payment_id == PAYMENT
+        assert order.meta['yookassa_test_full_refund_v1'] == order.meta['yookassa_test_invoice_v1']
+        assert ('yookassa_test_receipt_v1' in order.meta) == previously_paid
+    calls = _mock_invoice_readback(monkeypatch, first)
+    with pytest.raises(ValueError):
+        _confirm_reserved(engine, first)
+    assert calls == []
+    with Session(engine) as db:
+        assert db.get(Order, first['order_id']).status == 'refunded'
+
+
+@pytest.mark.parametrize('change', [
+    {'recipient': {'account_id': '999'}}, {'test': False},
+    {'amount': {'value': '349.00', 'currency': 'RUB'}},
+    {'refunded_amount': {'value': '1.00', 'currency': 'RUB'}},
+    {'refunded_amount': {'value': '350.00', 'currency': 'XTR'}},
+    {'refunded_amount': {'value': '351.00', 'currency': 'RUB'}},
+])
+def test_unverified_or_partial_refund_does_not_change_paid(prepared, monkeypatch, change):
+    engine, (first, _) = prepared
+    with Session(engine) as db:
+        bind_test_invoice(db, **first)
+    _mock_invoice_readback(monkeypatch, first)
+    _confirm_reserved(engine, first)
+    _mock_invoice_readback(monkeypatch, first, change={
+        'refunded_amount': {'value': '350.00', 'currency': 'RUB'}, **change})
+    with pytest.raises(ValueError):
+        _confirm_reserved(engine, first)
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        assert order.status == 'paid'
+        assert 'yookassa_test_full_refund_v1' not in order.meta
+
+
+def test_full_refund_rechecks_binding_after_readback(prepared, monkeypatch):
+    engine, (first, _) = prepared
+    with Session(engine) as db:
+        bind_test_invoice(db, **first)
+    _mock_invoice_readback(monkeypatch, first)
+    _confirm_reserved(engine, first)
+
+    def mutate():
+        with Session(engine) as db:
+            order = db.get(Order, first['order_id'])
+            order.amount_rub = 500
+            db.commit()
+
+    _mock_invoice_readback(monkeypatch, first, change={
+        'refunded_amount': {'value': '350.00', 'currency': 'RUB'}}, callback=mutate)
+    with pytest.raises(ValueError):
+        _confirm_reserved(engine, first)
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        assert order.status == 'paid'
+        assert 'yookassa_test_full_refund_v1' not in order.meta
+
+
+def test_readback_outage_does_not_invent_full_refund(prepared, monkeypatch):
+    engine, (first, _) = prepared
+    with Session(engine) as db:
+        bind_test_invoice(db, **first)
+    _mock_invoice_readback(monkeypatch, first)
+    _confirm_reserved(engine, first)
+
+    def outage():
+        raise OSError('synthetic outage')
+
+    _mock_invoice_readback(monkeypatch, first, callback=outage)
+    with pytest.raises(ValueError):
+        _confirm_reserved(engine, first)
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        assert order.status == 'paid'
+        assert 'yookassa_test_full_refund_v1' not in order.meta
+
+
+def test_stale_success_cannot_reopen_verified_refund(prepared, monkeypatch):
+    engine, (first, _) = prepared
+    with Session(engine) as db:
+        bind_test_invoice(db, **first)
+
+    def refund_before_stale_success():
+        _mock_invoice_readback(monkeypatch, first, change={
+            'refunded_amount': {'value': '350.00', 'currency': 'RUB'}})
+        with pytest.raises(ValueError):
+            _confirm_reserved(engine, first)
+
+    _mock_invoice_readback(monkeypatch, first, callback=refund_before_stale_success)
+    with pytest.raises(ValueError):
+        _confirm_reserved(engine, first)
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        assert order.status == 'refunded'
+        assert 'yookassa_test_receipt_v1' not in order.meta
