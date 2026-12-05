@@ -509,3 +509,50 @@ def test_rub_generation_stops_after_ambiguous_provider_failure(prepared, monkeyp
     with Session(engine) as db, pytest.raises(ValueError, match='reconciliation'):
         story_service.generate_story(db, payload)
     assert len(attempts) == 1
+
+
+@pytest.mark.parametrize('case', ['replay', 'expired', 'clock_rollback', 'owner', 'url',
+                                   'quote', 'bound', 'paid', 'refunded'])
+def test_reserve_test_invoice_creation(prepared, monkeypatch, case):
+    from backend.app.services import web_test_invoice as service
+
+    engine, (first, second) = prepared
+    now = [100000]
+    monkeypatch.setattr(service.time, 'time', lambda: now[0])
+    args = {k: first[k] for k in ('order_id', 'owner_id', 'account_id', 'quote_digest')}
+    args['return_url'] = 'https://closed.example.invalid/payment-return'
+
+    with Session(engine) as db:
+        initial = service.reserve_test_invoice_creation(db, **args)
+    assert initial['request']['amount'] == {'value': '350.00', 'currency': 'RUB'}
+    assert initial['request']['metadata'] == {
+        'order_id': str(first['order_id']), 'prepared_input_sha256': first['quote_digest']}
+    if case == 'expired':
+        now[0] += service.CREATION_RETRY_SECONDS
+    elif case == 'clock_rollback':
+        now[0] -= 1
+    elif case == 'owner':
+        args['owner_id'] = second['owner_id']
+    elif case == 'url':
+        args['return_url'] = 'https://other.invalid/payment-return'
+    elif case == 'quote':
+        args['quote_digest'] = '0' * 64
+    elif case == 'bound':
+        with Session(engine) as db:
+            service.bind_test_invoice(db, **first)
+    elif case in ('paid', 'refunded'):
+        with Session(engine) as db:
+            db.get(Order, first['order_id']).status = case
+            db.commit()
+    with Session(engine) as db:
+        if case == 'replay':
+            now[0] += 60
+            assert service.reserve_test_invoice_creation(db, **args) == initial
+        else:
+            with pytest.raises(ValueError):
+                service.reserve_test_invoice_creation(db, **args)
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        assert order.meta[service.CREATION_KEY] == initial
+        if case == 'replay':
+            assert order.status == 'created' and order.provider_payment_id is None
