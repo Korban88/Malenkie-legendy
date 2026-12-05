@@ -335,6 +335,39 @@ def production_recovery_eligible(db, order, generation):
     return db.scalar(select(Story.id).where(Story.order_id == order.id).limit(1)) is None
 
 
+def dispatch_verified_web_order(db: Session, *, order_id: int, owner_id: int,
+                                generate: Callable[[Session, dict], Story]) -> bool:
+    """Handoff to an explicitly supplied trusted executor; no default provider.
+
+    This is not a timer or a browser spend permit. The generator must reacquire
+    its own locks and enforce the durable receipt and single-attempt claim.
+    """
+    if db.in_transaction():
+        raise ValueError('Web production dispatch requires a fresh session')
+    if type(order_id) is not int or type(owner_id) is not int or min(order_id, owner_id) <= 0:
+        raise ValueError('Invalid dispatch identity')
+    try:
+        row = db.execute(select(Order, User.external_id).join(
+            User, Order.user_id == User.id).join(Child, Order.child_id == Child.id).where(
+            Order.id == order_id, Order.user_id == owner_id, Child.user_id == owner_id,
+            User.channel == 'web', Order.provider == 'link', Order.tariff == 'story',
+            Order.status == 'paid').with_for_update(of=Order)).one_or_none()
+        if row is None:
+            return False
+        order, external_id = row
+        if (not isinstance(order.meta, dict) or order.meta.get('rub_production_v1') != 'unstarted'
+                or not isinstance(external_id, str) or not external_id.startswith('web:')
+                or db.scalar(select(Story.id).where(Story.order_id == order_id).limit(1)) is not None):
+            return False
+        require_verified_test_invoice(db, order)
+        payload = {'external_user_id': external_id, 'channel': 'web',
+                   'order_id': order_id, 'child_id': order.child_id}
+    finally:
+        db.rollback()
+    generate(db, payload)
+    return True
+
+
 def generate_story(db: Session, payload: dict) -> Story:
     recovery_only = payload.get('resume_unstarted_only') is True
     if recovery_only and (not payload.get('order_id') or not payload.get('telegram_payment_charge_id')

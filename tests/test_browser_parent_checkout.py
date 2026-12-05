@@ -326,10 +326,31 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
         monkeypatch.setattr(story_service, "generate_story_payload", synthetic_text)
         monkeypatch.setattr(story_service, "generate_images", synthetic_images)
         monkeypatch.setattr(story_service, "generate_pdf", fail_pdf)
-        generation = {"external_user_id": "web:" + "1"*32, "channel": "web",
-                      "order_id": body["order_id"], "child_id": profile.json()["child_id"]}
+        # Explicit dispatcher with synthetic provider injection; no timer or spend.
+        with Session(engine) as db:
+            assert not story_service.dispatch_verified_web_order(
+                db, order_id=body["order_id"], owner_id=args["owner_id"] + 1,
+                generate=forbidden)
+        with Session(engine) as db:
+            order = db.get(Order, body["order_id"])
+            original_receipt = order.meta["yookassa_test_receipt_v1"]
+            order.meta = {**order.meta, "yookassa_test_receipt_v1": {}}
+            db.commit()
+            with pytest.raises(ValueError):
+                story_service.dispatch_verified_web_order(
+                    db, order_id=body["order_id"], owner_id=args["owner_id"],
+                    generate=forbidden)
+            order = db.get(Order, body["order_id"])
+            order.meta = {**order.meta, "yookassa_test_receipt_v1": original_receipt}
+            db.commit()
         with Session(engine) as db, pytest.raises(FileNotFoundError):
-            story_service.generate_story(db, generation)
+            story_service.dispatch_verified_web_order(
+                db, order_id=body["order_id"], owner_id=args["owner_id"],
+                generate=story_service.generate_story)
+        with Session(engine) as db:
+            assert not story_service.dispatch_verified_web_order(
+                db, order_id=body["order_id"], owner_id=args["owner_id"],
+                generate=forbidden)
         with Session(engine) as db:
             staged = db.scalar(select(Story).where(Story.order_id == body["order_id"]))
             assert staged.status == "pdf_pending"
