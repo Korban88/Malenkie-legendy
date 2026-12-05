@@ -40,9 +40,13 @@ def test_parent_session_prepares_owned_order(request, monkeypatch, fixture, corr
     prepare_path = "/api/web/prepare"
     profile = {"name": "Synthetic child", "age": 6, "gender": "neutral"}
     try:
+        status_path = "/api/web/session-status"
+        assert client.post(status_path, headers=headers, json={}).status_code == 401
         assert client.post(profile_path, headers=headers, json=profile).status_code == 401
         assert client.post(login_path, json={"parent_subject": "1" * 32}).status_code == 401
         assert client.post(login_path, headers=issuer, json={"parent_subject": "1" * 32}).status_code == 200
+        assert client.post(status_path, json={}).status_code == 403
+        assert client.post(status_path, headers=headers, json={}).json() == {"status": "authenticated"}
         assert client.post(profile_path, json=profile).status_code == 403
         created = client.post(profile_path, headers=headers, json=profile)
         assert created.status_code == 200, created.text
@@ -62,6 +66,12 @@ def test_parent_session_prepares_owned_order(request, monkeypatch, fixture, corr
         assert original["status"] == "created"
         assert original["money"]["minor_units"] == 35000
         assert "payment_url" not in original
+        status = client.post(status_path, headers=headers, json={"order_id": original["order_id"]})
+        assert status.status_code == 200 and status.headers["cache-control"] == "no-store"
+        assert status.json() == {"status": "authenticated", "order_id": original["order_id"],
+                                 "money": original["money"]}
+        assert other.post(status_path, headers=headers, json={"order_id": original["order_id"]}).status_code == 404
+        assert client.post(status_path, headers=headers, json={"order_id": True}).status_code == 422
         with Session(engine) as db:
             order = db.get(Order, original["order_id"])
             meta = dict(order.meta)
@@ -93,6 +103,7 @@ def test_parent_session_prepares_owned_order(request, monkeypatch, fixture, corr
         assert client.post("/api/web/logout", headers=headers).status_code == 200
         client.cookies.set(COOKIE, token)
         assert client.post(prepare_path, headers=headers, json=payload).status_code == 401
+        assert client.post(status_path, headers=headers, json={}).status_code == 401
     finally:
         client.close()
         other.close()

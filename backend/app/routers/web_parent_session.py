@@ -86,6 +86,35 @@ class BrowserOrder(BaseModel):
         return self
 
 
+class BrowserSessionStatus(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    order_id: int | None = Field(default=None, gt=0, le=2147483647)
+
+
+def _owned_order_status(payload: BrowserSessionStatus, subject: str, db: Session) -> dict:
+    """Only restore the quote of the currently authenticated family."""
+    from ..models import Child, Order, User
+    from ..money import Money
+
+    result = {'status': 'authenticated'}
+    if payload.order_id is None:
+        return result
+    row = db.execute(select(Order.id, Order.amount_rub).join(
+        User, Order.user_id == User.id).join(Child, Order.child_id == Child.id).where(
+        Order.id == payload.order_id, User.external_id == 'web:' + subject,
+        User.channel == 'web', Child.user_id == User.id,
+        Order.provider == 'link', Order.tariff == 'story')).one_or_none()
+    db.rollback()
+    if row is None:
+        raise HTTPException(404, 'Order unavailable', headers={'Cache-Control': 'no-store'})
+    order_id, amount_rub = row
+    try:
+        money = Money.from_rubles(amount_rub).to_metadata()
+    except ValueError:
+        raise HTTPException(409, 'Order unavailable', headers={'Cache-Control': 'no-store'}) from None
+    return {**result, 'order_id': order_id, 'money': money}
+
+
 class BrowserConfirmation(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     order_id: int = Field(gt=0, le=2147483647)
@@ -298,6 +327,13 @@ def make_parent_router(origin: str, *, test_generate=None) -> APIRouter:
                             samesite='strict', path='/')
         response.headers['Cache-Control'] = 'no-store'
         return {'status': 'authenticated'}
+
+    @router.post('/api/web/session-status', dependencies=[Depends(same_origin)])
+    def session_status(payload: BrowserSessionStatus, request: Request, response: Response,
+                       db: Session = Depends(get_db)):
+        result = _owned_order_status(payload, _subject(request, db), db)
+        response.headers['Cache-Control'] = 'no-store'
+        return result
 
     @router.post('/api/web/first-profile', dependencies=[Depends(same_origin)])
     def profile(payload: FirstChildProfile, request: Request, response: Response,

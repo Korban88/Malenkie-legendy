@@ -12,7 +12,7 @@
 <body><main>
 <header>Маленькие легенды</header><h1>Первая сказка</h1>
 <p class="hint">Закрытый тест. Только тестовые данные и тестовая оплата. Не вводите сведения реального ребёнка. Для заказа нужна доверенная сессия родителя, выданная закрытым входом.</p>
-<section id="entry"><h2>О вашем герое</h2><form id="form" autocomplete="off">
+<section id="entry" hidden><h2>О вашем герое</h2><form id="form" autocomplete="off">
 <label for="name">Имя</label><input id="name" required maxlength="120" autocomplete="off">
 <label for="age">Возраст</label><input id="age" type="number" min="2" max="12" step="1" required inputmode="numeric">
 <label for="gender">Пол</label><select id="gender"><option value="neutral">Не указывать</option><option value="female">Девочка</option><option value="male">Мальчик</option></select>
@@ -22,24 +22,40 @@
 <label for="note">Ваше пожелание (необязательно)</label><textarea id="note" maxlength="1000" rows="3"></textarea>
 <button type="submit" id="prepare">Подготовить тестовый заказ</button></form></section>
 <section id="order" hidden><h2>Ваш заказ</h2><p id="quote"></p><button id="open">Получить тестовый счёт</button><a id="pay" class="action" hidden rel="noreferrer">Перейти к тестовой оплате</a><button class="secondary" id="confirm">Проверить оплату</button><button class="secondary" id="download">Получить PDF</button></section>
-<p class="status" id="status" role="status" aria-live="polite">Подготовьте заказ после входа.</p><button class="secondary" id="logout">Выйти из сессии</button>
+<p class="status" id="status" role="status" aria-live="polite">Проверяем защищённый вход.</p><button class="secondary" id="logout">Выйти из сессии</button>
 </main><script>
 'use strict';
 const $=id=>document.getElementById(id), KEY='legendkids.closed.checkout.v1';
-let state={}, busy=false, storageOk=true;
+let state={}, busy=false, storageOk=true, authenticated=false, sessionEpoch=0;
 const idOk=n=>Number.isSafeInteger(n)&&n>0&&n<=2147483647;
 function report(s){$('status').textContent=s;}
 function save(next){sessionStorage.setItem(KEY,JSON.stringify(next));state=next;}
 function showOrder(){if(!idOk(state.order_id))return;$('entry').hidden=true;$('form').reset();$('order').hidden=false;$('quote').textContent='Тестовый заказ № '+state.order_id+'. Сумма при оформлении: '+(state.minor_units/100).toLocaleString('ru-RU')+' ₽.';}
-try{const raw=sessionStorage.getItem(KEY);if(raw){const v=JSON.parse(raw);if(!v||!/^[a-f0-9]{32}$/.test(v.request_id)||(v.order_id!==undefined&&(!idOk(v.order_id)||!Number.isSafeInteger(v.minor_units)||v.minor_units<=0)))throw Error('storage');state=v;}showOrder();if(state.request_id&&!state.order_id)report('Предыдущий запрос мог сохраниться. Повторите ту же анкету, не меняя ответы.');}catch{storageOk=false;report('Не удалось восстановить состояние вкладки. Не создавайте новый заказ.');}
+try{const raw=sessionStorage.getItem(KEY);if(raw){const v=JSON.parse(raw);if(!v||!/^[a-f0-9]{32}$/.test(v.request_id)||(v.order_id!==undefined&&(!idOk(v.order_id)||!Number.isSafeInteger(v.minor_units)||v.minor_units<=0)))throw Error('storage');state=v;}}catch{storageOk=false;report('Не удалось восстановить состояние вкладки. Не создавайте новый заказ.');}
 async function post(route,body,pdf=false){const r=await fetch('/api/web/'+route,{method:'POST',credentials:'same-origin',cache:'no-store',redirect:'error',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});if(!r.ok){const e=Error('http');e.status=r.status;throw e;}if(pdf){if(!/^application\/pdf(?:;|$)/i.test(r.headers.get('content-type')||''))throw Error('pdf');const b=await r.blob();if(await b.slice(0,5).text()!=='%PDF-')throw Error('pdf');return b;}return r.json();}
-async function run(fn){if(busy||!storageOk)return;busy=true;const buttons=[...document.querySelectorAll('button')];buttons.forEach(b=>b.disabled=true);try{await fn();}catch(e){if(e.status===401)report('Войдите через закрытый вход и повторите действие.');else if(e.status===404)report('Заказ или книга пока недоступны этой сессии.');else if(e.status===409)report('Заказ требует проверки. Повторите прежние данные, не создавая новый заказ.');else report('Не удалось завершить действие. Повторите его в этой вкладке; новый заказ не нужен.');}finally{busy=false;buttons.forEach(b=>b.disabled=false);}}
-$('form').addEventListener('submit',e=>{e.preventDefault();run(async()=>{if(state.order_id)return;if(!state.request_id)save({request_id:crypto.randomUUID().replace(/-/g,'')});const p=await post('first-profile',{name:$('name').value.trim(),age:Number($('age').value),gender:$('gender').value});if(!idOk(p.child_id))throw Error('profile');const r=await post('prepare',{child_id:p.child_id,tariff:'story',story_mode:'new',client_request_id:state.request_id,questionnaire:{purpose:$('purpose').value,style:$('genre').value,image_style:$('art').value,parent_note:$('note').value.trim()||null}});if(!idOk(r.order_id)||r.money?.version!==1||r.money.currency!=='RUB'||!Number.isSafeInteger(r.money.minor_units)||r.money.minor_units<=0)throw Error('quote');save({request_id:state.request_id,order_id:r.order_id,minor_units:r.money.minor_units});showOrder();report('Заказ сохранён. Проверьте сумму перед переходом к тестовой оплате.');});});
+function lock(){authenticated=false;$('entry').hidden=true;$('order').hidden=true;$('form').reset();$('quote').textContent='';clearPay();}
+function validQuote(r){return idOk(r.order_id)&&r.money?.version===1&&r.money.currency==='RUB'&&Number.isSafeInteger(r.money.minor_units)&&r.money.minor_units>0;}
+async function checkSession(){
+ if(!storageOk)return;
+ const epoch=sessionEpoch;
+ try{
+  const r=await post('session-status',state.order_id?{order_id:state.order_id}:{});
+  if(epoch!==sessionEpoch)return;
+  if(r.status!=='authenticated')throw Error('session');
+  if(state.order_id){if(r.order_id!==state.order_id||!validQuote(r))throw Error('quote');save({...state,minor_units:r.money.minor_units});}
+  authenticated=true;
+  if(state.order_id){showOrder();report('Заказ восстановлен. Проверьте оплату или получите PDF.');}
+  else{$('entry').hidden=false;report(state.request_id?'Предыдущий запрос мог сохраниться. Повторите ту же анкету, не меняя ответы.':'Подготовьте тестовый заказ.');}
+ }catch(e){if(epoch!==sessionEpoch)return;lock();if(e.status===401)report('Войдите через закрытый вход и обновите страницу.');else if(e.status===404)report('Сохранённый заказ недоступен этой сессии. Войдите в прежний аккаунт и обновите страницу.');else report('Не удалось проверить защищённый вход. Обновите страницу.');}
+}
+async function run(fn,logout=false){if(busy||(!logout&&(!storageOk||!authenticated)))return;busy=true;const buttons=[...document.querySelectorAll('button')];buttons.forEach(b=>b.disabled=true);try{await fn();}catch(e){if(e.status===401){lock();report('Войдите через закрытый вход и обновите страницу.');}else if(e.status===404)report('Заказ или книга пока недоступны этой сессии.');else if(e.status===409)report('Заказ требует проверки. Повторите прежние данные, не создавая новый заказ.');else report('Не удалось завершить действие. Повторите его в этой вкладке; новый заказ не нужен.');}finally{busy=false;buttons.forEach(b=>b.disabled=false);}}
+$('form').addEventListener('submit',e=>{e.preventDefault();run(async()=>{if(state.order_id)return;if(!state.request_id)save({request_id:crypto.randomUUID().replace(/-/g,'')});const p=await post('first-profile',{name:$('name').value.trim(),age:Number($('age').value),gender:$('gender').value});if(!idOk(p.child_id))throw Error('profile');const r=await post('prepare',{child_id:p.child_id,tariff:'story',story_mode:'new',client_request_id:state.request_id,questionnaire:{purpose:$('purpose').value,style:$('genre').value,image_style:$('art').value,parent_note:$('note').value.trim()||null}});if(!validQuote(r))throw Error('quote');save({request_id:state.request_id,order_id:r.order_id,minor_units:r.money.minor_units});showOrder();report('Заказ сохранён. Проверьте сумму перед переходом к тестовой оплате.');});});
 function body(){if(!idOk(state.order_id))throw Error('order');return {order_id:state.order_id};}
 function clearPay(){$('pay').hidden=true;$('pay').removeAttribute('href');}
 function paymentUrl(value){if(typeof value!=='string')throw Error('url');const u=new URL(value);if(u.protocol!=='https:'||u.hostname!=='yoomoney.ru'||u.username||u.password||u.port)throw Error('url');return u.href;}
 $('open').onclick=()=>run(async()=>{clearPay();const r=await post('open-test-invoice',body());if(r.order_id!==state.order_id)throw Error('order');if(r.status==='payment_required'){$('pay').href=paymentUrl(r.payment_url);$('pay').hidden=false;report('Тестовый счёт готов. Перейдите к оплате, затем вернитесь в эту вкладку.');}else if(r.status==='verification_required')report('Счёт уже существует. Проверьте оплату.');else if(r.status==='refunded')report('Оплата возвращена. Книга недоступна.');else throw Error('status');});
 $('confirm').onclick=()=>run(async()=>{clearPay();const r=await post('confirm-test-payment',body());if(r.order_id!==state.order_id)throw Error('order');if(r.status==='paid')report('Оплата подтверждена. Книга может ещё готовиться. Попробуйте получить PDF.');else if(r.status==='refunded')report('Оплата возвращена. Книга недоступна.');else throw Error('status');});
 $('download').onclick=()=>run(async()=>{const blob=await post('download-book',body(),true);const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='legendkids.pdf';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);report('PDF получен.');});
-$('logout').onclick=()=>run(async()=>{clearPay();const r=await post('logout',{});if(r.status!=='signed-out')throw Error('logout');sessionStorage.removeItem(KEY);state={};$('form').reset();$('order').hidden=true;$('entry').hidden=false;report('Вы вышли. Для нового заказа войдите через закрытый вход.');});
+$('logout').onclick=()=>run(async()=>{sessionEpoch++;lock();const r=await post('logout',{});if(r.status!=='signed-out')throw Error('logout');lock();state={};try{sessionStorage.removeItem(KEY);}catch{report('Сессия закрыта. Очистить состояние вкладки не удалось.');return;}report('Вы вышли. Для нового заказа войдите через закрытый вход.');},true);
+checkSession();
 </script></body></html>
