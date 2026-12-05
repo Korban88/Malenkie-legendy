@@ -684,3 +684,115 @@ def test_creation_replay_rejects_non_boolean_true(prepared, capture):
         assert order.status == 'created' and order.provider_payment_id is None
         assert order.meta[service.CREATION_KEY]['idempotency_key'] == initial['idempotency_key']
         assert 'yookassa_test_invoice_v1' not in order.meta
+
+
+def _creation_args(first):
+    return {k: first[k] for k in ('order_id', 'owner_id', 'account_id', 'quote_digest')}
+
+
+def _pending_creation_response(first, request):
+    from copy import deepcopy
+    return {'id': PAYMENT, 'test': True, 'status': 'pending', 'paid': False,
+            'amount': deepcopy(request['amount']), 'recipient': {'account_id': first['account_id']},
+            'metadata': deepcopy(request['metadata']),
+            'confirmation': {'type': 'redirect', 'confirmation_url': 'https://yoomoney.ru/test'}}
+
+
+def test_creation_transport_durable_retry_and_bound_recovery(prepared):
+    from backend.app.services.yookassa_test_creation import (
+        create_reserved_test_invoice, resume_bound_test_invoice,
+    )
+    from backend.app.services.web_test_invoice import CREATION_KEY
+
+    engine, (first, _) = prepared
+    args = _creation_args(first)
+    calls = []
+
+    def post(**kw):
+        from copy import deepcopy
+        calls.append(deepcopy(kw))
+        # Reservation is visible from a different session before I/O.
+        with Session(engine) as reader:
+            order = reader.get(Order, first['order_id'])
+            assert order.meta[CREATION_KEY]['idempotency_key'] == kw['idempotency_key']
+            assert order.provider_payment_id is None
+        if len(calls) == 1:
+            raise OSError('synthetic response lost')
+        return _pending_creation_response(first, kw['request'])
+
+    with Session(engine) as db, pytest.raises(OSError):
+        create_reserved_test_invoice(db, **args, return_url='https://closed.example.invalid/return',
+                                     post_test_payment=post)
+    with Session(engine) as db:
+        created = create_reserved_test_invoice(db, **args, return_url='https://closed.example.invalid/return',
+                                               post_test_payment=post)
+    assert calls[0] == calls[1]
+    reads = []
+    def get(**kw):
+        reads.append(kw)
+        return _pending_creation_response(first, calls[0]['request'])
+    with Session(engine) as db:
+        assert resume_bound_test_invoice(db, **args, get_test_payment=get) == created
+    assert reads == [{'account_id': first['account_id'], 'payment_id': PAYMENT}]
+    assert len(calls) == 2
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        assert order.status == 'created' and order.provider_payment_id == PAYMENT
+        assert 'yookassa_test_receipt_v1' not in order.meta
+
+
+@pytest.mark.parametrize('case', ['wrong_owner', 'wrong_quote', 'wrong_payment', 'canceled',
+                                  'unsafe_url', 'refund_during_get', 'succeeded'])
+def test_bound_invoice_recovery_guard(prepared, case):
+    from backend.app.services.yookassa_test_creation import (
+        create_reserved_test_invoice, resume_bound_test_invoice,
+    )
+
+    engine, (first, second) = prepared
+    args = _creation_args(first)
+    responses = []
+    def post(**kw):
+        data = _pending_creation_response(first, kw['request'])
+        responses.append(data)
+        return data
+    with Session(engine) as db:
+        create_reserved_test_invoice(db, **args, return_url='https://closed.example.invalid/return',
+                                     post_test_payment=post)
+    if case == 'wrong_owner':
+        args['owner_id'] = second['owner_id']
+    if case == 'wrong_quote':
+        args['quote_digest'] = '0' * 64
+    calls = []
+    def get(**kw):
+        from copy import deepcopy
+        calls.append(kw)
+        data = deepcopy(responses[0])
+        if case == 'wrong_payment':
+            data['id'] = OTHER_PAYMENT
+        elif case == 'canceled':
+            data['status'] = 'canceled'
+        elif case == 'unsafe_url':
+            data['confirmation']['confirmation_url'] = 'https://evil.invalid/'
+        elif case == 'refund_during_get':
+            with Session(engine) as db:
+                db.get(Order, first['order_id']).status = 'refunded'
+                db.commit()
+        elif case == 'succeeded':
+            data.update(status='succeeded', paid=True)
+        return data
+    with Session(engine) as db:
+        if case == 'succeeded':
+            result = resume_bound_test_invoice(db, **args, get_test_payment=get)
+            assert result.payment_id == PAYMENT and result.confirmation_url is None
+        else:
+            with pytest.raises(ValueError):
+                resume_bound_test_invoice(db, **args, get_test_payment=get)
+    if case in ('wrong_owner', 'wrong_quote'):
+        assert calls == []
+    else:
+        assert len(calls) == 1
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        assert order.status == ('refunded' if case == 'refund_during_get' else 'created')
+        assert order.provider_payment_id == PAYMENT
+        assert 'yookassa_test_receipt_v1' not in order.meta

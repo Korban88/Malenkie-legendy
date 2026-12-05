@@ -68,3 +68,56 @@ def create_reserved_test_invoice(db, *, order_id, owner_id, account_id, quote_di
                       payment_id=created.payment_id, quote_digest=quote_digest,
                       creation_reservation=reservation)
     return created
+
+
+def _resume_snapshot(db, *, order_id, owner_id, account_id, quote_digest, lock):
+    from copy import deepcopy
+    from .web_test_invoice import (
+        CREATION_KEY, _saved_invoice, _require_creation_reservation, _record,
+    )
+    order, binding = _saved_invoice(db, order_id=order_id, owner_id=owner_id,
+                                   account_id=account_id, lock=lock)
+    reservation = order.meta.get(CREATION_KEY)
+    saved = order.meta.get('yookassa_test_invoice_v1')
+    expected = _record(binding)
+    if (binding.quote_digest != quote_digest
+            or not isinstance(saved, dict)
+            or any(type(saved.get(k)) is not type(v) for k, v in expected.items())
+            or 'yookassa_test_full_refund_v1' in order.meta):
+        raise ValueError('Bound invoice requires reconciliation')
+    _require_creation_reservation(reservation, reservation, binding, already_bound=True)
+    return binding, deepcopy(reservation), order.status
+
+
+def resume_bound_test_invoice(db, *, order_id, owner_id, account_id, quote_digest,
+                              get_test_payment):
+    """Recover a bound payment redirect via server-owned GET, never another POST.
+
+    Does not confirm payment, deliver a book or authorize generation.
+    The trusted transport must return a fresh provider object for this payment ID.
+    """
+    if db.in_transaction():
+        raise ValueError('Invoice recovery requires a fresh session')
+    args = dict(order_id=order_id, owner_id=owner_id, account_id=account_id,
+                quote_digest=quote_digest)
+    try:
+        dialect = db.get_bind().dialect.name
+        if dialect not in ('sqlite', 'postgresql'):
+            raise ValueError('Unsupported invoice storage')
+        before = _resume_snapshot(db, **args, lock=False)
+        db.rollback()
+        binding, reservation, status = before
+        data = get_test_payment(account_id=account_id, payment_id=binding.payment_id)
+        created = validate_creation_response(data, reservation)
+        if (created.payment_id != binding.payment_id
+                or (status == 'paid' and created.confirmation_url is not None)):
+            raise ValueError('Bound invoice requires reconciliation')
+        if dialect == 'sqlite':
+            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+        if _resume_snapshot(db, **args, lock=True) != before:
+            raise ValueError('Bound invoice changed during recovery')
+        db.rollback()
+        return created
+    except Exception:
+        db.rollback()
+        raise
