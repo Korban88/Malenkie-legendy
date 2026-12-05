@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import Integer, String, update
+from sqlalchemy import Integer, String, select, update
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from ..db import Base, get_db
@@ -67,6 +67,47 @@ class BrowserOrder(BaseModel):
         if (self.story_mode == 'continue') != (self.source_story_id is not None):
             raise ValueError('Only continuation requires a source story')
         return self
+
+
+class BrowserConfirmation(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    order_id: int = Field(gt=0, le=2147483647)
+
+
+def _confirm_owned_test_payment(payload: BrowserConfirmation, subject: str,
+                                db: Session, settings) -> dict:
+    """Browser may request readback, never supply provider identity or price."""
+    from ..models import Child, Order, User
+    from ..services.web_test_invoice import confirm_test_invoice
+    from ..services.yookassa_test_readback import VerifiedFullTestRefund
+
+    if (not settings.web_yookassa_test_readback_enabled
+            or not re.fullmatch(r'[0-9]{1,32}', settings.web_yookassa_test_account_id)
+            or not settings.web_yookassa_test_secret):
+        raise HTTPException(503, 'Test payment verification unavailable')
+    owned = db.execute(select(Order.user_id, Order.status).join(
+        User, Order.user_id == User.id).join(Child, Order.child_id == Child.id).where(
+        Order.id == payload.order_id, User.external_id == 'web:' + subject,
+        User.channel == 'web', Child.user_id == User.id,
+        Order.provider == 'link', Order.tariff == 'story')).one_or_none()
+    if owned is None:
+        db.rollback()
+        raise HTTPException(404, 'Order unavailable')
+    owner_id, status = owned
+    db.rollback()  # The readback service requires a fresh dedicated transaction.
+    if status == 'refunded':
+        return {'order_id': payload.order_id, 'status': 'refunded'}
+    try:
+        confirm_test_invoice(db, order_id=payload.order_id, owner_id=owner_id,
+            account_id=settings.web_yookassa_test_account_id,
+            secret=settings.web_yookassa_test_secret)
+    except VerifiedFullTestRefund:
+        return {'order_id': payload.order_id, 'status': 'refunded'}
+    except ValueError:
+        raise HTTPException(409, 'Test payment not verified') from None
+    # This is an observation of readback, not a browser authorization to spend
+    # or deliver. Those operations still need their own server-side gates.
+    return {'order_id': payload.order_id, 'status': 'paid'}
 
 
 def _digest(token: str) -> str:
@@ -140,6 +181,14 @@ def make_parent_router(origin: str) -> APIRouter:
         subject = _subject(request, db)
         result = prepare_web_order(WebPrepareRequest(external_user_id='web:' + subject,
                                     **payload.model_dump(exclude_unset=True)), db)
+        response.headers['Cache-Control'] = 'no-store'
+        return result
+
+    @router.post('/api/web/confirm-test-payment', dependencies=[Depends(same_origin)])
+    def confirm_payment(payload: BrowserConfirmation, request: Request, response: Response,
+                        db: Session = Depends(get_db)):
+        subject = _subject(request, db)
+        result = _confirm_owned_test_payment(payload, subject, db, get_settings())
         response.headers['Cache-Control'] = 'no-store'
         return result
 

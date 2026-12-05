@@ -96,3 +96,96 @@ def test_parent_session_prepares_owned_order(request, monkeypatch, fixture, corr
     finally:
         client.close()
         other.close()
+
+@pytest.mark.parametrize("fixture", ["checkout_engine", "checkout_postgres"])
+def test_browser_confirm_reserved_test_payment(request, monkeypatch, fixture):
+    from backend.app.models import Story
+    from backend.app.services.web_test_invoice import bind_test_invoice
+    from test_web_test_invoice import _mock_invoice_readback, PAYMENT
+
+    engine = request.getfixturevalue(fixture)
+    cfg = get_settings()
+    monkeypatch.setattr(cfg, "backend_internal_token", secrets.token_hex(32))
+    monkeypatch.setattr(cfg, "web_session_issuer_token", secrets.token_hex(32))
+    monkeypatch.setattr(cfg, "web_yookassa_test_readback_enabled", False)
+    monkeypatch.setattr(cfg, "web_yookassa_test_account_id", "12345")
+    monkeypatch.setattr(cfg, "web_yookassa_test_secret", "synthetic-key")
+    origin = "https://closed.example.invalid"
+    app = FastAPI()
+    app.include_router(make_parent_router(origin))
+
+    def dependency():
+        with Session(engine) as db:
+            yield db
+
+    app.dependency_overrides[get_db] = dependency
+    client = TestClient(app, base_url=origin)
+    other = TestClient(app, base_url=origin)
+    headers = {"Origin": origin}
+    issuer = {"X-Legend-Web-Issuer-Key": cfg.web_session_issuer_token}
+    login_path = "/api/internal/web/parent-session"
+    path = "/api/web/confirm-test-payment"
+    profile = {"name": "Synthetic child", "age": 6, "gender": "neutral"}
+    # Block any real provider call even if an unexpected path reaches the adapter.
+    from backend.app.services import yookassa_test_readback as adapter
+    def forbidden(*args, **kwargs):
+        pytest.fail("Unexpected external provider call")
+    monkeypatch.setattr(adapter.http.client, "HTTPSConnection", forbidden)
+    try:
+        assert client.post(path, headers=headers, json={"order_id": 1}).status_code == 401
+        assert client.post(login_path, headers=issuer, json={"parent_subject": "1" * 32}).status_code == 200
+        assert other.post(login_path, headers=issuer, json={"parent_subject": "2" * 32}).status_code == 200
+        child = client.post("/api/web/first-profile", headers=headers, json=profile).json()["child_id"]
+        other.post("/api/web/first-profile", headers=headers, json=profile).raise_for_status()
+        payload = {"child_id": child, "tariff": "story", "story_mode": "new",
+                   "client_request_id": "a" * 32,
+                   "questionnaire": {"purpose": "bedtime", "style": "adventure", "image_style": "watercolor"}}
+        prepared = client.post("/api/web/prepare", headers=headers, json=payload)
+        assert prepared.status_code == 200, prepared.text
+        body = {"order_id": prepared.json()["order_id"]}
+        assert client.post(path, headers=headers, json=body).status_code == 503
+        monkeypatch.setattr(cfg, "web_yookassa_test_readback_enabled", True)
+        assert client.post(path, json=body).status_code == 403
+        assert other.post(path, headers=headers, json=body).status_code == 404
+        assert client.post(path, headers=headers, json={**body, "payment_id": PAYMENT}).status_code == 422
+        assert client.post(path, headers=headers, json=body).status_code == 409
+        with Session(engine) as db:
+            order = db.get(Order, body["order_id"])
+            args = dict(order_id=order.id, owner_id=order.user_id, account_id="12345",
+                        payment_id=PAYMENT, quote_digest=order.meta["prepared_input_v1"])
+        with Session(engine) as db:
+            bind_test_invoice(db, **args)
+        pending = _mock_invoice_readback(monkeypatch, args, change={"status": "pending"})
+        assert client.post(path, headers=headers, json=body).status_code == 409
+        assert len(pending) == 1
+        with Session(engine) as db:
+            assert db.get(Order, body["order_id"]).status == "created"
+        calls = _mock_invoice_readback(monkeypatch, args)
+        for _ in range(2):
+            confirmed = client.post(path, headers=headers, json=body)
+            assert confirmed.status_code == 200, confirmed.text
+            assert confirmed.json() == {**body, "status": "paid"}
+            assert confirmed.headers["cache-control"] == "no-store"
+        assert len(calls) == 2
+        with Session(engine) as db:
+            order = db.get(Order, body["order_id"])
+            assert order.status == "paid"
+            assert order.meta["rub_production_v1"] == "unstarted"
+            assert order.meta["yookassa_test_receipt_v1"] == order.meta["yookassa_test_invoice_v1"]
+        refunded = _mock_invoice_readback(monkeypatch, args, change={
+            "refunded_amount": {"value": "350.00", "currency": "RUB"}})
+        for _ in range(2):
+            response = client.post(path, headers=headers, json=body)
+            assert response.status_code == 200, response.text
+            assert response.json() == {**body, "status": "refunded"}
+        assert len(refunded) == 1
+        with Session(engine) as db:
+            assert db.get(Order, body["order_id"]).status == "refunded"
+            assert db.scalar(select(func.count()).select_from(Story)) == 0
+        token = client.cookies.get(COOKIE)
+        client.post("/api/web/logout", headers=headers).raise_for_status()
+        client.cookies.set(COOKIE, token)
+        assert client.post(path, headers=headers, json=body).status_code == 401
+    finally:
+        client.close()
+        other.close()

@@ -44,6 +44,11 @@ class Settings(BaseSettings):
     web_checkout_origin: str = ''
     web_session_issuer_token: str = ''
 
+    # Separate test-shop readback, disabled unless explicitly enabled.
+    web_yookassa_test_readback_enabled: bool = False
+    web_yookassa_test_account_id: str = ''
+    web_yookassa_test_secret: str = ''
+
     keep_uploaded_photo: bool = False
 
     # TESTING: set to True to always generate episode 1 (disables series continuation).
