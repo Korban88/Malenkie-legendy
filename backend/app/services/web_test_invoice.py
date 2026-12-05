@@ -308,7 +308,9 @@ def reserve_test_invoice_creation(db, *, order_id: int, owner_id: int,
             if (not isinstance(key, str) or not re.fullmatch(r'[0-9a-f]{32}', key)
                     or type(started) is not int or started <= 0
                     or not 0 <= now - started < CREATION_RETRY_SECONDS
-                    or record != {**expected, 'idempotency_key': key, 'reserved_at': started}
+                    or json.dumps(record, sort_keys=True, separators=(',', ':'), allow_nan=False)
+                       != json.dumps({**expected, 'idempotency_key': key, 'reserved_at': started},
+                                     sort_keys=True, separators=(',', ':'), allow_nan=False)
                     or type(record.get('version')) is not int
                     or type(record.get('order_id')) is not int
                     or type(record.get('amount_minor')) is not int):

@@ -654,3 +654,33 @@ def test_binding_checks_creation_reservation(prepared, monkeypatch, case):
         else:
             assert order.provider_payment_id is None
             assert 'yookassa_test_invoice_v1' not in order.meta
+
+
+@pytest.mark.parametrize('capture', [1, 1.0, False])
+def test_creation_replay_rejects_non_boolean_true(prepared, capture):
+    from copy import deepcopy
+    from backend.app.services import web_test_invoice as service
+
+    engine, (first, _) = prepared
+    args = {k: first[k] for k in ('order_id', 'owner_id', 'account_id', 'quote_digest')}
+    args['return_url'] = 'https://closed.example.invalid/payment-return'
+    with Session(engine) as db:
+        initial = service.reserve_test_invoice_creation(db, **args)
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        changed = deepcopy(order.meta)
+        changed[service.CREATION_KEY]['request']['capture'] = capture
+        order.meta = changed
+        flag_modified(order, 'meta')
+        db.commit()
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        stored = order.meta[service.CREATION_KEY]['request']['capture']
+        assert type(stored) is not bool or stored is False
+    with Session(engine) as db, pytest.raises(ValueError):
+        service.reserve_test_invoice_creation(db, **args)
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        assert order.status == 'created' and order.provider_payment_id is None
+        assert order.meta[service.CREATION_KEY]['idempotency_key'] == initial['idempotency_key']
+        assert 'yookassa_test_invoice_v1' not in order.meta
