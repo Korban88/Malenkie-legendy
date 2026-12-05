@@ -1,7 +1,7 @@
 """Server-only binding and readback confirmation of a prepared RUB test invoice."""
 from dataclasses import dataclass
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -10,6 +10,9 @@ from ..money import Money
 from .payment_service import prepared_input_digest
 from .yookassa_test_readback import DIGEST, PAYMENT_ID
 import re
+
+
+RUB_PRODUCTION_KEY = 'rub_production_v1'
 
 
 @dataclass(frozen=True)
@@ -132,6 +135,23 @@ def require_verified_test_invoice(db: Session, order: Order) -> None:
             raise ValueError('Verified RUB test receipt required')
 
 
+def mark_rub_production_started(db: Session, order: Order) -> None:
+    """Claim a single provider attempt; caller commits before provider I/O."""
+    require_verified_test_invoice(db, order)
+    if order.meta.get(RUB_PRODUCTION_KEY) != 'unstarted':
+        raise ValueError('Production attempt requires reconciliation before retry')
+    claimed = db.execute(update(Order).where(
+        Order.id == order.id, Order.user_id == order.user_id,
+        Order.child_id == order.child_id, Order.provider == 'link',
+        Order.status == 'paid', Order.provider_payment_id == order.provider_payment_id,
+        Order.meta[RUB_PRODUCTION_KEY].as_string() == 'unstarted',
+    ).values(meta={**order.meta, RUB_PRODUCTION_KEY: 'started'})
+      .execution_options(synchronize_session=False))
+    if claimed.rowcount != 1:
+        raise ValueError('Production attempt requires reconciliation before retry')
+    db.expire(order, ['meta'])
+
+
 def confirm_test_invoice(db: Session, *, order_id: int, owner_id: int,
                          account_id: str, secret: str) -> TestInvoiceBinding:
     """Server-only test confirmation; credentials must come from trusted configuration.
@@ -182,7 +202,10 @@ def confirm_test_invoice(db: Session, *, order_id: int, owner_id: int,
         else:
             if old is not None:
                 raise ValueError('Unexpected prior receipt')
-            order.meta = {**order.meta, 'yookassa_test_receipt_v1': receipt}
+            if RUB_PRODUCTION_KEY in order.meta:
+                raise ValueError('Unexpected prior production marker')
+            order.meta = {**order.meta, 'yookassa_test_receipt_v1': receipt,
+                          RUB_PRODUCTION_KEY: 'unstarted'}
             order.status = 'paid'
         db.commit()
     except Exception:

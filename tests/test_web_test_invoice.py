@@ -184,6 +184,7 @@ def test_verified_invoice_confirmation_and_retry(prepared, monkeypatch):
         order = db.get(Order, first['order_id'])
         assert order.status == 'paid'
         assert order.meta['yookassa_test_receipt_v1'] == order.meta['yookassa_test_invoice_v1']
+        assert order.meta['rub_production_v1'] == 'unstarted'
     assert calls == [('GET', '/v3/payments/' + first['payment_id'])] * 2
 
 
@@ -431,3 +432,80 @@ def test_generation_rejects_unverified_legacy_web_order_before_snapshot(prepared
         order = db.get(Order, first['order_id'])
         assert order.meta['questionnaire_v1'] == {'purpose': 'friendship'}
 
+
+
+
+@pytest.mark.parametrize('marker', ['unstarted', 'started', 'missing', 'invalid'])
+def test_verified_rub_production_claim_survives_restart(prepared, monkeypatch, marker):
+    from backend.app.services.web_test_invoice import mark_rub_production_started
+
+    engine, (first, _) = prepared
+    with Session(engine) as db:
+        bind_test_invoice(db, **first)
+    _mock_invoice_readback(monkeypatch, first)
+    _confirm_reserved(engine, first)
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        meta = dict(order.meta)
+        if marker == 'missing':
+            meta.pop('rub_production_v1')
+        else:
+            meta['rub_production_v1'] = marker
+        order.meta = meta
+        db.commit()
+
+    attempts = []
+    for _ in range(2):
+        with Session(engine) as db:
+            order = db.get(Order, first['order_id'])
+            try:
+                mark_rub_production_started(db, order)
+            except ValueError as exc:
+                assert 'reconciliation' in str(exc)
+                db.rollback()
+                continue
+            db.commit()
+            attempts.append('synthetic provider call')
+            db.rollback()
+        _confirm_reserved(engine, first)
+    assert len(attempts) == (1 if marker == 'unstarted' else 0)
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        assert order.meta.get('rub_production_v1') == (
+            'started' if marker in ('unstarted', 'started') else
+            None if marker == 'missing' else marker)
+
+
+def test_rub_generation_stops_after_ambiguous_provider_failure(prepared, monkeypatch):
+    from backend.app.models import Story
+    from backend.app.services.payment_service import create_order
+    from backend.app.services import story_service
+    from sqlalchemy import select
+
+    engine, (first, _) = prepared
+    with Session(engine) as db:
+        child_id = db.get(Order, first['order_id']).child_id
+    with Session(engine) as db:
+        order = create_order(db, 'synthetic-invoice-parent-1', 'web', child_id,
+            'story', 350, 'link', story_mode='new', client_request_id='a'*32,
+            questionnaire={'style': 'auto', 'image_style': 'watercolor', 'purpose': 'bedtime'})
+        args = {**first, 'order_id': order.id, 'quote_digest': order.meta['prepared_input_v1']}
+    with Session(engine) as db:
+        bind_test_invoice(db, **args)
+    _mock_invoice_readback(monkeypatch, args)
+    _confirm_reserved(engine, args)
+    attempts = []
+    def unavailable(*a, **kw):
+        attempts.append('synthetic provider call')
+        raise story_service.PersonalizedTextUnavailable('synthetic ambiguous failure')
+    monkeypatch.setattr(story_service, 'generate_story_payload', unavailable)
+    payload = {'external_user_id': 'synthetic-invoice-parent-1', 'channel': 'web',
+               'order_id': args['order_id'], 'child_id': child_id}
+    with Session(engine) as db, pytest.raises(story_service.PersonalizedTextUnavailable):
+        story_service.generate_story(db, payload)
+    with Session(engine) as db:
+        assert db.get(Order, args['order_id']).meta['rub_production_v1'] == 'started'
+        assert db.scalar(select(Story.id).where(Story.order_id == args['order_id'])) is None
+    with Session(engine) as db, pytest.raises(ValueError, match='reconciliation'):
+        story_service.generate_story(db, payload)
+    assert len(attempts) == 1

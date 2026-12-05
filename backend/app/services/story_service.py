@@ -15,7 +15,7 @@ from .image_service import generate_images
 from .pdf_service import generate_pdf
 from .story_lineage import bind_series, family_books, legacy_source, prepare_choice, resolved_parent, saved_series
 from .text_service import choose_style, generate_story_payload
-from .web_test_invoice import require_verified_test_invoice
+from .web_test_invoice import mark_rub_production_started, require_verified_test_invoice
 
 
 PDF_PENDING_STATES = ('pdf_pending', 'pdf_retry')
@@ -420,10 +420,13 @@ def generate_story(db: Session, payload: dict) -> Story:
     # even a duplicate paid event must not start another provider request.
     # The paid-order lock was reacquired after every earlier checkpoint.
     production = paid_order.meta if isinstance(paid_order.meta, dict) else {}
-    if 'telegram_production_v1' in production:
+    if paid_order.provider == 'link':
+        mark_rub_production_started(db, paid_order)
+    elif 'telegram_production_v1' in production:
         if production['telegram_production_v1'] != 'unstarted':
             raise ValueError('Production attempt requires reconciliation before retry')
         paid_order.meta = {**production, 'telegram_production_v1': 'started'}
+    if paid_order.provider == 'link' or 'telegram_production_v1' in production:
         paid_order = _checkpoint_paid_order(db, payload, order_id, user_id, child_id)
         concurrent = db.scalar(order_story)
         if concurrent is not None:
