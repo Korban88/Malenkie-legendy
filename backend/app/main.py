@@ -50,7 +50,10 @@ PDF_RECOVERY_INTERVAL = 30
 async def _recover_staged_books(stop: asyncio.Event):
     while not stop.is_set():
         try:
-            if await asyncio.to_thread(recover_next_paid_pdf, SessionLocal):
+            if await asyncio.to_thread(
+                recover_next_paid_pdf, SessionLocal,
+                allow_web=bool(web_parent_router is not None and settings.web_yookassa_test_readback_enabled),
+            ):
                 continue
         except Exception as exc:
             # DB and renderer exceptions may contain private parameters or paths.

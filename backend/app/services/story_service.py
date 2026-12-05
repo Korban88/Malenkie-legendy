@@ -211,10 +211,17 @@ def _finish_paid_pdf(db: Session, story: Story, questionnaire: dict | None, *, b
     return story
 
 
-def recover_next_paid_pdf(session_factory: Callable[[], Session]) -> bool:
-    """Assemble one staged Telegram book from disk under the normal paid-order lock."""
+def recover_next_paid_pdf(session_factory: Callable[[], Session], *, allow_web: bool = False) -> bool:
+    """Assemble one staged book from disk; never start text or image generation."""
     with session_factory() as db:
+        if allow_web and db.get_bind().dialect.name == 'sqlite':
+            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
         due = datetime.now(timezone.utc).replace(tzinfo=None) - PDF_RETRY_DELAY
+        eligible = (Order.provider == 'telegram_stars') & (User.channel == 'telegram')
+        if allow_web:
+            eligible = or_(eligible, (Order.provider == 'link') & (User.channel == 'web')
+                           & (Order.tariff == 'story')
+                           & (Order.meta['rub_production_v1'].as_string() == 'started'))
         candidate = db.execute(
             select(Story, Order)
             .join(Order, Story.order_id == Order.id)
@@ -223,9 +230,9 @@ def recover_next_paid_pdf(session_factory: Callable[[], Session]) -> bool:
             .where(
                 Story.status.in_(PDF_PENDING_STATES),
                 or_(Story.error_message.is_(None), Story.updated_at <= due),
-                Order.status == 'paid', Order.provider == 'telegram_stars',
+                Order.status == 'paid', eligible,
                 Order.provider_payment_id != '',
-                Order.child_id == Child.id, Order.user_id == Child.user_id, User.channel == 'telegram',
+                Order.child_id == Child.id, Order.user_id == Child.user_id,
             )
             .order_by(Story.updated_at, Story.id)
             .limit(1)
@@ -237,6 +244,17 @@ def recover_next_paid_pdf(session_factory: Callable[[], Session]) -> bool:
         # A foreground replay may finish between our initial snapshot and lock.
         db.refresh(story)
         if story.status in PDF_PENDING_STATES and (story.error_message is None or story.updated_at <= due):
+            if order.provider == 'link':
+                try:
+                    require_verified_test_invoice(db, order)
+                except ValueError:
+                    # No assembly without matching durable evidence. Defer this
+                    # candidate so a damaged receipt cannot starve the queue.
+                    story.error_message = 'Verified test receipt unavailable'
+                    story.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                    db.commit()
+                    log.warning('Staged RUB PDF deferred: invalid receipt')
+                    return True
             snapshot = order.meta.get('questionnaire_v1') if isinstance(order.meta, dict) else None
             _finish_paid_pdf(db, story, snapshot, background=True)
         return True

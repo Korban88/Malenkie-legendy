@@ -336,9 +336,34 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
             saved_id = staged.id
         assert client.post(download, headers=headers, json=body).status_code == 404
         monkeypatch.setattr(story_service, "generate_pdf", pdf_service.generate_pdf)
+        # The existing startup worker, not a second paid generation request.
+        from datetime import datetime, timedelta, timezone
+        from sqlalchemy.orm import sessionmaker
+        sessions = sessionmaker(bind=engine)
+        assert not story_service.recover_next_paid_pdf(sessions, allow_web=True)
         with Session(engine) as db:
-            ready = story_service.generate_story(db, {**generation, "resume_pdf_only": True})
-            assert ready.id == saved_id and ready.status == "ready"
+            staged = db.get(Story, saved_id)
+            staged.updated_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=2)
+            order = db.get(Order, body["order_id"])
+            original_meta = dict(order.meta)
+            order.meta = {**original_meta, "yookassa_test_receipt_v1": {}}
+            db.commit()
+        assert not story_service.recover_next_paid_pdf(sessions)
+        assert story_service.recover_next_paid_pdf(sessions, allow_web=True)
+        with Session(engine) as db:
+            staged = db.get(Story, saved_id)
+            assert staged.status == "pdf_pending"
+            assert staged.error_message == "Verified test receipt unavailable"
+            assert calls == ["text", "images"]
+            staged.updated_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=2)
+            order = db.get(Order, body["order_id"])
+            order.meta = original_meta
+            db.commit()
+        assert story_service.recover_next_paid_pdf(sessions, allow_web=True)
+        assert not story_service.recover_next_paid_pdf(sessions, allow_web=True)
+        with Session(engine) as db:
+            ready = db.get(Story, saved_id)
+            assert ready.status == "ready"
         assert calls == ["text", "images"]
         first = client.post(download, headers=headers, json=body)
         assert first.status_code == 200
