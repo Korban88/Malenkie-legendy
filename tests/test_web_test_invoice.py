@@ -364,3 +364,63 @@ def test_stale_success_cannot_reopen_verified_refund(prepared, monkeypatch):
         order = db.get(Order, first['order_id'])
         assert order.status == 'refunded'
         assert 'yookassa_test_receipt_v1' not in order.meta
+
+@pytest.mark.parametrize('case', ['valid', 'no_binding', 'no_receipt', 'wrong_amount',
+    'price', 'questionnaire', 'payment', 'refunded', 'refund_marker', 'wrong_owner', 'wrong_type'])
+def test_production_checkpoint_requires_verified_rub_receipt(prepared, monkeypatch, case):
+    from backend.app.services.story_service import _checkpoint_paid_order
+
+    engine, (first, second) = prepared
+    with Session(engine) as db:
+        bind_test_invoice(db, **first)
+    calls = _mock_invoice_readback(monkeypatch, first)
+    _confirm_reserved(engine, first)
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        child_id = order.child_id
+        meta = dict(order.meta)
+        receipt = dict(meta['yookassa_test_receipt_v1'])
+        if case == 'no_binding':
+            meta.pop('yookassa_test_invoice_v1')
+        elif case == 'no_receipt':
+            meta.pop('yookassa_test_receipt_v1')
+        elif case == 'wrong_amount':
+            meta['yookassa_test_receipt_v1'] = {**receipt, 'amount_minor': 1}
+        elif case == 'price':
+            order.amount_rub = 500
+        elif case == 'questionnaire':
+            meta['questionnaire_v1'] = {'purpose': 'fear'}
+        elif case == 'payment':
+            order.provider_payment_id = OTHER_PAYMENT
+        elif case == 'refunded':
+            order.status = 'refunded'
+        elif case == 'refund_marker':
+            meta['yookassa_test_full_refund_v1'] = receipt
+        elif case == 'wrong_type':
+            meta['yookassa_test_receipt_v1'] = {**receipt, 'test': 1}
+        order.meta = meta
+        db.commit()
+    with Session(engine) as db:
+        owner = second['owner_id'] if case == 'wrong_owner' else first['owner_id']
+        payload = {'external_user_id': 'synthetic-invoice-parent-1', 'channel': 'web'}
+        if case == 'valid':
+            assert _checkpoint_paid_order(db, payload, first['order_id'], owner, child_id).id == first['order_id']
+        else:
+            with pytest.raises(ValueError):
+                _checkpoint_paid_order(db, payload, first['order_id'], owner, child_id)
+    assert calls == [('GET', '/v3/payments/' + first['payment_id'])]
+
+
+def test_generation_rejects_unverified_legacy_web_order_before_snapshot(prepared):
+    from backend.app.services.story_service import generate_story
+
+    engine, (first, _) = prepared
+    with Session(engine) as db:
+        confirm_order(db, first['order_id'], PAYMENT)
+    with Session(engine) as db, pytest.raises(ValueError, match='Verified RUB test invoice required'):
+        generate_story(db, {'external_user_id': 'synthetic-invoice-parent-1', 'channel': 'web',
+                            'order_id': first['order_id']})
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        assert order.meta['questionnaire_v1'] == {'purpose': 'friendship'}
+

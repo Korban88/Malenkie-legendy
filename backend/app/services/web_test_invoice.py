@@ -114,6 +114,24 @@ def _saved_invoice(db: Session, *, order_id: int, owner_id: int,
     return order, binding
 
 
+def require_verified_test_invoice(db: Session, order: Order) -> None:
+    """Check durable evidence under the order lock; no provider call or commit."""
+    meta = order.meta
+    saved = meta.get('yookassa_test_invoice_v1') if isinstance(meta, dict) else None
+    if order.status != 'paid' or not isinstance(saved, dict):
+        raise ValueError('Verified RUB test invoice required')
+    locked, binding = _saved_invoice(db, order_id=order.id, owner_id=order.user_id,
+                                    account_id=saved.get('account_id'), lock=True)
+    expected = _record(binding)
+    if locked.status != 'paid' or 'yookassa_test_full_refund_v1' in locked.meta:
+        raise ValueError('Verified RUB test invoice required')
+    for key in ('yookassa_test_invoice_v1', 'yookassa_test_receipt_v1'):
+        record = locked.meta.get(key)
+        if (not isinstance(record, dict) or record != expected
+                or any(type(record[k]) is not type(v) for k, v in expected.items())):
+            raise ValueError('Verified RUB test receipt required')
+
+
 def confirm_test_invoice(db: Session, *, order_id: int, owner_id: int,
                          account_id: str, secret: str) -> TestInvoiceBinding:
     """Server-only test confirmation; credentials must come from trusted configuration.

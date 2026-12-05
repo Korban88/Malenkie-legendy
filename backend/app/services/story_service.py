@@ -15,6 +15,7 @@ from .image_service import generate_images
 from .pdf_service import generate_pdf
 from .story_lineage import bind_series, family_books, legacy_source, prepare_choice, resolved_parent, saved_series
 from .text_service import choose_style, generate_story_payload
+from .web_test_invoice import require_verified_test_invoice
 
 
 PDF_PENDING_STATES = ('pdf_pending', 'pdf_retry')
@@ -129,6 +130,8 @@ def _checkpoint_paid_order(db: Session, payload: dict, order_id: int, user_id: i
     charge = payload.get('telegram_payment_charge_id')
     if charge and order.provider_payment_id != charge:
         raise ValueError("Payment ID does not match order")
+    if order.provider == 'link':
+        require_verified_test_invoice(db, order)
     return order
 
 
@@ -345,6 +348,8 @@ def generate_story(db: Session, payload: dict) -> Story:
             raise ValueError('Order must be paid before story generation')
         if charge_id and paid_order.provider_payment_id != charge_id:
             raise ValueError('Payment ID does not match order')
+        if paid_order.provider == 'link':
+            require_verified_test_invoice(db, paid_order)
         _check_saved_choice(paid_order, payload)
         child = get_or_create_child(db, {**payload, 'child_id': paid_order.child_id}, user.id, existing_only=True)
         order_id = paid_order.id
