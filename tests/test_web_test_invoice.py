@@ -1,6 +1,7 @@
 """Synthetic invoice binding; no provider call, payment or generation."""
 import pytest
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 
 from backend.app.models import Child, Order, User
 from backend.app.money import Money
@@ -399,8 +400,14 @@ def test_production_checkpoint_requires_verified_rub_receipt(prepared, monkeypat
         elif case == 'wrong_type':
             meta['yookassa_test_receipt_v1'] = {**receipt, 'test': 1}
         order.meta = meta
+        if case == 'wrong_type':
+            # Python equates True and 1; force the deliberate JSON type change.
+            flag_modified(order, 'meta')
         db.commit()
     with Session(engine) as db:
+        if case == 'wrong_type':
+            persisted = db.get(Order, first['order_id']).meta['yookassa_test_receipt_v1']
+            assert type(persisted['test']) is int
         owner = second['owner_id'] if case == 'wrong_owner' else first['owner_id']
         payload = {'external_user_id': 'synthetic-invoice-parent-1', 'channel': 'web'}
         if case == 'valid':
