@@ -192,7 +192,7 @@ def test_browser_confirm_reserved_test_payment(request, monkeypatch, fixture):
 
 
 @pytest.mark.parametrize("fixture", ["checkout_engine", "checkout_postgres"])
-def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeypatch, fixture):
+def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeypatch, fixture, tmp_path):
     from backend.app.services import yookassa_test_transport as transport
     from test_web_test_invoice import _mock_invoice_readback, PAYMENT
 
@@ -284,3 +284,81 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
             order = db.get(Order, body["order_id"])
             assert order.status == "paid"
             assert order.meta["rub_production_v1"] == "unstarted"
+        # Explicit trusted worker handoff, not automatic browser production.
+        from io import BytesIO
+        import hashlib
+        import uuid
+        from pypdf import PdfReader
+        from backend.app import book_release
+        from backend.app.models import Story
+        from backend.app.services import pdf_service, story_service
+        from e2e_pdf_smoke import CHAPTERS, _synthetic_image
+
+        download = "/api/web/download-book"
+        assert client.post(download, headers=headers, json=body).status_code == 404
+        assert other.post(download, headers=headers, json=body).status_code == 404
+        images_dir, stories_dir = tmp_path / "web-images", tmp_path / "web-books"
+        images_dir.mkdir()
+        stories_dir.mkdir()
+        for key, value in (("images_dir", str(images_dir)), ("stories_dir", str(stories_dir)),
+                           ("public_base_url", origin)):
+            monkeypatch.setattr(cfg, key, value)
+        monkeypatch.setattr(pdf_service, "settings", cfg)
+        monkeypatch.setattr(book_release, "get_settings", lambda: cfg)
+        calls = []
+        def synthetic_text(payload):
+            calls.append("text")
+            return {"title": "Синтетическая проверка", "story_text": "\n\n".join(
+                heading + "\n\n" + paragraph for heading, paragraph in CHAPTERS),
+                "image_prompts": ["test"] * 5, "recap": ["Законченное приключение"],
+                "memory": {}, "next_hook": "На холме мерцал новый огонёк."}
+        def synthetic_images(**kwargs):
+            calls.append("images")
+            assert kwargs["count"] == 5
+            urls = []
+            for slot in range(5):
+                filename = uuid.uuid4().hex + ".png"
+                _synthetic_image(images_dir / filename, slot)
+                urls.append(origin + "/files/images/" + filename)
+            return urls, None
+        def fail_pdf(**kwargs):
+            raise FileNotFoundError("Synthetic storage interruption")
+        monkeypatch.setattr(story_service, "generate_story_payload", synthetic_text)
+        monkeypatch.setattr(story_service, "generate_images", synthetic_images)
+        monkeypatch.setattr(story_service, "generate_pdf", fail_pdf)
+        generation = {"external_user_id": "web:" + "1"*32, "channel": "web",
+                      "order_id": body["order_id"], "child_id": profile.json()["child_id"]}
+        with Session(engine) as db, pytest.raises(FileNotFoundError):
+            story_service.generate_story(db, generation)
+        with Session(engine) as db:
+            staged = db.scalar(select(Story).where(Story.order_id == body["order_id"]))
+            assert staged.status == "pdf_pending"
+            saved_id = staged.id
+        assert client.post(download, headers=headers, json=body).status_code == 404
+        monkeypatch.setattr(story_service, "generate_pdf", pdf_service.generate_pdf)
+        with Session(engine) as db:
+            ready = story_service.generate_story(db, {**generation, "resume_pdf_only": True})
+            assert ready.id == saved_id and ready.status == "ready"
+        assert calls == ["text", "images"]
+        first = client.post(download, headers=headers, json=body)
+        assert first.status_code == 200
+        assert first.headers["content-type"] == "application/pdf"
+        assert "no-store" in first.headers["cache-control"]
+        assert first.content.startswith(b"%PDF-")
+        assert len(PdfReader(BytesIO(first.content)).pages) == 9
+        with Session(engine) as db:
+            assert db.scalar(select(func.count()).select_from(Story)) == 1
+            ready = db.get(Story, saved_id)
+            assert book_release.require_complete_pdf(ready.pdf_url) == hashlib.sha256(first.content).hexdigest()
+        assert client.post(download, headers=headers, json=body).content == first.content
+        assert client.post(download, json=body).status_code == 403
+        assert other.post(download, headers=headers, json=body).status_code == 404
+        assert other.post(download, headers=headers, json={**body, "owner_id": args["owner_id"]}).status_code == 422
+        _mock_invoice_readback(monkeypatch, args, change={
+            "refunded_amount": {"value": "350.00", "currency": "RUB"}})
+        assert client.post("/api/web/confirm-test-payment", headers=headers, json=body).json()["status"] == "refunded"
+        assert client.post(download, headers=headers, json=body).status_code == 404
+        client.post("/api/web/logout", headers=headers).raise_for_status()
+        assert client.post(download, headers=headers, json=body).status_code == 401
+        assert calls == ["text", "images"]
+

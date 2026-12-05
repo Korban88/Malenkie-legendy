@@ -163,6 +163,52 @@ def _open_owned_test_invoice(payload: BrowserConfirmation, subject: str,
     return result
 
 
+def _download_owned_test_book(payload: BrowserConfirmation, subject: str,
+                              db: Session, settings) -> Response:
+    """Return only the paid parent's ready book, never a storage URL."""
+    from ..book_release import require_complete_pdf
+    from ..models import Child, Order, Story, User
+    from ..private_media import locate_media
+    from ..services.web_test_invoice import require_verified_test_invoice
+
+    row = db.execute(select(Story, Order).join(Order, Story.order_id == Order.id)
+        .join(Child, Story.child_id == Child.id)
+        .join(User, Order.user_id == User.id).where(
+            Order.id == payload.order_id, User.external_id == 'web:' + subject,
+            User.channel == 'web', Child.user_id == User.id, Order.child_id == Child.id,
+            Order.provider == 'link', Order.tariff == 'story', Order.status == 'paid',
+            Story.status == 'ready', Story.pdf_url != '').with_for_update(of=Order)
+        .execution_options(populate_existing=True)).one_or_none()
+    if row is None:
+        db.rollback()
+        raise HTTPException(404, 'Book unavailable')
+    story, order = row
+    try:
+        require_verified_test_invoice(db, order)
+    except ValueError:
+        db.rollback()
+        raise HTTPException(404, 'Book unavailable') from None
+    try:
+        digest = require_complete_pdf(story.pdf_url)
+        filename = urlsplit(story.pdf_url).path.rsplit('/', 1)[-1]
+        path = locate_media(settings.stories_dir, filename, kind='stories')
+        with path.open('rb') as source:
+            content = source.read(30 * 1024 * 1024 + 1)
+        if (len(content) > 30 * 1024 * 1024
+                or not hmac.compare_digest(hashlib.sha256(content).hexdigest(), digest)):
+            raise ValueError('PDF changed during validation')
+    except Exception:
+        # Only the file validation boundary is isolated; database errors above
+        # must not be disguised as an absent book.
+        db.rollback()
+        raise HTTPException(404, 'Book unavailable') from None
+    db.rollback()
+    return Response(content, media_type='application/pdf', headers={
+        'Cache-Control': 'private, no-store', 'Content-Disposition': 'attachment; filename="legendkids.pdf"',
+        'X-Content-Type-Options': 'nosniff',
+    })
+
+
 def _digest(token: str) -> str:
     return hashlib.sha256(token.encode('ascii')).hexdigest()
 
@@ -252,6 +298,11 @@ def make_parent_router(origin: str) -> APIRouter:
         result = _confirm_owned_test_payment(payload, subject, db, get_settings())
         response.headers['Cache-Control'] = 'no-store'
         return result
+
+    @router.post('/api/web/download-book', dependencies=[Depends(same_origin)])
+    def download_book(payload: BrowserConfirmation, request: Request,
+                      db: Session = Depends(get_db)):
+        return _download_owned_test_book(payload, _subject(request, db), db, get_settings())
 
     @router.post('/api/web/logout', dependencies=[Depends(same_origin)])
     def logout(request: Request, response: Response, db: Session = Depends(get_db)):
