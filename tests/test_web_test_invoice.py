@@ -539,7 +539,7 @@ def test_reserve_test_invoice_creation(prepared, monkeypatch, case):
         args['quote_digest'] = '0' * 64
     elif case == 'bound':
         with Session(engine) as db:
-            service.bind_test_invoice(db, **first)
+            service.bind_test_invoice(db, **first, creation_reservation=initial)
     elif case in ('paid', 'refunded'):
         with Session(engine) as db:
             db.get(Order, first['order_id']).status = case
@@ -576,3 +576,81 @@ def test_creation_reservation_blocks_legacy_confirmation(prepared, identifier):
         assert 'yookassa_test_receipt_v1' not in order.meta
     with Session(engine) as db:
         assert service.reserve_test_invoice_creation(db, **args) == reservation
+
+
+@pytest.mark.parametrize('case', ['match', 'missing', 'null', 'wrong_key', 'wrong_account',
+                                   'wrong_order', 'wrong_amount', 'wrong_quote', 'int_capture',
+                                   'bool_version', 'expired', 'clock_rollback', 'bound_retry',
+                                   'changed_snapshot', 'missing_saved'])
+def test_binding_checks_creation_reservation(prepared, monkeypatch, case):
+    from copy import deepcopy
+    from backend.app.services import web_test_invoice as service
+
+    engine, (first, _) = prepared
+    now = [100000]
+    monkeypatch.setattr(service.time, 'time', lambda: now[0])
+    args = {k: first[k] for k in ('order_id', 'owner_id', 'account_id', 'quote_digest')}
+    args['return_url'] = 'https://closed.example.invalid/payment-return'
+    with Session(engine) as db:
+        reservation = service.reserve_test_invoice_creation(db, **args)
+    supplied = deepcopy(reservation)
+    if case == 'missing':
+        supplied = None
+    elif case == 'wrong_key':
+        supplied['idempotency_key'] = '0' * 32 if reservation['idempotency_key'] != '0' * 32 else '1' * 32
+    elif case == 'changed_snapshot':
+        supplied['request']['confirmation']['return_url'] = 'https://other.invalid/payment-return'
+    elif case in ('null', 'missing_saved', 'wrong_account', 'wrong_order', 'wrong_amount',
+                  'wrong_quote', 'int_capture', 'bool_version'):
+        changed = deepcopy(reservation)
+        if case == 'null':
+            changed = None
+        elif case == 'wrong_account':
+            changed['account_id'] = '999'
+        elif case == 'wrong_order':
+            changed['order_id'] += 1
+        elif case == 'wrong_amount':
+            changed['amount_minor'] -= 1
+        elif case == 'wrong_quote':
+            changed['quote_digest'] = '0' * 64
+        elif case == 'int_capture':
+            changed['request']['capture'] = 1
+        elif case == 'bool_version':
+            changed['version'] = True
+        with Session(engine) as db:
+            order = db.get(Order, first['order_id'])
+            meta = dict(order.meta)
+            if case == 'missing_saved':
+                meta.pop(service.CREATION_KEY)
+            else:
+                meta[service.CREATION_KEY] = changed
+                supplied = deepcopy(changed) if changed is not None else supplied
+            order.meta = meta
+            flag_modified(order, 'meta')
+            db.commit()
+    elif case == 'expired':
+        now[0] += service.CREATION_RETRY_SECONDS
+    elif case == 'clock_rollback':
+        now[0] -= 1
+    elif case == 'bound_retry':
+        with Session(engine) as db:
+            service.bind_test_invoice(db, **first, creation_reservation=supplied)
+        now[0] += service.CREATION_RETRY_SECONDS
+    with Session(engine) as db:
+        if case in ('match', 'bound_retry'):
+            result = service.bind_test_invoice(db, **first, creation_reservation=supplied)
+            assert result.payment_id == PAYMENT
+        else:
+            with pytest.raises(ValueError):
+                service.bind_test_invoice(db, **first, creation_reservation=supplied)
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        assert order.status == 'created'
+        assert 'yookassa_test_receipt_v1' not in order.meta
+        if case in ('match', 'bound_retry'):
+            assert order.provider_payment_id == PAYMENT
+            assert order.meta[service.CREATION_KEY] == reservation
+            assert 'yookassa_test_invoice_v1' in order.meta
+        else:
+            assert order.provider_payment_id is None
+            assert 'yookassa_test_invoice_v1' not in order.meta

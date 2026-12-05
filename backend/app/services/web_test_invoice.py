@@ -9,6 +9,7 @@ from ..models import Child, Order, User
 from ..money import Money
 from .payment_service import prepared_input_digest
 from .yookassa_test_readback import DIGEST, PAYMENT_ID
+import json
 import re
 import time
 from uuid import uuid4
@@ -72,12 +73,45 @@ def _record(binding: TestInvoiceBinding) -> dict:
             'amount_minor': binding.amount_minor, 'quote_digest': binding.quote_digest}
 
 
+def _require_creation_reservation(saved, supplied, binding, *, already_bound):
+    """Check the exact server reservation under the order lock before binding."""
+    if not isinstance(saved, dict) or not isinstance(supplied, dict):
+        raise ValueError('Invoice creation reservation required')
+    started = saved.get('reserved_at')
+    key = saved.get('idempotency_key')
+    request = saved.get('request')
+    confirmation = request.get('confirmation') if isinstance(request, dict) else None
+    url = confirmation.get('return_url') if isinstance(confirmation, dict) else None
+    if (type(started) is not int or started <= 0
+            or not isinstance(key, str) or not re.fullmatch(r'[0-9a-f]{32}', key)
+            or not isinstance(url, str) or not url
+            or (not already_bound and not 0 <= int(time.time()) - started < CREATION_RETRY_SECONDS)):
+        raise ValueError('Invoice creation requires reconciliation')
+    amount = binding.amount_minor
+    expected = {'version': 1, 'account_id': binding.account_id, 'order_id': binding.order_id,
+        'amount_minor': amount, 'quote_digest': binding.quote_digest,
+        'idempotency_key': key, 'reserved_at': started,
+        'request': {'amount': {'value': f'{amount // 100}.{amount % 100:02d}', 'currency': 'RUB'},
+            'capture': True, 'confirmation': {'type': 'redirect', 'return_url': url},
+            'metadata': {'order_id': str(binding.order_id), 'prepared_input_sha256': binding.quote_digest}}}
+    try:
+        canonical = lambda value: json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False)
+        matches = canonical(saved) == canonical(expected) == canonical(supplied)
+    except (TypeError, ValueError):
+        matches = False
+    if not matches:
+        raise ValueError('Invoice creation reservation mismatch')
+
+
 def bind_test_invoice(db: Session, *, order_id: int, owner_id: int, account_id: str,
-                      payment_id: str, quote_digest: str) -> TestInvoiceBinding:
+                      payment_id: str, quote_digest: str,
+                      creation_reservation: dict | None = None) -> TestInvoiceBinding:
     """Reserve a provider-issued ID against a trusted server quote, before redirect.
 
     Call only from the server invoice-creation adapter, never with browser input.
     Caller must supply a fresh dedicated session; this function owns its transaction.
+    For a reserved creation, pass the exact pre-I/O reservation; the legacy
+    server-only path is retained for orders without a creation reservation.
     """
     if db.in_transaction():
         raise ValueError('Invoice binding requires a fresh session')
@@ -90,6 +124,9 @@ def bind_test_invoice(db: Session, *, order_id: int, owner_id: int, account_id: 
         order, binding = _binding(db, order_id=order_id, owner_id=owner_id,
             account_id=account_id, payment_id=payment_id, quote_digest=quote_digest, lock=True)
         saved = order.meta.get('yookassa_test_invoice_v1')
+        if CREATION_KEY in order.meta or creation_reservation is not None:
+            _require_creation_reservation(order.meta.get(CREATION_KEY), creation_reservation,
+                                          binding, already_bound=saved is not None)
         if saved is not None:
             if saved != _record(binding) or order.provider_payment_id != payment_id:
                 raise ValueError('Invoice binding cannot change')
