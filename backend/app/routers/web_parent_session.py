@@ -75,7 +75,7 @@ class BrowserConfirmation(BaseModel):
 
 
 def _confirm_owned_test_payment(payload: BrowserConfirmation, subject: str,
-                                db: Session, settings) -> dict:
+                                db: Session, settings, *, test_generate=None) -> dict:
     """Browser may request readback, never supply provider identity or price."""
     from ..models import Child, Order, User
     from ..services.web_test_invoice import confirm_test_invoice
@@ -105,8 +105,19 @@ def _confirm_owned_test_payment(payload: BrowserConfirmation, subject: str,
         return {'order_id': payload.order_id, 'status': 'refunded'}
     except ValueError:
         raise HTTPException(409, 'Test payment not verified') from None
-    # This is an observation of readback, not a browser authorization to spend
-    # or deliver. Those operations still need their own server-side gates.
+    # Only an explicitly injected isolated executor may run here. The normal
+    # configured router has no executor and cannot start paid providers.
+    if test_generate is not None:
+        from ..services.story_service import dispatch_verified_web_order
+        try:
+            dispatch_verified_web_order(db, order_id=payload.order_id,
+                                        owner_id=owner_id, generate=test_generate)
+        except Exception:
+            db.rollback()
+            # Payment was committed before dispatch. Retry/recovery must not
+            # create another invoice or bypass the production claim.
+            raise HTTPException(503, 'Paid order production unavailable',
+                                headers={'Cache-Control': 'no-store'}) from None
     return {'order_id': payload.order_id, 'status': 'paid'}
 
 
@@ -231,7 +242,8 @@ def _subject(request: Request, db: Session) -> str:
     return subject
 
 
-def make_parent_router(origin: str) -> APIRouter:
+def make_parent_router(origin: str, *, test_generate=None) -> APIRouter:
+    """Optional trusted executor for isolated integration tests only."""
     parsed = urlsplit(origin)
     if (parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password
             or parsed.path or parsed.query or parsed.fragment or origin != 'https://' + parsed.netloc):
@@ -295,7 +307,8 @@ def make_parent_router(origin: str) -> APIRouter:
     def confirm_payment(payload: BrowserConfirmation, request: Request, response: Response,
                         db: Session = Depends(get_db)):
         subject = _subject(request, db)
-        result = _confirm_owned_test_payment(payload, subject, db, get_settings())
+        result = _confirm_owned_test_payment(payload, subject, db, get_settings(),
+                                             test_generate=test_generate)
         response.headers['Cache-Control'] = 'no-store'
         return result
 

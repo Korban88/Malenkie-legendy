@@ -192,7 +192,8 @@ def test_browser_confirm_reserved_test_payment(request, monkeypatch, fixture):
 
 
 @pytest.mark.parametrize("fixture", ["checkout_engine", "checkout_postgres"])
-def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeypatch, fixture, tmp_path):
+@pytest.mark.parametrize("auto_dispatch", [False, True])
+def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeypatch, fixture, tmp_path, auto_dispatch):
     from backend.app.services import yookassa_test_transport as transport
     from test_web_test_invoice import _mock_invoice_readback, PAYMENT
 
@@ -206,7 +207,11 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
     monkeypatch.setattr(cfg, "web_yookassa_test_secret", "test_synthetic")
     origin = "https://closed.example.invalid"
     app = FastAPI()
-    app.include_router(make_parent_router(origin))
+    # Inject only in this isolated test; provider calls below are synthetic.
+    def isolated_executor(db, payload):
+        return story_service.generate_story(db, payload)
+    app.include_router(make_parent_router(origin,
+        test_generate=isolated_executor if auto_dispatch else None))
     def dependency():
         with Session(engine) as db:
             yield db
@@ -277,14 +282,7 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
         assert client.post(path, headers=headers, json=body).json() == {
             **body, "status": "verification_required"}
         _mock_invoice_readback(monkeypatch, args)
-        response = client.post("/api/web/confirm-test-payment", headers=headers, json=body)
-        assert response.json() == {**body, "status": "paid"}
-        assert len(posts) == 2
-        with Session(engine) as db:
-            order = db.get(Order, body["order_id"])
-            assert order.status == "paid"
-            assert order.meta["rub_production_v1"] == "unstarted"
-        # Explicit trusted worker handoff, not automatic browser production.
+        # Install isolated providers before any payment-confirmation dispatch.
         from io import BytesIO
         import hashlib
         import uuid
@@ -326,27 +324,47 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
         monkeypatch.setattr(story_service, "generate_story_payload", synthetic_text)
         monkeypatch.setattr(story_service, "generate_images", synthetic_images)
         monkeypatch.setattr(story_service, "generate_pdf", fail_pdf)
-        # Explicit dispatcher with synthetic provider injection; no timer or spend.
-        with Session(engine) as db:
-            assert not story_service.dispatch_verified_web_order(
-                db, order_id=body["order_id"], owner_id=args["owner_id"] + 1,
-                generate=forbidden)
-        with Session(engine) as db:
-            order = db.get(Order, body["order_id"])
-            original_receipt = order.meta["yookassa_test_receipt_v1"]
-            order.meta = {**order.meta, "yookassa_test_receipt_v1": {}}
-            db.commit()
-            with pytest.raises(ValueError):
+        confirm_path = "/api/web/confirm-test-payment"
+        if auto_dispatch:
+            assert other.post(confirm_path, headers=headers, json=body).status_code == 404
+            failed = client.post(confirm_path, headers=headers, json=body)
+            assert failed.status_code == 503, failed.text
+            assert failed.headers["cache-control"] == "no-store"
+            with Session(engine) as db:
+                assert db.get(Order, body["order_id"]).status == "paid"
+            # Retrying confirmation cannot create another invoice or regenerate.
+            assert client.post(confirm_path, headers=headers, json=body).json() == {
+                **body, "status": "paid"}
+            assert calls == ["text", "images"]
+        else:
+            response = client.post(confirm_path, headers=headers, json=body)
+            assert response.json() == {**body, "status": "paid"}
+            with Session(engine) as db:
+                order = db.get(Order, body["order_id"])
+                assert order.status == "paid"
+                assert order.meta["rub_production_v1"] == "unstarted"
+            # Explicit dispatcher with synthetic provider injection; no timer or spend.
+            with Session(engine) as db:
+                assert not story_service.dispatch_verified_web_order(
+                    db, order_id=body["order_id"], owner_id=args["owner_id"] + 1,
+                    generate=forbidden)
+            with Session(engine) as db:
+                order = db.get(Order, body["order_id"])
+                original_receipt = order.meta["yookassa_test_receipt_v1"]
+                order.meta = {**order.meta, "yookassa_test_receipt_v1": {}}
+                db.commit()
+                with pytest.raises(ValueError):
+                    story_service.dispatch_verified_web_order(
+                        db, order_id=body["order_id"], owner_id=args["owner_id"],
+                        generate=forbidden)
+                order = db.get(Order, body["order_id"])
+                order.meta = {**order.meta, "yookassa_test_receipt_v1": original_receipt}
+                db.commit()
+            with Session(engine) as db, pytest.raises(FileNotFoundError):
                 story_service.dispatch_verified_web_order(
                     db, order_id=body["order_id"], owner_id=args["owner_id"],
-                    generate=forbidden)
-            order = db.get(Order, body["order_id"])
-            order.meta = {**order.meta, "yookassa_test_receipt_v1": original_receipt}
-            db.commit()
-        with Session(engine) as db, pytest.raises(FileNotFoundError):
-            story_service.dispatch_verified_web_order(
-                db, order_id=body["order_id"], owner_id=args["owner_id"],
-                generate=story_service.generate_story)
+                    generate=story_service.generate_story)
+        assert len(posts) == 2
         with Session(engine) as db:
             assert not story_service.dispatch_verified_web_order(
                 db, order_id=body["order_id"], owner_id=args["owner_id"],
