@@ -556,3 +556,23 @@ def test_reserve_test_invoice_creation(prepared, monkeypatch, case):
         assert order.meta[service.CREATION_KEY] == initial
         if case == 'replay':
             assert order.status == 'created' and order.provider_payment_id is None
+
+
+@pytest.mark.parametrize('identifier', [PAYMENT, OTHER_PAYMENT, None])
+def test_creation_reservation_blocks_legacy_confirmation(prepared, identifier):
+    from backend.app.services import web_test_invoice as service
+
+    engine, (first, _) = prepared
+    args = {k: first[k] for k in ('order_id', 'owner_id', 'account_id', 'quote_digest')}
+    args['return_url'] = 'https://closed.example.invalid/payment-return'
+    with Session(engine) as db:
+        reservation = service.reserve_test_invoice_creation(db, **args)
+    with Session(engine) as db, pytest.raises(ValueError):
+        confirm_order(db, first['order_id'], identifier)
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        assert order.status == 'created' and order.provider_payment_id is None
+        assert order.meta[service.CREATION_KEY] == reservation
+        assert 'yookassa_test_receipt_v1' not in order.meta
+    with Session(engine) as db:
+        assert service.reserve_test_invoice_creation(db, **args) == reservation
