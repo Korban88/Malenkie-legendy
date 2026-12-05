@@ -189,3 +189,98 @@ def test_browser_confirm_reserved_test_payment(request, monkeypatch, fixture):
     finally:
         client.close()
         other.close()
+
+
+@pytest.mark.parametrize("fixture", ["checkout_engine", "checkout_postgres"])
+def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeypatch, fixture):
+    from backend.app.services import yookassa_test_transport as transport
+    from test_web_test_invoice import _mock_invoice_readback, PAYMENT
+
+    engine = request.getfixturevalue(fixture)
+    cfg = get_settings()
+    monkeypatch.setattr(cfg, "backend_internal_token", secrets.token_hex(32))
+    monkeypatch.setattr(cfg, "web_session_issuer_token", secrets.token_hex(32))
+    monkeypatch.setattr(cfg, "web_yookassa_test_creation_enabled", False)
+    monkeypatch.setattr(cfg, "web_yookassa_test_readback_enabled", True)
+    monkeypatch.setattr(cfg, "web_yookassa_test_account_id", "12345")
+    monkeypatch.setattr(cfg, "web_yookassa_test_secret", "test_synthetic")
+    origin = "https://closed.example.invalid"
+    app = FastAPI()
+    app.include_router(make_parent_router(origin))
+    def dependency():
+        with Session(engine) as db:
+            yield db
+    app.dependency_overrides[get_db] = dependency
+    posts, reads = [], []
+    saved = {}
+    def forbidden(*args, **kwargs):
+        pytest.fail("Unexpected external provider call")
+    monkeypatch.setattr(transport.http.client, "HTTPSConnection", forbidden)
+    def post(self, *, account_id, idempotency_key, request):
+        assert account_id == "12345"
+        posts.append((idempotency_key, request))
+        assert request["confirmation"]["return_url"] == origin + "/"
+        saved.update(id=PAYMENT, test=True, amount=request["amount"],
+                     recipient={"account_id": account_id}, metadata=request["metadata"],
+                     status="pending", paid=False,
+                     confirmation={"type": "redirect", "confirmation_url": "https://yoomoney.ru/test"})
+        if len(posts) == 1:
+            raise transport.TestTransportRejected("Synthetic lost response")
+        return dict(saved)
+    def get(self, *, account_id, payment_id):
+        reads.append((account_id, payment_id))
+        return dict(saved)
+    monkeypatch.setattr(transport.TestShopTransport, "post_test_payment", post)
+    monkeypatch.setattr(transport.TestShopTransport, "get_test_payment", get)
+    headers = {"Origin": origin}
+    issuer = {"X-Legend-Web-Issuer-Key": cfg.web_session_issuer_token}
+    path = "/api/web/open-test-invoice"
+    with TestClient(app, base_url=origin) as client, TestClient(app, base_url=origin) as other:
+        assert client.post(path, headers=headers, json={"order_id": 1}).status_code == 401
+        for c, subject in ((client, "1"*32), (other, "2"*32)):
+            c.post("/api/internal/web/parent-session", headers=issuer,
+                   json={"parent_subject": subject}).raise_for_status()
+        profile = client.post("/api/web/first-profile", headers=headers,
+                              json={"name": "Synthetic child", "age": 6, "gender": "neutral"})
+        profile.raise_for_status()
+        prepared = client.post("/api/web/prepare", headers=headers, json={
+            "child_id": profile.json()["child_id"], "tariff": "story", "story_mode": "new",
+            "client_request_id": "a"*32, "questionnaire": {
+                "purpose": "bedtime", "style": "adventure", "image_style": "watercolor"}})
+        prepared.raise_for_status()
+        body = {"order_id": prepared.json()["order_id"]}
+        assert client.post(path, headers=headers, json=body).status_code == 503
+        monkeypatch.setattr(cfg, "web_yookassa_test_creation_enabled", True)
+        assert client.post(path, json=body).status_code == 403
+        assert other.post(path, headers=headers, json=body).status_code == 404
+        assert client.post(path, headers=headers, json={**body, "amount": 1}).status_code == 422
+        assert not posts and not reads
+        assert client.post(path, headers=headers, json=body).status_code == 409
+        with Session(engine) as db:
+            order = db.get(Order, body["order_id"])
+            assert order.status == "created" and order.provider_payment_id is None
+            assert order.meta["yookassa_test_creation_v1"]["idempotency_key"] == posts[0][0]
+        for _ in range(2):
+            opened = client.post(path, headers=headers, json=body)
+            assert opened.status_code == 200, opened.text
+            assert opened.json() == {**body, "status": "payment_required",
+                                     "payment_url": "https://yoomoney.ru/test"}
+            assert opened.headers["cache-control"] == "no-store"
+        assert len(posts) == 2 and posts[0] == posts[1]
+        assert reads == [("12345", PAYMENT)]
+        with Session(engine) as db:
+            order = db.get(Order, body["order_id"])
+            assert order.status == "created" and order.provider_payment_id == PAYMENT
+            args = dict(order_id=order.id, owner_id=order.user_id, account_id="12345",
+                        payment_id=PAYMENT, quote_digest=order.meta["prepared_input_v1"])
+        saved.update(status="succeeded", paid=True)
+        assert client.post(path, headers=headers, json=body).json() == {
+            **body, "status": "verification_required"}
+        _mock_invoice_readback(monkeypatch, args)
+        response = client.post("/api/web/confirm-test-payment", headers=headers, json=body)
+        assert response.json() == {**body, "status": "paid"}
+        assert len(posts) == 2
+        with Session(engine) as db:
+            order = db.get(Order, body["order_id"])
+            assert order.status == "paid"
+            assert order.meta["rub_production_v1"] == "unstarted"

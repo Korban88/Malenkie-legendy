@@ -2,7 +2,7 @@
 
 Only a trusted identity adapter may call the internal issue endpoint after
 verifying the parent. Browser-facing requests never supply the parent subject.
-No external provider is contacted by this module. Configure an exact HTTPS
+External provider access is restricted to explicitly configured test checkout. Configure an exact HTTPS
 origin and install the model before creating/migrating the test schema.
 """
 import hashlib
@@ -110,6 +110,59 @@ def _confirm_owned_test_payment(payload: BrowserConfirmation, subject: str,
     return {'order_id': payload.order_id, 'status': 'paid'}
 
 
+def _open_owned_test_invoice(payload: BrowserConfirmation, subject: str,
+                             db: Session, settings, origin: str) -> dict:
+    """Open or recover a test invoice using only trusted server parameters."""
+    from ..models import Child, Order, User
+    from ..services.yookassa_test_creation import (
+        create_reserved_test_invoice, resume_bound_test_invoice,
+    )
+    from ..services.yookassa_test_transport import TestShopTransport
+
+    if (not settings.web_yookassa_test_creation_enabled
+            or not settings.web_yookassa_test_readback_enabled):
+        raise HTTPException(503, 'Test checkout unavailable')
+    try:
+        transport = TestShopTransport(enabled=True,
+            account_id=settings.web_yookassa_test_account_id,
+            secret=settings.web_yookassa_test_secret)
+    except ValueError:
+        raise HTTPException(503, 'Test checkout unavailable') from None
+    order = db.scalar(select(Order).join(User, Order.user_id == User.id)
+        .join(Child, Order.child_id == Child.id).where(
+            Order.id == payload.order_id, User.external_id == 'web:' + subject,
+            User.channel == 'web', Child.user_id == User.id,
+            Order.provider == 'link', Order.tariff == 'story'))
+    if order is None:
+        db.rollback()
+        raise HTTPException(404, 'Order unavailable')
+    owner_id, status = order.user_id, order.status
+    meta = order.meta
+    digest = meta.get('prepared_input_v1') if isinstance(meta, dict) else None
+    bound = (order.provider_payment_id is not None
+             or isinstance(meta, dict) and 'yookassa_test_invoice_v1' in meta)
+    db.rollback()
+    if status == 'refunded':
+        return {'order_id': payload.order_id, 'status': 'refunded'}
+    if status not in ('created', 'paid') or (status == 'paid' and not bound):
+        raise HTTPException(409, 'Test invoice requires reconciliation')
+    args = dict(order_id=payload.order_id, owner_id=owner_id,
+                account_id=settings.web_yookassa_test_account_id, quote_digest=digest)
+    try:
+        if bound:
+            invoice = resume_bound_test_invoice(db, **args,
+                get_test_payment=transport.get_test_payment)
+        else:
+            invoice = create_reserved_test_invoice(db, **args,
+                return_url=origin + '/', post_test_payment=transport.post_test_payment)
+    except ValueError:
+        raise HTTPException(409, 'Test invoice requires reconciliation') from None
+    result = {'order_id': payload.order_id, 'status': 'verification_required'}
+    if invoice.confirmation_url is not None:
+        result.update(status='payment_required', payment_url=invoice.confirmation_url)
+    return result
+
+
 def _digest(token: str) -> str:
     return hashlib.sha256(token.encode('ascii')).hexdigest()
 
@@ -181,6 +234,14 @@ def make_parent_router(origin: str) -> APIRouter:
         subject = _subject(request, db)
         result = prepare_web_order(WebPrepareRequest(external_user_id='web:' + subject,
                                     **payload.model_dump(exclude_unset=True)), db)
+        response.headers['Cache-Control'] = 'no-store'
+        return result
+
+    @router.post('/api/web/open-test-invoice', dependencies=[Depends(same_origin)])
+    def open_invoice(payload: BrowserConfirmation, request: Request, response: Response,
+                     db: Session = Depends(get_db)):
+        subject = _subject(request, db)
+        result = _open_owned_test_invoice(payload, subject, db, get_settings(), origin)
         response.headers['Cache-Control'] = 'no-store'
         return result
 

@@ -45,6 +45,7 @@ class Settings(BaseSettings):
     web_session_issuer_token: str = ''
 
     # Separate test-shop readback, disabled unless explicitly enabled.
+    web_yookassa_test_creation_enabled: bool = False
     web_yookassa_test_readback_enabled: bool = False
     web_yookassa_test_account_id: str = ''
     web_yookassa_test_secret: str = ''
