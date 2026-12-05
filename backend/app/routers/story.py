@@ -28,7 +28,7 @@ def to_response(story) -> StoryGenerateResponse:
 @router.post('/story/generate', response_model=StoryGenerateResponse)
 def generate_story_endpoint(payload: StoryGenerateRequest, db: Session = Depends(get_db)):
     try:
-        story = generate_story(db, payload.model_dump())
+        story = generate_story(db, payload.model_dump(exclude_unset=True))
         return to_response(story)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -37,12 +37,13 @@ from backend.app.models import Order, Story
 
 @pytest.mark.parametrize("db_kind", ["sqlite", "postgresql"])
 @pytest.mark.parametrize("with_photo", [False, True])
-@pytest.mark.parametrize("preview_failure,progress_failure,pdf_failure", [
-    (False, False, False), (False, True, False), (True, False, False),
-    (True, True, False), (False, False, True),
+@pytest.mark.parametrize("preview_failure,progress_failure,pdf_failure,auto_recovery", [
+    (False, False, False, False), (False, True, False, False), (True, False, False, False),
+    (True, True, False, False), (False, False, True, False),
+    (False, False, False, True),
 ])
 def test_synthetic_order_through_real_handlers_and_api(
-        tmp_path, monkeypatch, db_kind, with_photo, preview_failure, progress_failure, pdf_failure):
+        tmp_path, monkeypatch, db_kind, with_photo, preview_failure, progress_failure, pdf_failure, auto_recovery):
     db_module = importlib.import_module("backend.app.db")
     images_dir = tmp_path / "images"
     stories_dir = tmp_path / "stories"
@@ -179,8 +180,25 @@ def test_synthetic_order_through_real_handlers_and_api(
                 from_user=SimpleNamespace(id=42),
                 text="Лена", answer=AsyncMock(), answer_photo=AsyncMock(),
                 answer_document=AsyncMock(), answer_invoice=AsyncMock(),
-                edit_reply_markup=AsyncMock(),
+                edit_reply_markup=AsyncMock(), reply_to_message=None,
             )
+
+            sent_questions = []
+
+            async def accept_message(text, **kwargs):
+                receipt = SimpleNamespace(chat=message.chat,
+                                          message_id=1000 + len(sent_questions),
+                                          text=text)
+                sent_questions.append(receipt)
+                return receipt
+
+            message.answer.side_effect = accept_message
+
+            def reply_to_latest_question():
+                receipt = sent_questions[-1]
+                assert receipt.chat.id == message.chat.id and type(receipt.message_id) is int
+                assert receipt.message_id > 0
+                message.reply_to_message = receipt
 
             async def accept_document(**kwargs):
                 attachment = kwargs["document"]
@@ -191,26 +209,42 @@ def test_synthetic_order_through_real_handlers_and_api(
             message.answer_document.side_effect = accept_document
 
             def callback(value):
-                return SimpleNamespace(data=value, message=message, answer=AsyncMock())
+                return SimpleNamespace(data=value, message=message, from_user=message.from_user, answer=AsyncMock())
 
-            await bot.cb_start_story(callback("start_story"), state)
+            def question(value):
+                markup = message.answer.await_args.kwargs["reply_markup"]
+                codes = [b.callback_data for row in markup.inline_keyboard for b in row
+                         if b.callback_data.startswith(value + ":")]
+                assert len(codes) == 1, (value, markup)
+                code = codes[0]
+                assert len(code.encode()) <= 64
+                return callback(code)
+
+            # Enter the current navigation path using the isolated library API.
+            # The legacy start_story callback only displays the choice menu.
+            monkeypatch.setattr(bot, "Message", type(message))
+            await bot.select_book(callback("new_story"), state)
+            assert await state.get_state() == bot.Form.name.state
+            assert len((await state.get_data())["form_nonce"]) == 32
+            reply_to_latest_question()
             await bot.form_name(message, state)
-            await bot.cb_age(callback("age:7"), state)
-            await bot.cb_gender(callback("gender:female"), state)
-            await bot.cb_purpose(callback("purpose:bedtime"), state)
-            await bot.cb_style(callback("style:magical"), state)
-            await bot.cb_img_style(callback("img_style:watercolor"), state)
+            await bot.cb_age(question("age:7"), state)
+            await bot.cb_gender(question("gender:female"), state)
+            await bot.cb_purpose(question("purpose:bedtime"), state)
+            await bot.cb_style(question("style:magic"), state)
+            await bot.cb_img_style(question("img_style:watercolor"), state)
             message.text = "лиса"
+            reply_to_latest_question()
             await bot.form_animal(message, state)
-            await bot.cb_color(callback("color:синий"), state)
-            await bot.cb_hobby(callback("hobby:рисование"), state)
-            await bot.cb_place(callback("place:лес"), state)
+            await bot.cb_color(question("color:синий"), state)
+            await bot.cb_hobby(question("hobby:рисование"), state)
+            await bot.cb_place(question("place:лес"), state)
             if with_photo:
-                await bot.cb_photo_choice(callback("photo:yes"), state)
+                await bot.cb_photo_choice(question("photo:yes"), state)
                 message.photo = [SimpleNamespace(file_id="synthetic-photo-reference")]
                 await bot.form_photo(message, state)
             else:
-                await bot.cb_photo_choice(callback("photo:no"), state)
+                await bot.cb_photo_choice(question("photo:no"), state)
             amount = 200 if with_photo else 150
             message.answer_invoice.assert_awaited_once()
             invoice = message.answer_invoice.await_args.kwargs
@@ -251,6 +285,85 @@ def test_synthetic_order_through_real_handlers_and_api(
             await storage.close()
             storage = MemoryStorage()
             state = FSMContext(storage=storage, key=StorageKey(bot_id=123456789, chat_id=42, user_id=42))
+            if auto_recovery:
+                # Model interruption after durable receipt registration but before
+                # provider work. Reopen SQLite and discard the old FSM; do not
+                # deliver another successful_payment update to start production.
+                path = tmp_path / "private" / "events.sqlite3"
+                refund = bot.RefundInbox(path)
+                paid = bot.PaidReceiptInbox(refund)
+                assert paid.capture(message)
+                assert await paid.drain_once(bot._checkout_request, now=float("inf")) == (1, 0)
+                assert not generation_calls
+                with Session(engine) as observer:
+                    order = observer.scalar(select(Order))
+                    assert order.status == "paid"
+                    assert order.provider_payment_id == "synthetic-charge-001"
+                    assert observer.scalar(select(func.count()).select_from(Story)) == 0
+
+                refund = bot.RefundInbox(path)
+                paid = bot.PaidReceiptInbox(refund)
+                monkeypatch.setattr(bot.dp, "refund_inbox", refund)
+                monkeypatch.setattr(bot.dp, "paid_inbox", paid)
+                monkeypatch.setattr(bot.dp, "refund_inbox_required", True)
+                assert not await state.get_data()
+                recovery = bot.ProductionRecovery(refund, bot._recover_unstarted_order)
+                try:
+                    assert await paid.drain_once(bot._checkout_request, now=float("inf"),
+                                                 recovery=recovery) == (1, 0)
+                    assert recovery.task is not None
+                    await asyncio.wait_for(recovery.task, timeout=30)
+                    assert len(generation_calls) == 1
+                    assert len(list(images_dir.glob("*.png"))) == 5
+                    with Session(engine) as observer:
+                        saved = observer.scalar(select(Story))
+                        assert saved is not None and saved.status == "ready"
+                        assert saved.episode_number == 1
+                        story_id = saved.id
+                        assert observer.scalar(select(DeliveryReservation)) is None
+
+                    async def send_recovered(chat_id, **kwargs):
+                        assert chat_id == 42
+                        return await accept_document(**kwargs)
+
+                    transport = SimpleNamespace(send_document=AsyncMock(side_effect=send_recovered))
+                    await bot._dispatch_recovered_page(transport)
+                    transport.send_document.assert_awaited_once()
+                    pdf = transport.send_document.await_args.kwargs["document"].data
+                    reader = PdfReader(io.BytesIO(pdf))
+                    assert sum(len(page.images) for page in reader.pages) >= 5
+                    assert "Лена" in "\n".join(page.extract_text() or "" for page in reader.pages)
+                    with Session(engine) as observer:
+                        claim = observer.scalar(select(DeliveryReservation))
+                        assert claim.story_id == story_id and claim.telegram_message_id == 73
+                    # A second scan and a paid receipt replay cannot start a second
+                    # automatic delivery or generate another set of assets.
+                    assert await paid.drain_once(bot._checkout_request, now=float("inf"),
+                                                 recovery=recovery) == (1, 0)
+                    assert not paid.pending(now=float("inf"))
+                    await bot._dispatch_recovered_page(transport)
+                    transport.send_document.assert_awaited_once()
+                    assert len(generation_calls) == 1
+                    with pytest.raises(httpx.HTTPStatusError) as denied:
+                        await bot._checkout_request(f"library/{story_id}", {"external_user_id": "43"})
+                    assert denied.value.response.status_code == 404
+
+                    # Reopen the private event store again; explicit retrieval
+                    # uses the same book and bytes, without needing the old photo.
+                    monkeypatch.setattr(bot.dp, "refund_inbox", bot.RefundInbox(path))
+                    get_photo.side_effect = RuntimeError("original photo no longer available")
+                    await bot.select_book(SimpleNamespace(message=message, from_user=message.from_user,
+                                                          data=f"book:{story_id}", answer=AsyncMock()))
+                    message.answer_document.assert_awaited_once()
+                    assert message.answer_document.await_args.kwargs["document"].data == pdf
+                    assert len(generation_calls) == 1
+                    assert get_photo.await_count == int(with_photo)
+                    assert download_photo.await_count == int(with_photo)
+                finally:
+                    await recovery.close()
+                    await storage.close()
+                    await bot.bot.session.close()
+                return
             if pdf_failure:
                 with patch.object(story_service, "generate_pdf", side_effect=OSError("synthetic render failure")):
                     await bot.successful_payment_handler(message, state)

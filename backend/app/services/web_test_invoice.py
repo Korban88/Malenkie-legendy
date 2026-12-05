@@ -1,0 +1,325 @@
+"""Server-only binding and readback confirmation of a prepared RUB test invoice."""
+from dataclasses import dataclass
+
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from ..models import Child, Order, User
+from ..money import Money
+from .payment_service import prepared_input_digest
+from .yookassa_test_readback import DIGEST, PAYMENT_ID
+import json
+import re
+import time
+from uuid import uuid4
+from urllib.parse import urlsplit
+
+
+RUB_PRODUCTION_KEY = 'rub_production_v1'
+
+
+@dataclass(frozen=True)
+class TestInvoiceBinding:
+    payment_id: str
+    account_id: str
+    order_id: int
+    amount_minor: int
+    quote_digest: str
+
+
+def _prepared_quote(db: Session, *, order_id: int, owner_id: int, account_id: str,
+                    quote_digest: str, lock: bool):
+    if (type(order_id) is not int or order_id <= 0
+            or type(owner_id) is not int or owner_id <= 0
+            or not isinstance(account_id, str) or not re.fullmatch(r'[0-9]{1,32}', account_id)
+            or not isinstance(quote_digest, str) or not DIGEST.fullmatch(quote_digest)):
+        raise ValueError('Invalid test invoice binding')
+    query = select(Order).join(User, Order.user_id == User.id).join(
+        Child, Order.child_id == Child.id).where(
+        Order.id == order_id, Order.user_id == owner_id, Child.user_id == owner_id,
+        User.channel == 'web', Order.provider == 'link', Order.tariff == 'story',
+        Order.status.in_(('created', 'paid')))
+    if lock:
+        query = query.with_for_update(of=Order)
+    order = db.scalar(query.execution_options(populate_existing=True))
+    if order is None or not isinstance(order.meta, dict):
+        raise ValueError('Prepared order unavailable')
+    money = Money.from_rubles(order.amount_rub)
+    meta = order.meta
+    if (not isinstance(meta.get('web_checkout_v1'), dict)
+            or not isinstance(meta.get('questionnaire_v1'), dict)
+            or meta.get('money_v1') != money.to_metadata()
+            or meta.get('prepared_input_v1') != quote_digest
+            or prepared_input_digest(meta, order_id=order.id, owner_id=order.user_id,
+                child_id=order.child_id, tariff=order.tariff, amount_rub=order.amount_rub,
+                provider=order.provider) != quote_digest):
+        raise ValueError('Prepared checkout integrity mismatch')
+    return order, money
+
+
+def _binding(db: Session, *, order_id: int, owner_id: int, account_id: str,
+             payment_id: str, quote_digest: str, lock: bool):
+    if not isinstance(payment_id, str) or not PAYMENT_ID.fullmatch(payment_id):
+        raise ValueError('Invalid test invoice binding')
+    order, money = _prepared_quote(db, order_id=order_id, owner_id=owner_id,
+        account_id=account_id, quote_digest=quote_digest, lock=lock)
+    return order, TestInvoiceBinding(payment_id, account_id, order_id, money.minor_units, quote_digest)
+
+
+def _record(binding: TestInvoiceBinding) -> dict:
+    return {'version': 1, 'test': True, 'account_id': binding.account_id,
+            'payment_id': binding.payment_id, 'order_id': binding.order_id,
+            'amount_minor': binding.amount_minor, 'quote_digest': binding.quote_digest}
+
+
+def _require_creation_reservation(saved, supplied, binding, *, already_bound):
+    """Check the exact server reservation under the order lock before binding."""
+    if not isinstance(saved, dict) or not isinstance(supplied, dict):
+        raise ValueError('Invoice creation reservation required')
+    started = saved.get('reserved_at')
+    key = saved.get('idempotency_key')
+    request = saved.get('request')
+    confirmation = request.get('confirmation') if isinstance(request, dict) else None
+    url = confirmation.get('return_url') if isinstance(confirmation, dict) else None
+    if (type(started) is not int or started <= 0
+            or not isinstance(key, str) or not re.fullmatch(r'[0-9a-f]{32}', key)
+            or not isinstance(url, str) or not url
+            or (not already_bound and not 0 <= int(time.time()) - started < CREATION_RETRY_SECONDS)):
+        raise ValueError('Invoice creation requires reconciliation')
+    amount = binding.amount_minor
+    expected = {'version': 1, 'account_id': binding.account_id, 'order_id': binding.order_id,
+        'amount_minor': amount, 'quote_digest': binding.quote_digest,
+        'idempotency_key': key, 'reserved_at': started,
+        'request': {'amount': {'value': f'{amount // 100}.{amount % 100:02d}', 'currency': 'RUB'},
+            'capture': True, 'confirmation': {'type': 'redirect', 'return_url': url},
+            'metadata': {'order_id': str(binding.order_id), 'prepared_input_sha256': binding.quote_digest}}}
+    try:
+        canonical = lambda value: json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False)
+        matches = canonical(saved) == canonical(expected) == canonical(supplied)
+    except (TypeError, ValueError):
+        matches = False
+    if not matches:
+        raise ValueError('Invoice creation reservation mismatch')
+
+
+def bind_test_invoice(db: Session, *, order_id: int, owner_id: int, account_id: str,
+                      payment_id: str, quote_digest: str,
+                      creation_reservation: dict | None = None) -> TestInvoiceBinding:
+    """Reserve a provider-issued ID against a trusted server quote, before redirect.
+
+    Call only from the server invoice-creation adapter, never with browser input.
+    Caller must supply a fresh dedicated session; this function owns its transaction.
+    For a reserved creation, pass the exact pre-I/O reservation; the legacy
+    server-only path is retained for orders without a creation reservation.
+    """
+    if db.in_transaction():
+        raise ValueError('Invoice binding requires a fresh session')
+    try:
+        dialect = db.get_bind().dialect.name
+        if dialect == 'sqlite':
+            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+        elif dialect != 'postgresql':
+            raise ValueError('Unsupported invoice storage')
+        order, binding = _binding(db, order_id=order_id, owner_id=owner_id,
+            account_id=account_id, payment_id=payment_id, quote_digest=quote_digest, lock=True)
+        saved = order.meta.get('yookassa_test_invoice_v1')
+        if CREATION_KEY in order.meta or creation_reservation is not None:
+            _require_creation_reservation(order.meta.get(CREATION_KEY), creation_reservation,
+                                          binding, already_bound=saved is not None)
+        if saved is not None:
+            if saved != _record(binding) or order.provider_payment_id != payment_id:
+                raise ValueError('Invoice binding cannot change')
+        else:
+            if order.status != 'created' or order.provider_payment_id is not None:
+                raise ValueError('Order cannot receive an invoice binding')
+            order.provider_payment_id = payment_id
+            order.meta = {**order.meta, 'yookassa_test_invoice_v1': _record(binding)}
+        db.commit()
+        return binding
+    except IntegrityError:
+        db.rollback()
+        raise ValueError('Payment identifier already reserved') from None
+    except Exception:
+        db.rollback()
+        raise
+
+
+def _saved_invoice(db: Session, *, order_id: int, owner_id: int,
+                   account_id: str, lock: bool):
+    if type(order_id) is not int or order_id <= 0 or type(owner_id) is not int or owner_id <= 0:
+        raise ValueError('Invalid order identity')
+    row = db.scalar(select(Order).where(Order.id == order_id, Order.user_id == owner_id)
+                    .execution_options(populate_existing=True))
+    if row is None or not isinstance(row.meta, dict):
+        raise ValueError('Reserved invoice unavailable')
+    saved = row.meta.get('yookassa_test_invoice_v1')
+    if not isinstance(saved, dict):
+        raise ValueError('Reserved invoice unavailable')
+    order, binding = _binding(db, order_id=order_id, owner_id=owner_id,
+        account_id=account_id, payment_id=saved.get('payment_id'),
+        quote_digest=saved.get('quote_digest'), lock=lock)
+    if (order.meta.get('yookassa_test_invoice_v1') != _record(binding)
+            or order.provider_payment_id != binding.payment_id):
+        raise ValueError('Reserved invoice mismatch')
+    return order, binding
+
+
+def require_verified_test_invoice(db: Session, order: Order) -> None:
+    """Check durable evidence under the order lock; no provider call or commit."""
+    meta = order.meta
+    saved = meta.get('yookassa_test_invoice_v1') if isinstance(meta, dict) else None
+    if order.status != 'paid' or not isinstance(saved, dict):
+        raise ValueError('Verified RUB test invoice required')
+    locked, binding = _saved_invoice(db, order_id=order.id, owner_id=order.user_id,
+                                    account_id=saved.get('account_id'), lock=True)
+    expected = _record(binding)
+    if locked.status != 'paid' or 'yookassa_test_full_refund_v1' in locked.meta:
+        raise ValueError('Verified RUB test invoice required')
+    for key in ('yookassa_test_invoice_v1', 'yookassa_test_receipt_v1'):
+        record = locked.meta.get(key)
+        if (not isinstance(record, dict) or record != expected
+                or any(type(record[k]) is not type(v) for k, v in expected.items())):
+            raise ValueError('Verified RUB test receipt required')
+
+
+def mark_rub_production_started(db: Session, order: Order) -> None:
+    """Claim a single provider attempt; caller commits before provider I/O."""
+    require_verified_test_invoice(db, order)
+    if order.meta.get(RUB_PRODUCTION_KEY) != 'unstarted':
+        raise ValueError('Production attempt requires reconciliation before retry')
+    claimed = db.execute(update(Order).where(
+        Order.id == order.id, Order.user_id == order.user_id,
+        Order.child_id == order.child_id, Order.provider == 'link',
+        Order.status == 'paid', Order.provider_payment_id == order.provider_payment_id,
+        Order.meta[RUB_PRODUCTION_KEY].as_string() == 'unstarted',
+    ).values(meta={**order.meta, RUB_PRODUCTION_KEY: 'started'})
+      .execution_options(synchronize_session=False))
+    if claimed.rowcount != 1:
+        raise ValueError('Production attempt requires reconciliation before retry')
+    db.expire(order, ['meta'])
+
+
+def confirm_test_invoice(db: Session, *, order_id: int, owner_id: int,
+                         account_id: str, secret: str) -> TestInvoiceBinding:
+    """Server-only test confirmation; credentials must come from trusted configuration.
+
+    Use a fresh dedicated session. No HTTP write, generation or delivery here.
+    Re-read the provider before each confirmation, then revalidate under a lock.
+    """
+    from .yookassa_test_readback import (
+        read_verified_test_payment, VerifiedTestPayment, VerifiedFullTestRefund,
+    )
+
+    if db.in_transaction():
+        raise ValueError('Invoice confirmation requires a fresh session')
+    try:
+        dialect = db.get_bind().dialect.name
+        if dialect not in ('sqlite', 'postgresql'):
+            raise ValueError('Unsupported invoice storage')
+        _, expected = _saved_invoice(db, order_id=order_id, owner_id=owner_id,
+                                    account_id=account_id, lock=False)
+        db.rollback()  # No database lock or transaction during provider I/O.
+        full_refund = None
+        try:
+            verified = read_verified_test_payment(account_id=expected.account_id, secret=secret,
+                payment_id=expected.payment_id, order_id=expected.order_id,
+                amount_minor=expected.amount_minor, quote_digest=expected.quote_digest)
+        except VerifiedFullTestRefund as exc:
+            full_refund = exc
+            verified = exc.payment
+        if verified != VerifiedTestPayment(expected.payment_id, expected.account_id,
+                expected.order_id, expected.amount_minor, expected.quote_digest):
+            raise ValueError('Verified payment mismatch')
+        if dialect == 'sqlite':
+            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+        order, binding = _saved_invoice(db, order_id=order_id, owner_id=owner_id,
+                                       account_id=account_id, lock=True)
+        if binding != expected:
+            raise ValueError('Invoice changed during provider readback')
+        receipt = _record(binding)
+        old = order.meta.get('yookassa_test_receipt_v1')
+        if full_refund is not None:
+            # Keep the original receipt and payment ID for audit, but make the
+            # order terminal. A stale successful readback cannot reopen it.
+            order.meta = {**order.meta, 'yookassa_test_full_refund_v1': receipt}
+            order.status = 'refunded'
+        elif order.status == 'paid':
+            if old != receipt:
+                raise ValueError('Paid order lacks matching verified receipt')
+        else:
+            if old is not None:
+                raise ValueError('Unexpected prior receipt')
+            if RUB_PRODUCTION_KEY in order.meta:
+                raise ValueError('Unexpected prior production marker')
+            order.meta = {**order.meta, 'yookassa_test_receipt_v1': receipt,
+                          RUB_PRODUCTION_KEY: 'unstarted'}
+            order.status = 'paid'
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    if full_refund is not None:
+        raise full_refund  # Persist refund before reporting failed confirmation.
+    return binding
+
+
+CREATION_KEY = 'yookassa_test_creation_v1'
+CREATION_RETRY_SECONDS = 23 * 60 * 60
+
+
+def reserve_test_invoice_creation(db, *, order_id: int, owner_id: int,
+                                  account_id: str, quote_digest: str,
+                                  return_url: str) -> dict:
+    """Persist one creation request before provider I/O; no network or payment here."""
+    if db.in_transaction():
+        raise ValueError('Invoice creation requires a fresh session')
+    if not isinstance(return_url, str) or not return_url.isascii() or any(ord(c) <= 32 for c in return_url):
+        raise ValueError('Invalid trusted return URL')
+    parsed = urlsplit(return_url)
+    if (parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password
+            or parsed.query or parsed.fragment or '\\' in return_url or len(return_url) > 1024):
+        raise ValueError('Invalid trusted return URL')
+    try:
+        dialect = db.get_bind().dialect.name
+        if dialect == 'sqlite':
+            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+        elif dialect != 'postgresql':
+            raise ValueError('Unsupported invoice storage')
+        order, money = _prepared_quote(db, order_id=order_id, owner_id=owner_id,
+            account_id=account_id, quote_digest=quote_digest, lock=True)
+        if (order.status != 'created' or order.provider_payment_id is not None
+                or 'yookassa_test_invoice_v1' in order.meta
+                or 'yookassa_test_receipt_v1' in order.meta):
+            raise ValueError('Order cannot receive an invoice creation attempt')
+        now = int(time.time())
+        amount = money.minor_units
+        expected = {'version': 1, 'account_id': account_id, 'order_id': order_id,
+            'amount_minor': amount, 'quote_digest': quote_digest,
+            'request': {'amount': {'value': f'{amount // 100}.{amount % 100:02d}', 'currency': 'RUB'},
+                'capture': True, 'confirmation': {'type': 'redirect', 'return_url': return_url},
+                'metadata': {'order_id': str(order_id), 'prepared_input_sha256': quote_digest}}}
+        if CREATION_KEY in order.meta:
+            record = order.meta[CREATION_KEY]
+            if not isinstance(record, dict):
+                raise ValueError('Invoice creation requires reconciliation')
+            key = record.get('idempotency_key')
+            started = record.get('reserved_at')
+            if (not isinstance(key, str) or not re.fullmatch(r'[0-9a-f]{32}', key)
+                    or type(started) is not int or started <= 0
+                    or not 0 <= now - started < CREATION_RETRY_SECONDS
+                    or json.dumps(record, sort_keys=True, separators=(',', ':'), allow_nan=False)
+                       != json.dumps({**expected, 'idempotency_key': key, 'reserved_at': started},
+                                     sort_keys=True, separators=(',', ':'), allow_nan=False)
+                    or type(record.get('version')) is not int
+                    or type(record.get('order_id')) is not int
+                    or type(record.get('amount_minor')) is not int):
+                raise ValueError('Invoice creation requires reconciliation')
+        else:
+            record = {**expected, 'idempotency_key': uuid4().hex, 'reserved_at': now}
+            order.meta = {**order.meta, CREATION_KEY: record}
+        db.commit()
+        return record
+    except Exception:
+        db.rollback()
+        raise

@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import logging
 import os
 import asyncio
 import uuid
@@ -10,7 +11,7 @@ from urllib.parse import urlsplit
 import httpx
 from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramAPIError
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -19,6 +20,7 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardMarkup,
     InlineKeyboardButton,
+    ForceReply,
     BufferedInputFile,
     FSInputFile,
     LabeledPrice,
@@ -31,6 +33,7 @@ BACKEND_INTERNAL_TOKEN = os.getenv("BACKEND_INTERNAL_TOKEN", "")
 
 STORY_PRICE_XTR = 150           # Telegram Stars, без фото
 STORY_WITH_PHOTO_PRICE_XTR = 200  # Telegram Stars, с фото
+CLIP_SOURCE_CODES = frozenset({"clip_01a", "clip_01b", "clip_02a", "clip_02b", "clip_03a", "clip_03b"})
 
 STEP_IMAGES_DIR = Path('/opt/malenkie-legendy/static/ui')
 STEP_IMAGES: dict[str, str] = {
@@ -92,9 +95,38 @@ async def _answer_step(target: Message, step_id: str, text: str, **kwargs) -> Me
     return await target.answer(text, **kwargs)
 
 
+# Support both the package import in CI and the standalone bot entry point.
+if __package__:
+    from .refund_inbox import RefundInbox, persist_before_yield, refund_payload
+    from .paid_inbox import PaidReceiptInbox, ProductionRecovery
+else:
+    from refund_inbox import RefundInbox, persist_before_yield, refund_payload
+    from paid_inbox import PaidReceiptInbox, ProductionRecovery
+
+
+class RefundDispatcher(Dispatcher):
+    refund_inbox = None
+    paid_inbox = None
+    refund_inbox_required = False
+
+    async def _listen_updates(self, *args, **kwargs):
+        # This is the aiogram 3.15 polling seam. Do not advance the upstream
+        # offset on a failed local write, even when handlers run as tasks.
+        from contextlib import aclosing
+        if self.refund_inbox is None:
+            raise RuntimeError("Durable refund inbox is not configured")
+        if self.refund_inbox_required and self.paid_inbox is None:
+            raise RuntimeError("Durable payment inbox is not configured")
+        upstream = super()._listen_updates(*args, **kwargs)
+        async with aclosing(persist_before_yield(upstream, self.refund_inbox,
+                                                 paid_inbox=self.paid_inbox)) as updates:
+            async for update in updates:
+                yield update
+
+
 bot = Bot(BOT_TOKEN)
 storage = MemoryStorage()
-dp = Dispatcher(storage=storage)
+dp = RefundDispatcher(storage=storage)
 
 
 # ---------------------------------------------------------------------------
@@ -112,8 +144,11 @@ class Form(StatesGroup):
     color = State()
     hobby = State()
     place = State()
+    profile_options = State()
+    parent_note = State()
     photo_choice = State()
     photo_upload = State()
+    invoice_retry = State()
     awaiting_payment = State()
 
 
@@ -123,9 +158,41 @@ class Form(StatesGroup):
 
 def kb_start() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✨ Создать сказку", callback_data="start_story")],
+        [InlineKeyboardButton(text="Начать новую сказку", callback_data="new_story")],
+        [InlineKeyboardButton(text="Продолжить историю", callback_data="pick_continue")],
         [InlineKeyboardButton(text="Мои книги", callback_data="books")],
     ])
+
+
+async def _question_keyboard(state: FSMContext, markup: InlineKeyboardMarkup) -> InlineKeyboardMarkup:
+    key = (await state.get_data()).get("form_nonce")
+    if not isinstance(key, str) or re.fullmatch(r"[0-9a-f]{32}", key) is None:
+        # Never accept legacy unversioned choices. Their callback explains how to restart.
+        return markup
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=button.text, callback_data=f"{button.callback_data}:{key}")
+        for button in row] for row in markup.inline_keyboard])
+
+
+async def _question_button(call: CallbackQuery, state: FSMContext,
+                           markup: InlineKeyboardMarkup, expected_step: "State", *, remove_markup: bool = True) -> str | None:
+    payload, separator, key = call.data.rpartition(":")
+    data = await state.get_data()
+    expected_state = getattr(expected_step, "state", expected_step)
+    allowed = {button.callback_data for row in markup.inline_keyboard for button in row}
+    if (await state.get_state() != expected_state
+            or not separator or re.fullmatch(r"[0-9a-f]{32}", key) is None
+            or key != data.get("form_nonce") or data.get("profile_selection_id") is not None
+            or payload not in allowed):
+        await call.answer("Эта кнопка относится к другой анкете. Используйте текущую или начните заново через /start.", show_alert=True)
+        return None
+    if remove_markup:
+        await call.message.edit_reply_markup(reply_markup=None)
+        if (_form_identity(await state.get_data()) != _form_identity(data)
+                or await state.get_state() != expected_state):
+            await call.answer("Анкета уже изменилась.", show_alert=True)
+            return None
+    return payload.split(":", 1)[1]
 
 
 def kb_age() -> InlineKeyboardMarkup:
@@ -205,6 +272,7 @@ def kb_color() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="🟣 Фиолетовый", callback_data="color:фиолетовый"),
             InlineKeyboardButton(text="🩷 Розовый", callback_data="color:розовый"),
         ],
+        [InlineKeyboardButton(text="Свой вариант", callback_data="custom:color")],
     ])
 
 
@@ -226,6 +294,7 @@ def kb_hobby() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="🔬 Наука/опыты", callback_data="hobby:наука"),
             InlineKeyboardButton(text="🌱 Садоводство", callback_data="hobby:садоводство"),
         ],
+        [InlineKeyboardButton(text="Свой вариант", callback_data="custom:hobby")],
     ])
 
 
@@ -243,23 +312,49 @@ def kb_place() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="🚀 Космос", callback_data="place:космос"),
             InlineKeyboardButton(text="🌆 Волшебный город", callback_data="place:город"),
         ],
+        [InlineKeyboardButton(text="Свой вариант", callback_data="custom:place")],
     ])
 
 
-def kb_photo_choice() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="📷 Добавить фото", callback_data="photo:yes"),
-        InlineKeyboardButton(text="➡️ Пропустить", callback_data="photo:no"),
-    ]])
+PURPOSE_LABELS = {
+    'brave': 'Стать смелее', 'fear': 'Справиться со страхом',
+    'creativity': 'Открыть творца в себе', 'friendship': 'Научиться дружить',
+    'confidence': 'Поверить в себя', 'bedtime': 'Сказка на ночь',
+}
+GENRE_LABELS = {
+    'magic': 'Волшебная', 'adventure': 'Приключение', 'nature': 'О природе',
+    'space': 'Космос', 'tender': 'Нежная сказка', 'epic': 'Эпическая',
+    'auto': 'На выбор автора',
+}
+IMAGE_LABELS = {
+    'watercolor': 'Акварель', 'ghibli': 'Студия Гибли', 'soviet': 'Советская анимация',
+    'pixar': 'Pixar', 'cartoon': 'Мультик', 'storybook': 'Книжная иллюстрация',
+}
+PROFILE_FIELDS = ('child_id', 'child_name', 'age', 'gender', 'purpose', 'style',
+                  'image_style', 'favorite_animal', 'favorite_color', 'hobby',
+                  'favorite_place', 'parent_note')
 
 
-def kb_after_story(pdf_url: str | None, episode: int, child_name: str) -> InlineKeyboardMarkup:
-    # Never expose private PDF via a permanently accessible URL. The purchased
-    # document is sent as a Telegram attachment below.
-    buttons = []
-    next_label = f"✨ Продолжение ({child_name}, эп. {episode + 1})" if episode > 1 else "✨ Ещё сказку"
-    buttons.append([InlineKeyboardButton(text=next_label, callback_data="start_story")])
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
+def kb_photo_choice(form_key: str | None = None) -> InlineKeyboardMarkup:
+    suffix = f':{form_key}' if form_key else ''
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Добавить фото", callback_data=f"photo:yes{suffix}"),
+         InlineKeyboardButton(text="Без фото", callback_data=f"photo:no{suffix}")],
+        [InlineKeyboardButton(text="Пожелание к этой книге", callback_data=f"note:write{suffix}")],
+    ])
+
+
+def kb_after_story(pdf_url: str | None, episode: int, child_name: str,
+                   story_id: int | None = None) -> InlineKeyboardMarkup:
+    # Callback IDs select a book in the authenticated family library. They never contain media URLs.
+    specific = type(story_id) is int and 0 < story_id <= 2147483647
+    hero = f" · {child_name[:26]}" if child_name and specific else ""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"Продолжить эту историю{hero}" if specific else "Продолжить историю",
+                              callback_data=f"continue:{story_id}" if specific else "pick_continue")],
+        [InlineKeyboardButton(text="Начать новую сказку", callback_data=f"new_from:{story_id}" if specific else "new_story")],
+        [InlineKeyboardButton(text="Мои книги", callback_data="books")],
+    ])
 
 
 # ---------------------------------------------------------------------------
@@ -279,7 +374,11 @@ async def _checkout_request(endpoint: str, payload: dict, *, timeout: float = 8)
         return response.json()
 
 
-async def _request_payment(trigger_message: Message, state: FSMContext):
+def _form_identity(data: dict) -> tuple:
+    return (data.get("form_nonce"), data.get("invoice_request_id"), data.get("profile_selection_id"))
+
+
+async def _request_payment(trigger_message: Message, state: FSMContext, *, expected_form: tuple | None = None):
     # A callback's message is authored by the bot. The FSM key identifies the
     # actual customer. Personalized invoices/delivery are private-chat only.
     payer_id = state.key.user_id
@@ -287,12 +386,18 @@ async def _request_payment(trigger_message: Message, state: FSMContext):
         await trigger_message.answer("Оформите персональную книгу в личном чате с ботом.")
         return
     data = await state.get_data()
+    # A navigation token marks a selection in progress, not an invoiceable form.
+    if data.get("profile_selection_id") is not None:
+        return
+    if expected_form is not None and _form_identity(data) != expected_form:
+        return
     request_id = data.get("invoice_request_id") or uuid.uuid4().hex
     await state.update_data(invoice_request_id=request_id)
+    active_form = (data.get("form_nonce"), request_id, data.get("profile_selection_id"))
     allowed = (
-        "child_id", "child_name", "age", "gender", "style", "image_style",
+        "story_mode", "source_story_id", "child_id", "child_name", "age", "gender", "style", "image_style",
         "purpose", "parent_note", "favorite_animal", "favorite_color",
-        "hobby", "favorite_place", "photo_enabled", "photo_consent", "photo_file_id",
+        "hobby", "favorite_place", "photo_enabled", "photo_consent", "photo_file_id", "source_code",
     )
     payload = {key: data[key] for key in allowed if key in data}
     payload.update(external_user_id=str(payer_id), channel="telegram",
@@ -302,9 +407,9 @@ async def _request_payment(trigger_message: Message, state: FSMContext):
         # an invoice. FSM is now only a disposable form, never payment evidence.
         invoice = await _checkout_request("invoices", payload)
     except Exception:
-        await trigger_message.answer(
-            "Не удалось подготовить счёт. Оплата не начата. Попробуйте позже."
-        )
+        await _offer_invoice_retry(trigger_message, state, request_id, expected_form=active_form)
+        return
+    if _form_identity(await state.get_data()) != active_form:
         return
 
     child_name = invoice["child_name"]
@@ -314,13 +419,39 @@ async def _request_payment(trigger_message: Message, state: FSMContext):
         invoice_payload=invoice["invoice_payload"], order_id=invoice["order_id"],
     )
     await state.set_state(Form.awaiting_payment)
-    await trigger_message.answer_invoice(
-        title=f"Сказка для {child_name}",
-        description=f"Персональная сказка {tariff_label} — 1 эпизод",
-        payload=invoice["invoice_payload"],
-        currency=invoice["currency"],
-        prices=[LabeledPrice(label="Сказка", amount=invoice["total_amount"])],
-    )
+    if data.get("story_mode") == "continue":
+        book_label = data.get("selected_title") or f"Книга №{data['source_story_id']}"
+        description = f"Продолжение книги «{book_label[:100]}» {tariff_label}"
+    else:
+        description = f"Новая самостоятельная сказка {tariff_label}"
+    try:
+        await trigger_message.answer_invoice(
+            title=f"Герой сказки — {child_name}"[:32],
+            description=description, payload=invoice["invoice_payload"], currency=invoice["currency"],
+            prices=[LabeledPrice(label="Сказка", amount=invoice["total_amount"])],
+        )
+    except TelegramAPIError:
+        await _offer_invoice_retry(trigger_message, state, request_id, expected_form=active_form)
+
+
+async def _offer_invoice_retry(message: Message, state: FSMContext, request_id: str, *, expected_form: tuple):
+    if _form_identity(await state.get_data()) != expected_form:
+        return
+    await state.set_state(Form.invoice_retry)
+    await message.answer("Не удалось показать счёт. Можно повторить с теми же ответами.",
+                         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                             InlineKeyboardButton(text="Получить счёт", callback_data=f"invoice:{request_id}")]]))
+
+
+@dp.callback_query(Form.invoice_retry, F.data.regexp(r"^invoice:[0-9a-f]{32}$"))
+async def retry_invoice(call: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    expected_form = _form_identity(data)
+    if call.data.split(":", 1)[1] != data.get("invoice_request_id"):
+        await call.answer("Эта кнопка относится к другому заказу.", show_alert=True)
+        return
+    await call.answer()
+    await _request_payment(call.message, state, expected_form=expected_form)
 
 
 @dp.pre_checkout_query()
@@ -339,6 +470,22 @@ async def pre_checkout(query: PreCheckoutQuery, state: FSMContext):
         ok=valid,
         error_message=None if valid else "Не удалось подтвердить счёт. Оплата не принята; попробуйте позже.",
     )
+
+
+@dp.message(F.refunded_payment)
+async def refunded_payment_handler(message: Message):
+    payload = refund_payload(message)
+    if payload is None:
+        return
+    inbox = dp.refund_inbox
+    if inbox is None:
+        raise RuntimeError("Durable refund inbox is not configured")
+    # Polling already persisted the event. Direct dispatcher calls must also
+    # persist it, and an exact replay is harmless.
+    await asyncio.to_thread(inbox.enqueue, payload)
+    _, failed = await inbox.drain_once(_checkout_request)
+    if failed:
+        logging.getLogger(__name__).warning("Confirmed Telegram refund could not be recorded; queued for retry")
 
 
 @dp.message(F.successful_payment)
@@ -400,41 +547,153 @@ async def successful_payment_handler(message: Message, state: FSMContext):
 # /start
 # ---------------------------------------------------------------------------
 
-async def _show_books(message: Message, reader_id: int, before: int | None = None):
+def _pending_source(data: dict) -> dict:
+    """One explicit tagged entry may start one order; retries use the original form."""
+    source = data.get("source_code")
+    if not data.get("order_id") and isinstance(source, str) and source in CLIP_SOURCE_CODES:
+        return {"source_code": source}
+    return {}
+
+
+async def _begin_new_hero(message: Message, state: FSMContext):
+    source = _pending_source(await state.get_data())
+    await state.clear()
+    form_key = uuid.uuid4().hex
+    await state.update_data(story_mode="new", form_nonce=form_key, invoice_request_id=form_key, **source)
+    await state.set_state(Form.name)
+    await _send_text_question(message, state, Form.name, "ask_name", "Как зовут ребёнка, который станет героем новой сказки?")
+
+
+async def _show_books(message: Message, reader_id: int, before: int | None = None,
+                      *, mode: str = "books", state: FSMContext | None = None, selection_id: str | None = None):
+    request = {"external_user_id": str(reader_id), "before_story_id": before}
+    if mode != "books":
+        request["include_profile"] = True
     try:
-        page = await _checkout_request("library", {
-            "external_user_id": str(reader_id), "before_story_id": before,
-        })
+        page = await _checkout_request("library", request)
     except (httpx.HTTPError, RuntimeError, ValueError):
-        await message.answer("Не удалось открыть книги. Попробуйте /books позже.")
+        if selection_id is not None and (await state.get_data()).get("profile_selection_id") != selection_id:
+            return
+        await message.answer("Не удалось открыть книги. Попробуйте ещё раз.", reply_markup=kb_start())
         return
-    if not page["books"]:
-        await message.answer("Готовых оплаченных книг здесь пока нет.")
+    if selection_id is not None and (await state.get_data()).get("profile_selection_id") != selection_id:
+        return
+    if not page["books"] and before is None and mode == "new_story":
+        await _begin_new_hero(message, state)
         return
     rows = []
+    if mode == "new_story":
+        rows.append([InlineKeyboardButton(text="Заполнить новую анкету", callback_data="new_child")])
+    action = {"books": "book", "new_story": "new_from", "pick_continue": "continue"}[mode]
     for book in page["books"]:
-        title = (book["title"] or "Сказка").strip()[:54]
+        if mode == "pick_continue" and book.get("can_continue") is False:
+            continue
+        title = (book["title"] or "Сказка").strip()[:55]
+        child = book.get("child_name")
+        label = f"{child} · " if child else ""
         rows.append([InlineKeyboardButton(
-            text=f"{book['episode_number']}. {title}", callback_data=f"book:{book['story_id']}",
+            text=f"{label}{title} · ч. {book['episode_number']} · №{book['story_id']}",
+            callback_data=f"{action}:{book['story_id']}",
         )])
     if page["next_before_story_id"] is not None:
         rows.append([InlineKeyboardButton(
-            text="Ранее", callback_data=f"books:{page['next_before_story_id']}",
+            text="Предыдущие книги", callback_data=f"{mode}:{page['next_before_story_id']}",
         )])
-    await message.answer("Выберите книгу, чтобы получить PDF.", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    if not rows:
+        await message.answer("Здесь пока нет книг для продолжения." if mode == "pick_continue"
+                             else "Готовых оплаченных книг здесь пока нет.", reply_markup=kb_start())
+        return
+    prompt = {"books": "Выберите книгу, чтобы получить PDF.",
+              "new_story": "Для кого новая сказка? Выберите знакомую анкету по книге или заполните новую.",
+              "pick_continue": "Какую книгу продолжить? Новая глава начнётся там, где закончилась выбранная история."}
+    await message.answer(prompt[mode], reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+async def _use_book_profile(message: Message, reader_id: int, state: FSMContext, mode: str, story_id: int, *, selection_id: str | None = None, source: dict | None = None):
+    if selection_id is None:
+        selection_id = uuid.uuid4().hex
+        source = _pending_source(await state.get_data())
+        await state.update_data(profile_selection_id=selection_id)
+    elif (await state.get_data()).get("profile_selection_id") != selection_id:
+        return
+    try:
+        book = await _checkout_request(f"library/{story_id}/profile", {"external_user_id": str(reader_id)})
+        if (not isinstance(book, dict) or book.get("story_id") != story_id
+                or type(book.get("child_id")) is not int or book["child_id"] <= 0
+                or not isinstance(book.get("child_name"), str) or not book["child_name"].strip()):
+            raise ValueError("Incomplete book profile")
+    except (httpx.HTTPError, RuntimeError, ValueError):
+        if (await state.get_data()).get("profile_selection_id") != selection_id:
+            return
+        # An unsuccessful selection ends the old form, not the durable invoice.
+        await state.clear()
+        if source:
+            await state.update_data(**source)
+        await message.answer("Не удалось открыть анкету этой книги. Выберите её заново через /books.")
+        return
+    if (await state.get_data()).get("profile_selection_id") != selection_id:
+        return
+    if mode == "continue" and book.get("can_continue") is False:
+        await state.clear()
+        if source:
+            await state.update_data(**source)
+        await message.answer("Текст этой книги для продолжения недоступен. Можно заказать новую сказку с той же анкетой.",
+                             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                                 InlineKeyboardButton(text="Начать новую сказку", callback_data=f"new_from:{story_id}")]]))
+        return
+    form = {key: book[key] for key in PROFILE_FIELDS if key in book}
+    missing = []
+    for field, label, suggested in (("purpose", "цель", "bedtime"),
+                                    ("image_style", "стиль иллюстраций", "watercolor")):
+        if not form.get(field):
+            missing.append(label)
+            form[field] = suggested
+    form_key = uuid.uuid4().hex
+    title = str(book.get("title") or f"Книга №{story_id}")[:180]
+    form.update(story_mode=mode, selected_story_id=story_id, selected_title=title,
+                form_nonce=form_key, invoice_request_id=form_key)
+    if mode == "continue":
+        form["source_story_id"] = story_id
+        heading = f"Продолжим книгу «{title}» с её финала."
+        edit_label = "Изменить цель, жанр и иллюстрации"
+    else:
+        # An old request can name a particular event from the previous book.
+        # A fresh storyline reuses the child's preferences, never that event.
+        form.pop("parent_note", None)
+        heading = f"Начнём новую самостоятельную сказку. Возьмём анкету из книги «{title}»."
+        edit_label = "Изменить параметры сказки"
+    form.update(source)
+    await state.set_data(form)
+    await state.set_state(Form.profile_options)
+    archive_note = (f"\nПредлагаем заново выбрать {' и '.join(missing)}. "
+                    "В прежней анкете этих сведений нет.") if missing else ""
+    summary = (f"{heading}{archive_note}\n\nРебёнок — {form['child_name']}.\n"
+               f"Цель — {PURPOSE_LABELS.get(form.get('purpose'), 'на выбор автора')}.\n"
+               f"Жанр — {GENRE_LABELS.get(form.get('style'), 'на выбор автора')}.\n"
+               f"Иллюстрации — {IMAGE_LABELS.get(form.get('image_style'), 'на выбор автора')}.")
+    await message.answer(summary, reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Подтвердить параметры" if missing else "Сохранить параметры",
+                              callback_data=f"keep:{mode}:{story_id}:{form_key}")],
+        [InlineKeyboardButton(text=edit_label, callback_data=f"edit:{mode}:{story_id}:{form_key}")],
+        [InlineKeyboardButton(text="Выбрать другую книгу" if mode == "continue" else "Выбрать другого ребёнка",
+                              callback_data="pick_continue" if mode == "continue" else "new_story")],
+    ]))
 
 
 @dp.message(Command("books"))
-async def cmd_books(message: Message):
+async def cmd_books(message: Message, state: FSMContext | None = None):
     if message.from_user is None or message.chat.type != "private" or message.chat.id != message.from_user.id:
         await message.answer("Откройте /books в личном чате с ботом.")
         return
-    await _show_books(message, message.from_user.id)
+    selection_id = uuid.uuid4().hex if state is not None else None
+    if state is not None:
+        await state.update_data(profile_selection_id=selection_id)
+    await _show_books(message, message.from_user.id, state=state, selection_id=selection_id)
 
 
-@dp.callback_query(F.data == "books")
-@dp.callback_query(F.data.regexp(r"^(?:book|books):[1-9][0-9]{0,9}$"))
-async def select_book(call: CallbackQuery):
+@dp.callback_query(F.data.in_({"books", "new_story", "pick_continue", "new_child"}))
+@dp.callback_query(F.data.regexp(r"^(?:book|books|new_story|pick_continue|new_from|continue):[1-9][0-9]{0,9}$"))
+async def select_book(call: CallbackQuery, state: FSMContext | None = None):
     message = call.message
     if not isinstance(message, Message) or message.chat.type != "private" or message.chat.id != call.from_user.id:
         await call.answer("Книги доступны в личном чате с ботом.", show_alert=True)
@@ -444,12 +703,26 @@ async def select_book(call: CallbackQuery):
     if number is not None and number > 2147483647:
         await call.answer("Книга недоступна.", show_alert=True)
         return
+    selection_id = uuid.uuid4().hex if state is not None else None
+    source = _pending_source(await state.get_data()) if state is not None else {}
+    if state is not None:
+        await state.update_data(profile_selection_id=selection_id)
     try:
         await call.answer()
     except TelegramAPIError:
         pass  # An expired button acknowledgement need not interrupt retrieval.
-    if action == "books":
-        await _show_books(message, call.from_user.id, number)
+    if selection_id is not None and (await state.get_data()).get("profile_selection_id") != selection_id:
+        return
+    if action == "new_child":
+        await _begin_new_hero(message, state)
+        return
+    if action in {"books", "new_story", "pick_continue"}:
+        await _show_books(message, call.from_user.id, number, mode=action, state=state, selection_id=selection_id)
+        return
+    if action in {"continue", "new_from"}:
+        await _use_book_profile(message, call.from_user.id, state,
+                                "continue" if action == "continue" else "new", number,
+                                selection_id=selection_id, source=source)
         return
     try:
         book = await _checkout_request(f"library/{number}", {"external_user_id": str(call.from_user.id)})
@@ -464,56 +737,185 @@ async def select_book(call: CallbackQuery):
         return
     digest = book.get("pdf_sha256")
     if (not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None
-            or not await _send_pdf(message, book["pdf_url"], book["episode_number"], expected_sha256=digest)):
+            or not await _send_pdf(message, book["pdf_url"], book["episode_number"],
+                                   expected_sha256=digest, choices_for_story=number)):
         await message.answer("Не удалось доставить PDF. Книгу можно снова выбрать через /books.")
 
 
 @dp.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
+    if message.from_user is None or message.chat.type != "private" or message.chat.id != message.from_user.id:
+        return
     await state.clear()
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) == 2 and parts[1] in CLIP_SOURCE_CODES:
+        await state.update_data(source_code=parts[1])
     await _answer_step(
         message, 'welcome',
-        "👋 Привет! Я создаю персональные сказки для детей.\n\n"
-        "✨ Каждая сказка — уникальная история, где главный герой — твой ребёнок!\n"
-        "📚 Вдохновлено лучшими авторами: Астрид Линдгрен, Роальд Даль, Туве Янссон.\n\n"
-        "Нажми кнопку, чтобы начать:",
+        "Здесь можно заказать сказку, в которой ваш ребёнок станет главным героем. "
+        "Если у вас уже есть книга, выберите, с какой истории продолжить.",
         reply_markup=kb_start(),
     )
 
 
 @dp.callback_query(F.data == "start_story")
 async def cb_start_story(call: CallbackQuery, state: FSMContext):
+    # Older Telegram messages used this one callback for both actions.
+    if (not isinstance(call.message, Message) or call.message.chat.type != "private"
+            or call.message.chat.id != call.from_user.id):
+        return
+    source = _pending_source(await state.get_data())
     await state.clear()
-    await call.message.edit_reply_markup(reply_markup=None)
-    await _answer_step(call.message, 'ask_name', "📝 Как зовут ребёнка?")
-    await state.set_state(Form.name)
+    if source:
+        await state.update_data(**source)
+    await call.message.answer("Хотите продолжить знакомую историю или начать новую?", reply_markup=kb_start())
     await call.answer()
 
 
-@dp.message(F.text.lower().contains("сказка"))
+@dp.message(StateFilter(None), F.text.lower().contains("сказка"))
 async def text_skazka(message: Message, state: FSMContext):
-    await state.clear()
-    await _answer_step(message, 'ask_name', "📝 Как зовут ребёнка?")
-    await state.set_state(Form.name)
+    await message.answer("Какую сказку вы хотите заказать?", reply_markup=kb_start())
 
 
 # ---------------------------------------------------------------------------
 # Шаг 1: Имя
 # ---------------------------------------------------------------------------
 
+async def _text_step_current(state: FSMContext, expected_step: "State") -> bool:
+    data = await state.get_data()
+    key = data.get("form_nonce")
+    return (await state.get_state() == expected_step.state
+            and isinstance(key, str) and re.fullmatch(r"[0-9a-f]{32}", key) is not None
+            and data.get("profile_selection_id") is None)
+
+
+class TextQuestionReceiptError(RuntimeError):
+    """The transport did not return a usable question identity."""
+
+
+async def _send_text_question(target: Message, state: FSMContext, step: "State",
+                              step_id: str | None, text: str, **kwargs):
+    if not await _text_step_current(state, step):
+        return
+    before = await state.get_data()
+    previous = before.get("text_question")
+    if (isinstance(previous, dict) and previous.get("nonce") == before.get("form_nonce")
+            and previous.get("step") == step.state and previous.get("chat_id") == target.chat.id
+            and previous.get("message_id") is None):
+        # The same question already has an in-flight send. Keep its ownership.
+        return
+    marker = {"nonce": before["form_nonce"], "step": step.state,
+              "chat_id": target.chat.id, "attempt": uuid.uuid4().hex,
+              "message_id": None}
+    await state.update_data(text_question=marker)
+    # ForceReply keeps the normal typing UI for text-only/custom questions.
+    # Hybrid questions retain their inline choices, with explicit reply guidance.
+    if kwargs.get("reply_markup") is None:
+        kwargs["reply_markup"] = ForceReply(force_reply=True)
+    else:
+        text += "\n\nЧтобы написать свой вариант, ответьте на это сообщение."
+    try:
+        sent = (await _answer_step(target, step_id, text, **kwargs) if step_id is not None
+                else await target.answer(text, **kwargs))
+    except (TelegramAPIError, asyncio.CancelledError):
+        current = await state.get_data()
+        if (await _text_step_current(state, step) and current.get("text_question") == marker):
+            if "text_question" in before:
+                current["text_question"] = before["text_question"]
+            else:
+                current.pop("text_question", None)
+            await state.set_data(current)
+        raise
+    current = await state.get_data()
+    if await _text_step_current(state, step) and current.get("text_question") == marker:
+        receipt_chat = getattr(getattr(sent, "chat", None), "id", None)
+        receipt_id = getattr(sent, "message_id", None)
+        if receipt_chat == marker["chat_id"] and type(receipt_id) is int and receipt_id > 0:
+            await state.update_data(text_question={**marker, "message_id": receipt_id})
+        else:
+            if "text_question" in before:
+                current["text_question"] = before["text_question"]
+            else:
+                current.pop("text_question", None)
+            await state.set_data(current)
+            # Returning normally would commit a transition to a question that
+            # cannot be answered. Let the caller's guarded rollback run.
+            raise TextQuestionReceiptError("Text question has no usable message identity")
+    return sent
+
+
+async def _text_answer_current(message: Message, state: FSMContext, step: "State") -> bool:
+    if not await _text_step_current(state, step):
+        return False
+    data = await state.get_data()
+    prompt = data.get("text_question")
+    if (not isinstance(prompt, dict) or prompt.get("nonce") != data.get("form_nonce")
+            or prompt.get("step") != step.state or prompt.get("chat_id") != message.chat.id
+            or type(prompt.get("message_id")) is not int
+            or prompt["message_id"] <= 0):
+        return False
+    reply = message.reply_to_message
+    # IDs identify messages; the Bot API does not promise chronological ordering.
+    # An unbound answer cannot establish which of two identical questions it answers.
+    if reply is not None and reply.chat.id == message.chat.id and reply.message_id == prompt["message_id"]:
+        return True
+    await message.answer("Ответьте на последний вопрос бота через «Ответить» или воспользуйтесь кнопками.")
+    return False
+
+
+async def _rollback_owned_text_transition(state: FSMContext, expected_step: "State",
+                                          next_step: "State", before: dict, advanced: dict,
+                                          changes: dict):
+    current = await state.get_data()
+    if (await state.get_state() != next_step.state
+            or current.get("form_nonce") != before.get("form_nonce")
+            or current.get("profile_selection_id") is not None
+            or current.get("text_question") != advanced.get("text_question")):
+        return
+    # Do not revert a newer write to a field this transition owns.
+    if any(key not in current or current[key] != advanced[key] for key in changes):
+        return
+    # An unrelated field is not ownership evidence. Retain its current value.
+    for key in changes:
+        if key in before:
+            current[key] = before[key]
+        else:
+            current.pop(key, None)
+    await state.set_data(current)
+    await state.set_state(expected_step)
+
+
+async def _advance_text_step(message: Message, state: FSMContext, expected_step: "State",
+                             next_step: "State", step_id: str, text: str, keyboard, **changes):
+    if not await _text_step_current(state, expected_step):
+        return
+    before = await state.get_data()
+    advanced = await state.update_data(**changes)
+    await state.set_state(next_step)
+    try:
+        markup = await _question_keyboard(state, keyboard)
+        if next_step in (Form.color, Form.hobby, Form.place):
+            await _send_text_question(message, state, next_step, step_id, text, reply_markup=markup)
+        else:
+            await _answer_step(message, step_id, text, reply_markup=markup)
+    except (TelegramAPIError, asyncio.CancelledError, TextQuestionReceiptError):
+        await _rollback_owned_text_transition(state, expected_step, next_step, before, advanced, changes)
+        raise
+
+
 @dp.message(Form.name)
 async def form_name(message: Message, state: FSMContext):
+    if not await _text_answer_current(message, state, Form.name):
+        return
     name = (message.text or "").strip()
     if not name or len(name) > 50:
-        await message.answer("Пожалуйста, напиши имя ребёнка (до 50 символов).")
+        await message.answer("Пожалуйста, напишите имя ребёнка (до 50 символов).")
         return
-    await state.update_data(child_name=name)
-    await _answer_step(
-        message, 'ask_age',
+    await _advance_text_step(
+        message, state, Form.name, Form.age, 'ask_age',
         f"Замечательно, {name}! 🌟\n\nСколько лет ребёнку?",
-        reply_markup=kb_age(),
+        kb_age(), child_name=name, story_mode="new",
     )
-    await state.set_state(Form.age)
 
 
 # ---------------------------------------------------------------------------
@@ -522,15 +924,17 @@ async def form_name(message: Message, state: FSMContext):
 
 @dp.callback_query(Form.age, F.data.startswith("age:"))
 async def cb_age(call: CallbackQuery, state: FSMContext):
-    age = int(call.data.split(":")[1])
+    age_value = await _question_button(call, state, kb_age(), Form.age)
+    if age_value is None:
+        return
+    age = int(age_value)
     await state.update_data(age=age)
-    await call.message.edit_reply_markup(reply_markup=None)
+    await state.set_state(Form.gender)
     await _answer_step(
         call.message, 'ask_gender',
         f"Отлично, {age_word(age)} — запомнил! 👶\n\nМальчик или девочка?",
-        reply_markup=kb_gender(),
+        reply_markup=await _question_keyboard(state, kb_gender()),
     )
-    await state.set_state(Form.gender)
     await call.answer()
 
 
@@ -540,18 +944,19 @@ async def cb_age(call: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(Form.gender, F.data.startswith("gender:"))
 async def cb_gender(call: CallbackQuery, state: FSMContext):
-    gender = call.data.split(":")[1]
+    gender = await _question_button(call, state, kb_gender(), Form.gender)
+    if gender is None:
+        return
     gender_labels = {"male": "Мальчик 👦", "female": "Девочка 👧"}
     await state.update_data(gender=gender)
-    await call.message.edit_reply_markup(reply_markup=None)
+    await state.set_state(Form.purpose)
     await _answer_step(
         call.message, 'ask_purpose',
         f"{gender_labels.get(gender, gender)} — понял!\n\n"
         "✨ Какую роль сыграет эта сказка для вашего ребёнка?\n\n"
-        "Выбери то, что сейчас важнее всего:",
-        reply_markup=kb_purpose(),
+        "Выберите то, что сейчас важнее всего:",
+        reply_markup=await _question_keyboard(state, kb_purpose()),
     )
-    await state.set_state(Form.purpose)
     await call.answer()
 
 
@@ -561,23 +966,16 @@ async def cb_gender(call: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(Form.purpose, F.data.startswith("purpose:"))
 async def cb_purpose(call: CallbackQuery, state: FSMContext):
-    purpose = call.data.split(":")[1]
-    purpose_labels = {
-        'brave':      'Стать смелее 🦁',
-        'fear':       'Справиться со страхом 😨',
-        'creativity': 'Открыть творца в себе 🎨',
-        'friendship': 'Научиться дружить 🤝',
-        'confidence': 'Поверить в себя ⭐',
-        'bedtime':    'Сказка на ночь 🌙',
-    }
+    purpose = await _question_button(call, state, kb_purpose(), Form.purpose)
+    if purpose is None:
+        return
     await state.update_data(purpose=purpose)
-    await call.message.edit_reply_markup(reply_markup=None)
+    await state.set_state(Form.style)
     await _answer_step(
         call.message, 'ask_style',
-        f"{purpose_labels.get(purpose, purpose)} — учту!\n\nКакой стиль сказки выбираем? 📖",
-        reply_markup=kb_style(),
+        f"Цель — {PURPOSE_LABELS.get(purpose, purpose)}.\n\nКакой жанр сказки выбираем?",
+        reply_markup=await _question_keyboard(state, kb_style()),
     )
-    await state.set_state(Form.style)
     await call.answer()
 
 
@@ -587,21 +985,22 @@ async def cb_purpose(call: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(Form.style, F.data.startswith("style:"))
 async def cb_style(call: CallbackQuery, state: FSMContext):
-    style = call.data.split(":")[1]
+    style = await _question_button(call, state, kb_style(), Form.style)
+    if style is None:
+        return
     await state.update_data(style=style)
-    await call.message.edit_reply_markup(reply_markup=None)
+    await state.set_state(Form.img_style)
     await _answer_step(
         call.message, 'ask_img_style',
-        "🖼 Выбери стиль иллюстраций:\n\n"
+        "🖼 Выберите стиль иллюстраций:\n\n"
         "• 🎨 Акварель — нежная ручная акварель\n"
         "• 🌸 Студия Гибли — аниме, «Мой сосед Тоторо»\n"
         "• 🎭 Советская анимация — тёплая классика советских мультфильмов\n"
         "• 🎬 Pixar — объёмный 3D-мультфильм\n"
         "• 🖍 Мультик — яркий плоский мультяшный стиль\n"
         "• 📖 Книжная — классическая книжная иллюстрация",
-        reply_markup=kb_img_style(),
+        reply_markup=await _question_keyboard(state, kb_img_style()),
     )
-    await state.set_state(Form.img_style)
     await call.answer()
 
 
@@ -611,7 +1010,12 @@ async def cb_style(call: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(Form.img_style, F.data.startswith("img_style:"))
 async def cb_img_style(call: CallbackQuery, state: FSMContext):
-    img_style = call.data.split(":")[1]
+    before = await state.get_data()
+    is_continuation = before.get("story_mode") == "continue"
+    img_style = await _question_button(call, state, kb_img_style(), Form.img_style,
+                                       remove_markup=is_continuation)
+    if img_style is None:
+        return
     style_names = {
         'watercolor': 'Акварель 🎨',
         'ghibli':     'Студия Гибли 🌸',
@@ -620,20 +1024,37 @@ async def cb_img_style(call: CallbackQuery, state: FSMContext):
         'cartoon':    'Мультик 🖍',
         'storybook':  'Книжная 📖',
     }
-    await state.update_data(image_style=img_style)
-    await call.message.edit_reply_markup(reply_markup=None)
+    before = await state.get_data()
+    advanced = await state.update_data(image_style=img_style)
 
     data = await state.get_data()
+    if data.get("story_mode") == "continue":
+        await _ask_photo(call.message, state)
+        await call.answer()
+        return
     name = data.get("child_name", "Герой")
 
-    await _answer_step(
-        call.message, 'ask_animal',
-        f"{style_names.get(img_style, img_style)} — отличный выбор! 🌟\n\n"
-        f"🐾 Какое любимое животное у {_genitive(name)}?\n\n"
-        "Напиши любое — оно станет волшебным другом в сказке!\n"
-        "(например: кот, дракон, единорог, лиса, черепаха...)",
-    )
     await state.set_state(Form.animal)
+    try:
+        await _send_text_question(
+            call.message, state, Form.animal, 'ask_animal',
+            f"{style_names.get(img_style, img_style)} — отличный выбор! 🌟\n\n"
+            f"🐾 Какое любимое животное у {_genitive(name)}?\n\n"
+            "Напишите название — это животное станет волшебным другом в сказке!\n"
+            "(например: кот, дракон, единорог, лиса, черепаха...)",
+        )
+    except (TelegramAPIError, asyncio.CancelledError, TextQuestionReceiptError):
+        await _rollback_owned_text_transition(state, Form.img_style, Form.animal, before, advanced,
+                                              {"image_style": img_style})
+        raise
+    # The prompt is now bound. Old choices are already rejected by the FSM.
+    # Optional UI cleanup must not undo the committed question.
+    current = await state.get_data()
+    if current.get("form_nonce") == before.get("form_nonce"):
+        try:
+            await call.message.edit_reply_markup(reply_markup=None)
+        except TelegramAPIError:
+            pass
     await call.answer()
 
 
@@ -643,39 +1064,86 @@ async def cb_img_style(call: CallbackQuery, state: FSMContext):
 
 @dp.message(Form.animal)
 async def form_animal(message: Message, state: FSMContext):
+    if not await _text_answer_current(message, state, Form.animal):
+        return
     animal = (message.text or "").strip().lower()
     if not animal or len(animal) > 50:
-        await message.answer("Напиши название любимого животного 🐾")
+        await message.answer("Напишите название любимого животного 🐾")
         return
-    await state.update_data(favorite_animal=animal)
-    await _answer_step(
-        message, 'ask_color',
+    await _advance_text_step(
+        message, state, Form.animal, Form.color, 'ask_color',
         f"Отличный выбор — {animal}! 🌟\n\nКакой любимый цвет?",
-        reply_markup=kb_color(),
+        kb_color(), favorite_animal=animal,
     )
-    await state.set_state(Form.color)
 
 
 # ---------------------------------------------------------------------------
 # Шаг 8: Любимый цвет
 # ---------------------------------------------------------------------------
 
+async def _advance_to_photo(message: Message, state: FSMContext, expected_step: "State", **changes):
+    if not await _text_step_current(state, expected_step):
+        return
+    before = await state.get_data()
+    advanced = await state.update_data(**changes)
+    try:
+        await _ask_photo(message, state)
+    except (TelegramAPIError, asyncio.CancelledError):
+        await _rollback_owned_text_transition(state, expected_step, Form.photo_choice, before, advanced, changes)
+        raise
+
+
+async def _save_preference(message: Message, state: FSMContext, field: str, value: str):
+    limit = 50 if field == "favorite_color" else 120
+    if not value or len(value) > limit:
+        await message.answer(f"Напишите свой вариант одним сообщением, до {limit} знаков.")
+        return
+    if field == "favorite_color":
+        await _advance_text_step(message, state, Form.color, Form.hobby, "ask_hobby",
+                                 "Чем ребёнок больше всего любит заниматься?", kb_hobby(),
+                                 favorite_color=value)
+    elif field == "hobby":
+        await _advance_text_step(message, state, Form.hobby, Form.place, "ask_place",
+                                 "Где ребёнку хотелось бы оказаться в сказке?", kb_place(),
+                                 hobby=value)
+    elif field == "favorite_place":
+        await _advance_to_photo(message, state, Form.place, favorite_place=value)
+
+
+@dp.callback_query(Form.color, F.data.regexp(r"^custom:color(?::[0-9a-f]{32})?$"))
+@dp.callback_query(Form.hobby, F.data.regexp(r"^custom:hobby(?::[0-9a-f]{32})?$"))
+@dp.callback_query(Form.place, F.data.regexp(r"^custom:place(?::[0-9a-f]{32})?$"))
+async def custom_preference(call: CallbackQuery, state: FSMContext):
+    parts = call.data.split(":", 2)
+    keyboard = {"color": kb_color, "hobby": kb_hobby, "place": kb_place}.get(parts[1] if len(parts) > 1 else "")
+    if keyboard is None or await _question_button(call, state, keyboard(), getattr(Form, parts[1]), remove_markup=False) is None:
+        return
+    prompts = {"custom:color": "Какой цвет любит ребёнок?", "custom:hobby": "Чем любит заниматься ребёнок?",
+               "custom:place": "В каком месте будет происходить сказка?"}
+    await _send_text_question(call.message, state, getattr(Form, parts[1]), None,
+                              prompts[f"custom:{parts[1]}"] + " Напишите свой вариант одним сообщением.")
+    await call.answer()
+
+
+@dp.message(Form.color)
+@dp.message(Form.hobby)
+@dp.message(Form.place)
+async def written_preference(message: Message, state: FSMContext):
+    step = {Form.color.state: Form.color, Form.hobby.state: Form.hobby,
+            Form.place.state: Form.place}.get(await state.get_state())
+    if step is None or not await _text_answer_current(message, state, step):
+        return
+    field = {Form.color.state: "favorite_color", Form.hobby.state: "hobby",
+             Form.place.state: "favorite_place"}[step.state]
+    await _save_preference(message, state, field, (message.text or "").strip())
+
+
 @dp.callback_query(Form.color, F.data.startswith("color:"))
 async def cb_color(call: CallbackQuery, state: FSMContext):
-    color = call.data.split(":", 1)[1]
-    await state.update_data(favorite_color=color)
-    await call.message.edit_reply_markup(reply_markup=None)
-
-    data = await state.get_data()
-    name = data.get("child_name", "Герой")
-
-    await _answer_step(
-        call.message, 'ask_hobby',
-        f"{color.capitalize()} — красивый выбор! 🎨\n\n"
-        f"Чем {name} любит заниматься больше всего?",
-        reply_markup=kb_hobby(),
-    )
-    await state.set_state(Form.hobby)
+    value = await _question_button(call, state, kb_color(), Form.color)
+    if value is None:
+        return
+    await _save_preference(call.message, state, "favorite_color", value)
     await call.answer()
 
 
@@ -685,16 +1153,10 @@ async def cb_color(call: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(Form.hobby, F.data.startswith("hobby:"))
 async def cb_hobby(call: CallbackQuery, state: FSMContext):
-    hobby = call.data.split(":", 1)[1]
-    await state.update_data(hobby=hobby)
-    await call.message.edit_reply_markup(reply_markup=None)
-    await _answer_step(
-        call.message, 'ask_place',
-        "Супер! Это станет особой способностью героя 💪\n\n"
-        "Где любимое место для приключений?",
-        reply_markup=kb_place(),
-    )
-    await state.set_state(Form.place)
+    value = await _question_button(call, state, kb_hobby(), Form.hobby)
+    if value is None:
+        return
+    await _save_preference(call.message, state, "hobby", value)
     await call.answer()
 
 
@@ -704,45 +1166,119 @@ async def cb_hobby(call: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(Form.place, F.data.startswith("place:"))
 async def cb_place(call: CallbackQuery, state: FSMContext):
-    place = call.data.split(":", 1)[1]
-    await state.update_data(favorite_place=place)
-    await call.message.edit_reply_markup(reply_markup=None)
-
-    data = await state.get_data()
-    name = data.get("child_name", "Герой")
-
-    await _answer_step(
-        call.message, 'ask_photo',
-        f"Отлично, там и развернётся главное событие! 🗺\n\n"
-        f"📷 Хочешь добавить фото {_genitive(name)}?\n"
-        "Тогда иллюстрации будут генерироваться с его/её внешностью как референсом.",
-        reply_markup=kb_photo_choice(),
-    )
-    await state.set_state(Form.photo_choice)
+    value = await _question_button(call, state, kb_place(), Form.place)
+    if value is None:
+        return
+    await _save_preference(call.message, state, "favorite_place", value)
     await call.answer()
 
+
+async def _ask_photo(message: Message, state: FSMContext):
+    data = await state.get_data()
+    note = data.get("parent_note")
+    note_text = (f"Сохранённое пожелание: {note[:200]}{'…' if len(note) > 200 else ''}"
+                 if note else "По желанию можно добавить, что учесть в этой сказке.")
+    await state.set_state(Form.photo_choice)
+    await _answer_step(message, "ask_photo",
+                       f"{note_text}\n\nИспользовать фото ребёнка для иллюстраций этой книги?\n"
+                       f"Без фото — {STORY_PRICE_XTR} звёзд, с фото — {STORY_WITH_PHOTO_PRICE_XTR}.",
+                       reply_markup=kb_photo_choice(data.get("form_nonce")))
+
+
+@dp.callback_query(Form.profile_options, F.data.regexp(r"^(?:keep|edit):(?:continue|new):[1-9][0-9]{0,9}(?::[0-9a-f]{32})?$"))
+async def profile_options(call: CallbackQuery, state: FSMContext):
+    choice, mode, story, *nonce = call.data.split(":")
+    data = await state.get_data()
+    if (data.get("profile_selection_id") is not None or not nonce
+            or data.get("form_nonce") != nonce[0]
+            or data.get("story_mode") != mode or data.get("selected_story_id") != int(story)):
+        await call.answer("Эта кнопка относится к другой анкете. Выберите книгу заново через /books.", show_alert=True)
+        return
+    if choice == "keep":
+        await _ask_photo(call.message, state)
+    else:
+        await state.set_state(Form.purpose)
+        await _answer_step(call.message, "ask_purpose", "Что вы хотите передать ребёнку этой сказкой?",
+                           reply_markup=await _question_keyboard(state, kb_purpose()))
+    await call.answer()
+
+
+async def _current_form_button(call: CallbackQuery, state: FSMContext) -> bool:
+    parts = call.data.split(":", 2)
+    posted_key = parts[2] if len(parts) == 3 else None
+    if (await state.get_data()).get("form_nonce") != posted_key:
+        await call.answer("Эта кнопка относится к другой анкете.", show_alert=True)
+        return False
+    return True
+
+
+@dp.callback_query(Form.photo_choice, F.data.regexp(r"^note:write(?::[0-9a-f]{32})?$"))
+async def ask_parent_note(call: CallbackQuery, state: FSMContext):
+    if not await _current_form_button(call, state):
+        return
+    if not await _text_step_current(state, Form.photo_choice):
+        return
+    before = await state.get_data()
+    suffix = call.data.removeprefix("note:write")
+    await state.set_state(Form.parent_note)
+    try:
+        await _send_text_question(call.message, state, Form.parent_note, None,
+                                  "Что важно учесть в этой книге? Напишите пожелание одним сообщением.",
+                                  reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                                      InlineKeyboardButton(text="Без пожелания", callback_data=f"note:clear{suffix}")]]))
+    except (TelegramAPIError, asyncio.CancelledError, TextQuestionReceiptError):
+        await _rollback_owned_text_transition(state, Form.photo_choice, Form.parent_note, before, before, {})
+        raise
+    await call.answer()
+
+
+@dp.callback_query(Form.parent_note, F.data.regexp(r"^note:clear(?::[0-9a-f]{32})?$"))
+async def clear_parent_note(call: CallbackQuery, state: FSMContext):
+    if not await _current_form_button(call, state):
+        return
+    await state.update_data(parent_note=None)
+    await _ask_photo(call.message, state)
+    await call.answer()
+
+
+@dp.message(Form.parent_note)
+async def form_parent_note(message: Message, state: FSMContext):
+    if not await _text_answer_current(message, state, Form.parent_note):
+        return
+    note = (message.text or "").strip()
+    if not note or len(note) > 4000:
+        await message.answer("Напишите пожелание текстом, до 4000 знаков, или нажмите «Без пожелания».")
+        return
+    await _advance_to_photo(message, state, Form.parent_note, parent_note=note)
 
 # ---------------------------------------------------------------------------
 # Шаг 11: Выбор — добавить фото или нет
 # ---------------------------------------------------------------------------
 
-@dp.callback_query(Form.photo_choice, F.data.startswith("photo:"))
+@dp.callback_query(Form.photo_choice, F.data.regexp(r"^photo:(?:yes|no)(?::[0-9a-f]{32})?$"))
+@dp.callback_query(Form.photo_upload, F.data.regexp(r"^photo:no(?::[0-9a-f]{32})?$"))
 async def cb_photo_choice(call: CallbackQuery, state: FSMContext):
+    if not await _current_form_button(call, state):
+        return
+    expected_form = _form_identity(await state.get_data())
     choice = call.data.split(":")[1]
     await call.message.edit_reply_markup(reply_markup=None)
+    if _form_identity(await state.get_data()) != expected_form:
+        return
     if choice == "yes":
-        await call.message.answer(
-            "📸 Пришли фото ребёнка (одно фото, лицо хорошо видно).\n"
-            "Отправляя фото, вы разрешаете использовать его для иллюстраций этой книги. "
-            "Для восстановления заказа сохраняется ссылка на файл в Telegram. "
-            "Чтобы продолжить без фото, начните анкету заново командой /start."
-        )
         await state.set_state(Form.photo_upload)
+        await call.message.answer(
+            "Пришлите одно фото, на котором хорошо видно лицо ребёнка.\n"
+            "Отправляя фото, вы разрешаете использовать его для иллюстраций этой книги. "
+            "Для восстановления заказа сохраняется ссылка на файл в Telegram.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="Продолжить без фото", callback_data=call.data.replace("photo:yes", "photo:no", 1))]]),
+        )
     else:
         await state.update_data(photo_base64=None, photo_file_id=None,
                                 photo_enabled=False, photo_consent=False)
         await call.message.answer("Анкета готова. Перейдём к оплате сказки.")
-        await _request_payment(call.message, state)
+        await _request_payment(call.message, state, expected_form=expected_form)
     await call.answer()
 
 
@@ -752,18 +1288,19 @@ async def cb_photo_choice(call: CallbackQuery, state: FSMContext):
 
 @dp.message(Form.photo_upload, F.photo)
 async def form_photo(message: Message, state: FSMContext):
+    expected_form = _form_identity(await state.get_data())
     photo = message.photo[-1]
     # Persist only the Telegram reference with the invoice, never image bytes.
     # Download after the paid receipt is durable, so a bot restart is recoverable.
     await state.update_data(photo_base64=None, photo_file_id=photo.file_id,
                             photo_enabled=True, photo_consent=True)
     await message.answer("Фото получено. Перейдём к оплате сказки.")
-    await _request_payment(message, state)
+    await _request_payment(message, state, expected_form=expected_form)
 
 
 @dp.message(Form.photo_upload)
 async def form_photo_wrong(message: Message, state: FSMContext):
-    await message.answer("Пришли фото (не файл, а именно фото), или нажми /start чтобы начать заново.")
+    await message.answer("Пришлите изображение как фото или нажмите «Продолжить без фото» в предыдущем сообщении.")
 
 
 # ---------------------------------------------------------------------------
@@ -813,9 +1350,11 @@ async def _download_private_media(locator: str, kind: str) -> tuple[str, bytes]:
     return filename, content
 
 
-async def _send_image(message: Message, img_url: str, caption: str = '') -> bool:
+async def _send_image(message: Message, img_url: str, caption: str = '', *, allowed=None) -> bool:
     try:
         filename, content = await _download_private_media(img_url, "images")
+        if allowed is not None and not allowed():
+            return False
         await message.answer_photo(
             photo=BufferedInputFile(content, filename=filename),
             caption=caption,
@@ -828,10 +1367,32 @@ async def _send_image(message: Message, img_url: str, caption: str = '') -> bool
 async def _send_pdf(message: Message, pdf_url: str, episode: int, *,
                     expected_sha256: str | None = None,
                     automatic_order: tuple[int, int, str] | None = None,
-                    recovered: bool = False) -> bool:
+                    recovered: bool = False, choices_for_story: int | None = None) -> bool:
     """Manual retrieval is repeatable; an automatic paid send is at most once."""
     try:
+        inbox = dp.refund_inbox
+        guard_recipient = None
+        ticket = None
+        if inbox is not None:
+            if message.chat.type != "private":
+                return False
+            guard_recipient = str(message.chat.id)
+            ticket = inbox.delivery_ticket(guard_recipient)
+            if ticket is None:
+                return False
+
+        def refund_allows_delivery():
+            # Direct synthetic dispatcher tests do not start polling. In the
+            # running bot the durable inbox is mandatory, including shutdown.
+            if dp.refund_inbox is not inbox:
+                return False
+            if inbox is None:
+                return not dp.refund_inbox_required
+            return inbox.delivery_allowed(guard_recipient, ticket=ticket)
+
         if recovered and automatic_order is None:
+            return False
+        if not refund_allows_delivery():
             return False
         _, content = await _download_private_media(pdf_url, "stories")
         if expected_sha256 is not None and hashlib.sha256(content).hexdigest() != expected_sha256:
@@ -848,6 +1409,9 @@ async def _send_pdf(message: Message, pdf_url: str, episode: int, *,
                     or not isinstance(expected_sha256, str)
                     or re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None):
                 return False
+            # The refund may have been committed locally during PDF download.
+            if not refund_allows_delivery():
+                return False
             response = await _checkout_request("delivery/reserve-recovered" if recovered else "delivery/reserve", {
                 "order_id": order_id, "story_id": story_id,
                 "external_user_id": recipient, "expected_sha256": expected_sha256,
@@ -860,9 +1424,34 @@ async def _send_pdf(message: Message, pdf_url: str, episode: int, *,
                     or not isinstance(claim.get("token"), str)
                     or re.fullmatch(r"[0-9a-f]{32}", claim["token"]) is None):
                 return False
+        if automatic_order is None and inbox is not None:
+            # The callback's first library authorization may already be stale.
+            # Reauthorize the exact book after downloading, within the ticket.
+            if (type(choices_for_story) is not int or choices_for_story <= 0
+                    or not isinstance(expected_sha256, str)
+                    or re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None
+                    or not refund_allows_delivery()):
+                return False
+            book = await _checkout_request(f"library/{choices_for_story}", {
+                "external_user_id": guard_recipient,
+            })
+            if (not isinstance(book, dict) or book.get("pdf_url") != pdf_url
+                    or book.get("pdf_sha256") != expected_sha256
+                    or book.get("episode_number") != episode):
+                return False
+        if claim is not None:
+            # Automatic actions refer only to the authenticated reserved book.
+            choices_for_story = story_id
+        markup = {"reply_markup": kb_after_story(None, episode, "", choices_for_story)} if choices_for_story else {}
+        # Recheck after the awaited reservation/download and immediately
+        # before starting the transport. A consumed automatic reservation is
+        # not retried; authorized manual retrieval remains possible later.
+        if not refund_allows_delivery():
+            return False
         sent = await message.answer_document(
             document=attachment,
             caption="Ваша персональная сказка в PDF",
+            **markup,
         )
         if claim is None:
             return True
@@ -995,6 +1584,9 @@ async def _generate(trigger_message: Message, state: FSMContext, data: dict,
         "order_id": data["order_id"],
         "parent_note": data.get("parent_note"),
     }
+    for key in ("story_mode", "source_story_id"):
+        if key in data:
+            payload[key] = data[key]
     if photo_b64:
         payload["photo_base64"] = photo_b64
     if resume_pdf_only:
@@ -1057,6 +1649,31 @@ async def _deliver_generated_book(trigger_message: Message, state: FSMContext,
     title       = result.get("title", "")
     next_hook   = result.get("next_hook")
 
+    # Carry the refund generation across the PDF and all optional previews.
+    inbox = dp.refund_inbox
+    recipient = str(sender.id)
+    preview_ticket = inbox.delivery_ticket(recipient) if inbox is not None else None
+
+    def preview_allowed():
+        if dp.refund_inbox is not inbox:
+            return False
+        if inbox is None:
+            return not dp.refund_inbox_required
+        return preview_ticket is not None and inbox.delivery_allowed(recipient, ticket=preview_ticket)
+
+    class PreviewStopped(Exception):
+        pass
+
+    async def preview_answer(*args, **kwargs):
+        if not preview_allowed():
+            raise PreviewStopped()
+        return await trigger_message.answer(*args, **kwargs)
+
+    async def preview_image(url, **kwargs):
+        if not preview_allowed():
+            raise PreviewStopped()
+        return await _send_image(trigger_message, url, allowed=preview_allowed, **kwargs)
+
     # Reuse the same ownership, technical PDF gate and byte digest as /books.
     # The generation response alone does not bind the later downloaded bytes.
     story_id = result.get("story_id")
@@ -1071,6 +1688,8 @@ async def _deliver_generated_book(trigger_message: Message, state: FSMContext,
                 or book.get("pdf_url") != pdf_url or book.get("episode_number") != episode):
             raise ValueError("Paid book verification failed")
     except (httpx.HTTPError, RuntimeError, ValueError):
+        if not preview_allowed():
+            return
         await trigger_message.answer(
             "Оплата получена, но книгу пока не удалось проверить. "
             "Повторно платить не нужно. Попробуйте /books позже."
@@ -1079,8 +1698,12 @@ async def _deliver_generated_book(trigger_message: Message, state: FSMContext,
 
     # Reserve and deliver the exact paid PDF before optional previews. A replay
     # (including an unknown transport outcome) may only use explicit /books.
+    if not preview_allowed():
+        return
     if not await _send_pdf(trigger_message, pdf_url, episode, expected_sha256=digest,
                            automatic_order=(data.get("order_id"), story_id, str(sender.id))):
+        if not preview_allowed():
+            return
         await trigger_message.answer(
             "Автоматическая выдача не подтверждена или уже была начата. "
             "Повторно платить не нужно. Готовую книгу можно получить через /books."
@@ -1091,9 +1714,13 @@ async def _deliver_generated_book(trigger_message: Message, state: FSMContext,
     # preview message (for example malformed generated Markdown) or photo.
     # Such a failure must not prevent the existing PDF from being delivered.
     preview_complete = True
+    # Count the PDF, confirmation, five images, and optional intro/hook first.
+    # The complete story is in the PDF; bound duplicate chat text to 14 total
+    # delivery messages, even for long or legacy chapters.
+    preview_text_budget = 14 - 2 - 5 - int(episode > 1) - int(bool(next_hook))
     try:
         if episode > 1:
-            await trigger_message.answer(
+            await preview_answer(
                 f"📚 *Эпизод {episode}: продолжение приключений {_genitive(child_name)}!*\n\n"
                 "История продолжается с того места, где остановилась...",
                 parse_mode="Markdown",
@@ -1101,12 +1728,12 @@ async def _deliver_generated_book(trigger_message: Message, state: FSMContext,
 
         # ── Разбиваем текст на главы ──────────────────────────────────────────
         # ── Обложка: images[0] с названием сказки ────────────────────────────
-        if not await _send_image(trigger_message, cover_url, caption=f"📖 {title}"):
+        if not await preview_image(cover_url, caption=f"📖 {title}"):
             preview_complete = False
 
         # ── Главы: картинка → текст (images[1-4] для первых 4 глав) ──────────
-        # A legacy ready book may have a preface or mixed line endings. Its
-        # text is still delivered in full; only a numbered heading uses a scene.
+        # A legacy ready book may have a preface or mixed line endings.
+        # Only a numbered heading uses a scene; the PDF retains all text.
         text = story_text.replace('\r\n', '\n').replace('\r', '\n').strip()
         parts = re.split(
             r"^[ \t]*(Глава[ \t]+(?:\d+|[IVXLCDM]+|первая|вторая|третья|четв[её]ртая|"
@@ -1117,29 +1744,39 @@ async def _deliver_generated_book(trigger_message: Message, state: FSMContext,
         for ch_title, ch_text in zip(["", *parts[1::2]], parts[::2]):
             scene = next(scenes, None) if ch_title else None
             if scene:
-                if not await _send_image(trigger_message, scene, caption=ch_title.strip()[:1024]):
+                if not await preview_image(scene, caption=ch_title.strip()[:1024]):
                     preview_complete = False
 
             full_chapter = (ch_title.strip() + '\n\n' + ch_text.strip()).strip()
             for i in range(0, len(full_chapter), 4000):
-                await trigger_message.answer(full_chapter[i:i + 4000])
+                if preview_text_budget <= 0:
+                    preview_complete = False
+                    break
+                await preview_answer(full_chapter[i:i + 4000])
+                preview_text_budget -= 1
 
         # ── Анонс следующей серии ─────────────────────────────────────────────
         if next_hook:
-            await trigger_message.answer(f"💫 _{next_hook}_", parse_mode="Markdown")
+            await preview_answer(f"💫 _{next_hook}_", parse_mode="Markdown")
 
-    except TelegramAPIError:
+    except (TelegramAPIError, PreviewStopped):
         preview_complete = False
 
     confirmation = "Сказка доставлена документом выше. Его можно открыть повторно в этом чате."
     if not preview_complete:
         confirmation += " Предпросмотр в чате мог быть неполным; полная книга находится в PDF."
-    await trigger_message.answer(
-        confirmation,
-        reply_markup=kb_after_story(None, episode, child_name),
-    )
+    try:
+        await preview_answer(
+            confirmation,
+            reply_markup=kb_after_story(None, episode, child_name, story_id),
+        )
+    except (TelegramAPIError, PreviewStopped):
+        # The verified document already contains the selected-book actions.
+        pass
     # A late payment for an old invoice must not erase a newer questionnaire.
-    if (await state.get_data()).get("order_id") == data["order_id"]:
+    current = await state.get_data()
+    if (current.get("order_id") == data["order_id"]
+            and current.get("profile_selection_id") is None):
         await state.clear()
 
 
@@ -1195,16 +1832,81 @@ async def _recovered_delivery_loop(transport):
         await asyncio.sleep(15)
 
 
+async def _refund_reconciliation_loop(inbox):
+    while True:
+        try:
+            _, failed = await inbox.drain_once(_checkout_request)
+            if failed:
+                logging.getLogger(__name__).warning("Refund reconciliation remains pending")
+        except Exception:
+            logging.getLogger(__name__).warning("Refund inbox scan failed")
+        await asyncio.sleep(2)
+
+
+async def _recover_unstarted_order(data, photo_file_id, allowed):
+    """No FSM, payment initiation or Telegram message; delivery has its own worker."""
+    if (data.get('resume_unstarted_only') is not True or not allowed()
+            or not BACKEND_INTERNAL_TOKEN or len(BACKEND_INTERNAL_TOKEN) < 32):
+        return
+    payload = dict(data)
+    if photo_file_id is not None:
+        file = await bot.get_file(photo_file_id)
+        downloaded = await bot.download_file(file.file_path)
+        photo_bytes = downloaded.read(10 * 1024 * 1024 + 1)
+        if not photo_bytes or len(photo_bytes) > 10 * 1024 * 1024:
+            raise ValueError('Photo is empty or too large')
+        payload['photo_base64'] = base64.b64encode(photo_bytes).decode()
+    if not allowed():
+        return
+    async with httpx.AsyncClient(timeout=480) as client:
+        if not allowed():
+            return
+        response = await client.post(f"{BACKEND_URL.rstrip('/')}/api/story/generate", json=payload,
+                                     headers={'X-Legend-Internal-Key': BACKEND_INTERNAL_TOKEN})
+        response.raise_for_status()
+
+
+async def _paid_reconciliation_loop(inbox, recovery=None):
+    # The default remains receipt-only. An explicitly enabled headless worker
+    # accepts at most one recovery offer, independently of reconciliation.
+    while True:
+        try:
+            _, failed = await inbox.drain_once(_checkout_request, recovery=recovery)
+            if failed:
+                logging.getLogger(__name__).warning("Payment reconciliation remains pending")
+        except Exception:
+            logging.getLogger(__name__).warning("Payment inbox scan failed")
+        await asyncio.sleep(2)
+
+
 async def _run_bot():
-    worker = None
-    if os.getenv("LEGENDKIDS_AUTO_RECOVERY_DELIVERY") == "1":
-        worker = asyncio.create_task(_recovered_delivery_loop(bot))
+    # A missing/unwritable durable directory is a startup error, not permission
+    # to consume payment service events with memory-only state.
+    path = os.getenv("LEGENDKIDS_REFUND_INBOX_PATH", "")
+    if not path or not Path(path).is_absolute():
+        raise RuntimeError("Configure an absolute persistent private refund inbox path")
+    inbox = await asyncio.to_thread(RefundInbox, path)
+    paid_inbox = await asyncio.to_thread(PaidReceiptInbox, inbox)
+    dp.refund_inbox = inbox
+    dp.paid_inbox = paid_inbox
+    dp.refund_inbox_required = True
+    delivery_enabled = os.getenv("LEGENDKIDS_AUTO_RECOVERY_DELIVERY") == "1"
+    production_enabled = os.getenv("LEGENDKIDS_AUTO_RECOVERY_PRODUCTION") == "1"
+    recovery = ProductionRecovery(inbox, _recover_unstarted_order) if delivery_enabled and production_enabled else None
+    workers = [asyncio.create_task(_refund_reconciliation_loop(inbox)),
+               asyncio.create_task(_paid_reconciliation_loop(paid_inbox, recovery))]
+    if delivery_enabled:
+        workers.append(asyncio.create_task(_recovered_delivery_loop(bot)))
     try:
         await dp.start_polling(bot)
     finally:
-        if worker is not None:
+        for worker in workers:
             worker.cancel()
-            await asyncio.gather(worker, return_exceptions=True)
+        await asyncio.gather(*workers, return_exceptions=True)
+        if recovery is not None:
+            await recovery.close()
+        dp.refund_inbox = None
+        dp.paid_inbox = None
 
 
 if __name__ == "__main__":
