@@ -129,7 +129,7 @@ async function click(e,id){await e[id].onclick();}
   const pendingConfirm=click(e,'confirm');await tick();assert(!e.logout.disabled);
   queue.push({path:'logout',data:{status:'signed-out'},wait:new Promise(r=>resolveLogout=r)});
   const pendingLogout=click(e,'logout');await tick();
-  assert(e.entry.hidden);assert(e.order.hidden);assert.equal(e.quote.textContent,'');assert.equal(storage.size,0);
+  assert(e.entry.hidden);assert(e.order.hidden);assert.equal(e.quote.textContent,'');assert.equal(JSON.parse(storage.get(key)).logout_pending,true);
   assert.match(e.status.textContent,/Проверяем завершение/);
   const sent=calls.length;await click(e,'logout');assert.equal(calls.length,sent);
   resolveConfirm();await pendingConfirm;assert.match(e.status.textContent,/Проверяем завершение/);assert(e.logout.disabled);
@@ -141,7 +141,7 @@ async function click(e,id){await e[id].onclick();}
   queue.push({path:'download-book',pdf:true,data:'%PDF-test',wait:new Promise(r=>resolvePdf=r)});
   const pendingPdf=click(e,'download');await tick();assert(!e.logout.disabled);
   queue.push({path:'logout',fail:true});await click(e,'logout');assert(!e.logout.disabled);assert(e.order.hidden);
-  assert.match(e.status.textContent,/не подтверждён/);assert.equal(storage.size,0);
+  assert.match(e.status.textContent,/не подтверждён/);assert.equal(JSON.parse(storage.get(key)).logout_pending,true);
   resolvePdf();await pendingPdf;assert.equal(downloaded.length,downloadsBefore);assert.match(e.status.textContent,/не подтверждён/);
   reply('logout',{status:'signed-out'});await click(e,'logout');assert.match(e.status.textContent,/Вы вышли/);
 
@@ -162,5 +162,20 @@ async function click(e,id){await e[id].onclick();}
     assert.match(e.status.textContent,/Вы вышли/);assert.notEqual(calls.at(-1).signal,signal);
     assert.equal(e.pendingTimers(),0);
   }
+  // A reload cannot restore an order or form under the same unrevoked session.
+  storage.set(key,JSON.stringify({request_id:'e'.repeat(32),order_id:31,minor_units:35000}));
+  reply('session-status',verifiedQuote);e=load();await tick();
+  queue.push({path:'logout',fail:true});await click(e,'logout');
+  assert.deepEqual(JSON.parse(storage.get(key)),{logout_pending:true,generation:'a'.repeat(64)});
+  reply('session-status',{status:'authenticated'});e=load();await tick();
+  assert(e.entry.hidden);assert(e.order.hidden);assert.deepEqual(calls.at(-1).body,{});
+  assert.match(e.status.textContent,/не подтверждён/);
+  queue.push({path:'session-status',data:{status:'authenticated'},generation:'b'.repeat(64)});e=load();await tick();
+  assert(!e.entry.hidden);assert(e.order.hidden);assert.equal(storage.size,0);
+  // An absent session clears the marker, but does not open the form until a trusted login.
+  storage.set(key,JSON.stringify({logout_pending:true,generation:'a'.repeat(64)}));
+  reply('session-status',{},401);e=load();await tick();
+  assert(e.entry.hidden);assert(e.order.hidden);assert.equal(storage.size,0);
+  reply('session-status',{status:'authenticated'});e=load();await tick();assert(!e.entry.hidden);
  assert.equal(queue.length,0);console.log('PASS: existing checkout contracts plus foreground/BFCache revalidation, current invoice before navigation, refund/foreign payment denied, late invoice/PDF discarded, logout remains closed. Node VM, mock DOM/HTTP.');
 })().catch(e=>{console.error(e);process.exitCode=1});
