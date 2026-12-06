@@ -20,9 +20,9 @@ function load(){
   const sessionStorage={getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)};
   const fetch=async (path,options)=>{
     assert(path.startsWith('/api/web/'));assert.equal(options.method,'POST');assert.equal(options.credentials,'same-origin');assert.equal(options.cache,'no-store');assert.equal(options.redirect,'error');
-    const body=JSON.parse(options.body);calls.push({path,body});const item=queue.shift();assert(item,'unexpected fetch');assert.equal(path,'/api/web/'+item.path);
+    const body=JSON.parse(options.body);calls.push({path,body,headers:options.headers});const item=queue.shift();assert(item,'unexpected fetch');assert.equal(path,'/api/web/'+item.path);
     if(item.wait)await item.wait;
-    if(item.fail)throw Error('network');return new Response(item.pdf?item.data:JSON.stringify(item.data??{}),{status:item.status??200,headers:{'content-type':item.pdf?'application/pdf':'application/json'}});
+    if(item.fail)throw Error('network');return new Response(item.pdf?item.data:JSON.stringify(item.data??{}),{status:item.status??200,headers:{'content-type':item.pdf?'application/pdf':'application/json',...(item.path==='session-status'&&item.data?.status==='authenticated'?{'x-legend-session-generation':item.generation??'a'.repeat(64)}:{})}});
   };
   vm.runInNewContext(script,{document,window,sessionStorage,fetch,crypto:webcrypto,URL,setTimeout:(f)=>f(),Number,JSON,Error});
   return elements;
@@ -112,5 +112,10 @@ async function click(e,id){await e[id].onclick();}
  storage.set(key,JSON.stringify({request_id:'b'.repeat(32)}));
  reply('session-status',{status:'authenticated'});e=load();await tick();
  assert(e.order.hidden);assert(!e.entry.hidden);assert.equal(JSON.parse(storage.get(key)).order_id,undefined);
+ // Old form generation must accompany both writes and a mismatch clears the view.
+ storage.clear();reply('session-status',{status:'authenticated'});e=load();await tick();
+ reply('first-profile',{},401);await submit(e);assert(e.entry.hidden);assert.equal(e.name.value,'');assert.equal(calls.at(-1).headers['X-Legend-Session-Generation'],'a'.repeat(64));
+ storage.clear();reply('session-status',{status:'authenticated'});e=load();await tick();
+ reply('first-profile',{child_id:9});reply('prepare',{},401);await submit(e);assert(e.entry.hidden);assert.equal(e.name.value,'');assert.equal(calls.at(-2).headers['X-Legend-Session-Generation'],'a'.repeat(64));assert.equal(calls.at(-1).headers['X-Legend-Session-Generation'],'a'.repeat(64));
  assert.equal(queue.length,0);console.log('PASS: existing checkout contracts plus foreground/BFCache revalidation, current invoice before navigation, refund/foreign payment denied, late invoice/PDF discarded, logout remains closed. Node VM, mock DOM/HTTP.');
 })().catch(e=>{console.error(e);process.exitCode=1});

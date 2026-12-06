@@ -27,6 +27,8 @@ from .web_prepare import (FirstChildProfile, WebBootstrapRequest,
 COOKIE = '__Host-legend-parent'
 TOKEN = re.compile(r'[A-Za-z0-9_-]{43}', re.ASCII)
 TTL = 3600
+FORM_GENERATION_HEADER = 'x-legend-session-generation'
+FORM_GENERATION_DOMAIN = b'legendkids/form-session/v1\x00'
 
 
 CLOSED_CHECKOUT_PAGE = Path(__file__).resolve().parents[3] / 'prototype' / 'closed-checkout.html'
@@ -301,10 +303,24 @@ def _session_key(request: Request) -> str:
     return _digest(token)
 
 
-def _subject(request: Request, db: Session) -> str:
-    record = db.get(ParentSession, _session_key(request))
+def _form_generation(session_key: str) -> str:
+    """Domain-separated public correlation marker; never accepted as a credential."""
+    return hashlib.sha256(FORM_GENERATION_DOMAIN + session_key.encode('ascii')).hexdigest()
+
+
+def _subject(request: Request, db: Session, *, bind_form: bool = False) -> str:
+    session_key = _session_key(request)
+    record = db.get(ParentSession, session_key)
     if record is None or record.revoked_at is not None or record.expires_at <= int(time.time()):
         raise HTTPException(401, 'Parent session required')
+    if bind_form:
+        supplied = request.headers.getlist(FORM_GENERATION_HEADER)
+        if (len(supplied) != 1
+                or not re.fullmatch(r'[a-f0-9]{64}', supplied[0], re.ASCII)
+                or not hmac.compare_digest(supplied[0], _form_generation(session_key))):
+            db.rollback()
+            raise HTTPException(401, 'Parent session changed',
+                                headers={'Cache-Control': 'no-store'})
     subject = record.subject
     # End the read transaction before the existing checkout/profile code takes
     # its writer lock; no untrusted identity is accepted from the browser.
@@ -356,13 +372,14 @@ def make_parent_router(origin: str, *, test_generate=None) -> APIRouter:
     def session_status(payload: BrowserSessionStatus, request: Request, response: Response,
                        db: Session = Depends(get_db)):
         result = _owned_order_status(payload, _subject(request, db), db)
+        response.headers[FORM_GENERATION_HEADER] = _form_generation(_session_key(request))
         response.headers['Cache-Control'] = 'no-store'
         return result
 
     @router.post('/api/web/first-profile', dependencies=[Depends(same_origin)])
     def profile(payload: FirstChildProfile, request: Request, response: Response,
                 db: Session = Depends(get_db)):
-        subject = _subject(request, db)
+        subject = _subject(request, db, bind_form=True)
         result = bootstrap_first_profile(WebBootstrapRequest(parent_subject=subject, child=payload), db)
         response.headers['Cache-Control'] = 'no-store'
         return {'child_id': result['child_id']}
@@ -370,7 +387,7 @@ def make_parent_router(origin: str, *, test_generate=None) -> APIRouter:
     @router.post('/api/web/prepare', dependencies=[Depends(same_origin)])
     def prepare(payload: BrowserOrder, request: Request, response: Response,
                 db: Session = Depends(get_db)):
-        subject = _subject(request, db)
+        subject = _subject(request, db, bind_form=True)
         result = prepare_web_order(WebPrepareRequest(external_user_id='web:' + subject,
                                     **payload.model_dump(exclude_unset=True)), db)
         response.headers['Cache-Control'] = 'no-store'

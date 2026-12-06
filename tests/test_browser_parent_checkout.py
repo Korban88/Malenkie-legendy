@@ -10,9 +10,18 @@ from sqlalchemy.orm import Session
 from backend.app.config import get_settings
 from backend.app.db import get_db
 from backend.app.models import Child, Order
-from backend.app.routers.web_parent_session import COOKIE, make_parent_router
+from backend.app.routers.web_parent_session import COOKIE, FORM_GENERATION_HEADER, make_parent_router
 from backend.app.services.payment_service import prepared_input_digest
 from test_telegram_checkout import checkout_engine, checkout_postgres
+
+
+def bind_form(client, headers):
+    status = client.post("/api/web/session-status", headers=headers, json={})
+    status.raise_for_status()
+    generation = status.headers[FORM_GENERATION_HEADER]
+    assert len(generation) == 64 and generation != client.cookies.get(COOKIE)
+    client.headers[FORM_GENERATION_HEADER] = generation
+    return generation
 
 
 @pytest.mark.parametrize("fixture", ["checkout_engine", "checkout_postgres"])
@@ -48,10 +57,12 @@ def test_parent_session_prepares_owned_order(request, monkeypatch, fixture, corr
         assert client.post(status_path, json={}).status_code == 403
         assert client.post(status_path, headers=headers, json={}).json() == {"status": "authenticated"}
         assert client.post(profile_path, json=profile).status_code == 403
+        bind_form(client, headers)
         created = client.post(profile_path, headers=headers, json=profile)
         assert created.status_code == 200, created.text
         child = created.json()["child_id"]
         assert other.post(login_path, headers=issuer, json={"parent_subject": "2" * 32}).status_code == 200
+        bind_form(other, headers)
         stranger = other.post(profile_path, headers=headers, json=profile).json()["child_id"]
         assert child != stranger
         payload = {"child_id": child, "tariff": "story", "story_mode": "new",
@@ -156,6 +167,8 @@ def test_browser_confirm_reserved_test_payment(request, monkeypatch, fixture):
         assert client.post(path, headers=headers, json={"order_id": 1}).status_code == 401
         assert client.post(login_path, headers=issuer, json={"parent_subject": "1" * 32}).status_code == 200
         assert other.post(login_path, headers=issuer, json={"parent_subject": "2" * 32}).status_code == 200
+        bind_form(client, headers)
+        bind_form(other, headers)
         child = client.post("/api/web/first-profile", headers=headers, json=profile).json()["child_id"]
         other.post("/api/web/first-profile", headers=headers, json=profile).raise_for_status()
         payload = {"child_id": child, "tariff": "story", "story_mode": "new",
@@ -266,6 +279,7 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
         for c, subject in ((client, "1"*32), (other, "2"*32)):
             c.post("/api/internal/web/parent-session", headers=issuer,
                    json={"parent_subject": subject}).raise_for_status()
+            bind_form(c, headers)
         profile = client.post("/api/web/first-profile", headers=headers,
                               json={"name": "Synthetic child", "age": 6, "gender": "neutral"})
         profile.raise_for_status()
@@ -475,3 +489,60 @@ def test_closed_checkout_return_shell(tmp_path, monkeypatch):
         assert str(missing) not in response.text
     with TestClient(FastAPI()) as default:
         assert default.get("/").status_code == 404
+
+
+@pytest.mark.parametrize("fixture", ["checkout_engine", "checkout_postgres"])
+def test_form_generation_rejects_changed_parent_before_both_writes(request, monkeypatch, fixture):
+    engine = request.getfixturevalue(fixture)
+    cfg = get_settings()
+    monkeypatch.setattr(cfg, "backend_internal_token", secrets.token_hex(32))
+    monkeypatch.setattr(cfg, "web_session_issuer_token", secrets.token_hex(32))
+    origin = "https://closed.example.invalid"
+    app = FastAPI()
+    app.include_router(make_parent_router(origin))
+    def dependency():
+        with Session(engine) as db:
+            yield db
+    app.dependency_overrides[get_db] = dependency
+    headers = {"Origin": origin}
+    issuer = {"X-Legend-Web-Issuer-Key": cfg.web_session_issuer_token}
+    login = "/api/internal/web/parent-session"
+    profile = "/api/web/first-profile"
+    prepare = "/api/web/prepare"
+    child_data = {"name": "Synthetic child", "age": 6, "gender": "neutral"}
+    with TestClient(app, base_url=origin) as client:
+        client.post(login, headers=issuer, json={"parent_subject": "1"*32}).raise_for_status()
+        assert client.post(profile, headers=headers, json=child_data).status_code == 401
+        a = bind_form(client, headers)
+        assert client.post(profile, headers={**headers, FORM_GENERATION_HEADER: "0"*64},
+                           json=child_data).status_code == 401
+        created = client.post(profile, headers=headers, json=child_data)
+        created.raise_for_status()
+        payload = {"child_id": created.json()["child_id"], "tariff": "story",
+                   "story_mode": "new", "client_request_id": "a"*32,
+                   "questionnaire": {"purpose": "bedtime", "style": "adventure",
+                                     "image_style": "watercolor"}}
+        # Replace the cookie without any foreground/status event.
+        client.post(login, headers=issuer, json={"parent_subject": "2"*32}).raise_for_status()
+        assert client.post(profile, headers=headers, json=child_data).status_code == 401
+        assert client.post(prepare, headers=headers, json=payload).status_code == 401
+        with Session(engine) as db:
+            assert db.scalar(select(func.count()).select_from(Child)) == 1
+            assert db.scalar(select(func.count()).select_from(Order)) == 0
+        b = bind_form(client, headers)
+        assert b != a
+        new_child = client.post(profile, headers=headers, json=child_data)
+        new_child.raise_for_status()
+        assert new_child.json()["child_id"] != payload["child_id"]
+        # A current marker does not grant access to the prior family's child.
+        assert client.post(prepare, headers=headers, json=payload).status_code == 404
+        payload["child_id"] = new_child.json()["child_id"]
+        client.post(prepare, headers=headers, json=payload).raise_for_status()
+        with Session(engine) as db:
+            assert db.scalar(select(func.count()).select_from(Child)) == 2
+            assert db.scalar(select(func.count()).select_from(Order)) == 1
+        # A new generation for the same subject also invalidates a stale form.
+        client.post(login, headers=issuer, json={"parent_subject": "2"*32}).raise_for_status()
+        assert client.post(profile, headers=headers, json=child_data).status_code == 401
+        assert bind_form(client, headers) != b
+        client.post(profile, headers=headers, json=child_data).raise_for_status()
