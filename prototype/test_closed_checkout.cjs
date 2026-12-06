@@ -11,7 +11,7 @@ let downloaded = [], navigated = [];
 function load(){
   const elements = Object.fromEntries([...html.matchAll(/\bid="([^"]+)"/g)].map(m=>[m[1],{value:'',hidden:false,disabled:false,textContent:'',removeAttribute(k){delete this[k]},addEventListener(k,f){this[k]=f}}]));
   elements.entry.hidden=true; elements.order.hidden=true; elements.pay.hidden=true;
-  Object.assign(elements.form,{reset(){for(const id of ['name','age','note'])elements[id].value=''}});
+  Object.assign(elements.form,{reset(){for(const id of ['name','age','note','animal','color','hobby','place'])elements[id].value=''}});
   elements.gender.value='neutral'; elements.purpose.value='bedtime'; elements.genre.value='magic'; elements.art.value='watercolor';
   const docEvents={},windowEvents={}, timers=new Map();let nextTimer=0;
   const setTimer=(fn,ms)=>{if(ms!==10000){fn();return 0;}const id=++nextTimer;timers.set(id,fn);return id;};
@@ -177,5 +177,20 @@ async function click(e,id){await e[id].onclick();}
   reply('session-status',{},401);e=load();await tick();
   assert(e.entry.hidden);assert(e.order.hidden);assert.equal(storage.size,0);
   reply('session-status',{status:'authenticated'});e=load();await tick();assert(!e.entry.hidden);
+ // Optional interests are captured at submit, not after the profile request; private values never enter tab storage.
+ storage.clear();reply('session-status',{status:'authenticated'});e=load();await tick();
+ e.animal.value='  Лиса  ';e.color.value=' Зелёный ';e.hobby.value='Рисование';e.place.value='Лес';
+ let finishProfile;queue.push({path:'first-profile',data:{child_id:9},wait:new Promise(r=>finishProfile=r)});
+ reply('prepare',{order_id:61,money:{version:1,currency:'RUB',minor_units:35000}});
+ await submit(e);assert.equal(calls.at(-1).path,'/api/web/first-profile');e.animal.value='Другое';e.color.value='';finishProfile();await tick();await tick();
+ assert.deepEqual(calls.at(-1).body.questionnaire,{purpose:'bedtime',style:'magic',image_style:'watercolor',parent_note:null,favorite_animal:'Лиса',favorite_color:'Зелёный',hobby:'Рисование',favorite_place:'Лес'});
+ assert.deepEqual(Object.keys(JSON.parse(storage.get(key))).sort(),['minor_units','order_id','request_id']);
+ assert.equal(e.animal.value,'');assert.equal(e.color.value,'');assert.equal(e.hobby.value,'');assert.equal(e.place.value,'');
+ storage.clear();reply('session-status',{status:'authenticated'});e=load();await tick();e.animal.value='   ';
+ reply('first-profile',{child_id:9});reply('prepare',{order_id:62,money:{version:1,currency:'RUB',minor_units:35000}});await submit(e);
+ assert.deepEqual(calls.at(-1).body.questionnaire,{purpose:'bedtime',style:'magic',image_style:'watercolor',parent_note:null});
+ storage.clear();reply('session-status',{status:'authenticated'});e=load();await tick();e.animal.value='Лиса';e.color.value='Зелёный';e.hobby.value='Рисование';e.place.value='Лес';
+ reply('first-profile',{},401);await submit(e);assert(e.entry.hidden);
+ for(const id of ['animal','color','hobby','place'])assert.equal(e[id].value,'');
  assert.equal(queue.length,0);console.log('PASS: existing checkout contracts plus foreground/BFCache revalidation, current invoice before navigation, refund/foreign payment denied, late invoice/PDF discarded, logout remains closed. Node VM, mock DOM/HTTP.');
 })().catch(e=>{console.error(e);process.exitCode=1});
