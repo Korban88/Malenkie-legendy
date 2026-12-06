@@ -546,3 +546,68 @@ def test_form_generation_rejects_changed_parent_before_both_writes(request, monk
         assert client.post(profile, headers=headers, json=child_data).status_code == 401
         assert bind_form(client, headers) != b
         client.post(profile, headers=headers, json=child_data).raise_for_status()
+
+
+@pytest.mark.parametrize("fixture", ["checkout_engine", "checkout_postgres"])
+def test_browser_profiles_are_owned_paginated_and_session_bound(request, monkeypatch, fixture):
+    engine = request.getfixturevalue(fixture)
+    cfg = get_settings()
+    monkeypatch.setattr(cfg, "backend_internal_token", secrets.token_hex(32))
+    monkeypatch.setattr(cfg, "web_session_issuer_token", secrets.token_hex(32))
+    origin = "https://closed.example.invalid"
+    app = FastAPI()
+    app.include_router(make_parent_router(origin))
+
+    def dependency():
+        with Session(engine) as db:
+            yield db
+
+    app.dependency_overrides[get_db] = dependency
+    headers = {"Origin": origin}
+    issuer = {"X-Legend-Web-Issuer-Key": cfg.web_session_issuer_token}
+    login = "/api/internal/web/parent-session"
+    path = "/api/web/profiles"
+    profile = {"name": "Synthetic namesake", "age": 7, "gender": "neutral"}
+    with TestClient(app, base_url=origin) as first, TestClient(app, base_url=origin) as second:
+        assert first.post(path, headers=headers, json={}).status_code == 401
+        first.post(login, headers=issuer, json={"parent_subject": "1" * 32}).raise_for_status()
+        second.post(login, headers=issuer, json={"parent_subject": "2" * 32}).raise_for_status()
+        assert first.post(path, headers=headers, json={}).status_code == 401
+        generation = bind_form(first, headers)
+        bind_form(second, headers)
+        assert first.post(path, headers=headers, json={}).json() == {
+            "profiles": [], "next_after_child_id": None}
+        assert first.post(path, json={}).status_code == 403
+        assert first.post(path, headers=headers, json={"after_child_id": True}).status_code == 422
+        assert first.post(path, headers=headers, json={"parent_subject": "2" * 32}).status_code == 422
+        a = first.post("/api/web/first-profile", headers=headers, json=profile).json()["child_id"]
+        b = second.post("/api/web/first-profile", headers=headers, json=profile).json()["child_id"]
+        with Session(engine) as db:
+            owner = db.get(Child, a).user_id
+            db.add_all([Child(user_id=owner, parent_note="Synthetic private note", **profile)
+                        for _ in range(21)])
+            db.commit()
+            expected = db.scalars(select(Child.id).where(Child.user_id == owner)
+                                  .order_by(Child.id)).all()
+        page = first.post(path, headers=headers, json={})
+        assert page.status_code == 200 and page.headers["cache-control"] == "private, no-store"
+        rows = page.json()["profiles"]
+        assert [x["child_id"] for x in rows] == expected[:20]
+        assert all(set(x) == {"child_id", "name", "age", "gender"} for x in rows)
+        cursor = page.json()["next_after_child_id"]
+        assert cursor == expected[19]
+        tail = first.post(path, headers=headers, json={"after_child_id": cursor}).json()
+        assert [x["child_id"] for x in tail["profiles"]] == expected[20:]
+        assert tail["next_after_child_id"] is None
+        assert first.post(path, headers=headers, json={"after_child_id": expected[-1]}).json() == {
+            "profiles": [], "next_after_child_id": None}
+        assert [x["child_id"] for x in second.post(path, headers=headers, json={}).json()["profiles"]] == [b]
+        assert second.post(path, headers={**headers, FORM_GENERATION_HEADER: generation},
+                           json={}).status_code == 401
+        token = first.cookies.get(COOKIE)
+        first.post("/api/web/logout", headers=headers).raise_for_status()
+        first.cookies.set(COOKIE, token)
+        assert first.post(path, headers=headers, json={}).status_code == 401
+        with Session(engine) as db:
+            assert db.scalar(select(func.count()).select_from(Child)) == 23
+            assert db.scalar(select(func.count()).select_from(Order)) == 0

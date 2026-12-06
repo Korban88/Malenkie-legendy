@@ -88,6 +88,30 @@ class BrowserOrder(BaseModel):
         return self
 
 
+class BrowserProfiles(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    after_child_id: int | None = Field(default=None, gt=0, le=2147483647)
+
+
+def _owned_profiles(payload: BrowserProfiles, subject: str, db: Session) -> dict:
+    from ..models import Child, User
+
+    page_size = 20
+    query = select(Child.id, Child.name, Child.age, Child.gender).join(
+        User, Child.user_id == User.id).where(
+        User.external_id == 'web:' + subject, User.channel == 'web')
+    if payload.after_child_id is not None:
+        query = query.where(Child.id > payload.after_child_id)
+    try:
+        rows = db.execute(query.order_by(Child.id).limit(page_size + 1)).all()
+        profiles = [{'child_id': row.id, 'name': row.name, 'age': row.age,
+                     'gender': row.gender} for row in rows[:page_size]]
+        return {'profiles': profiles,
+                'next_after_child_id': profiles[-1]['child_id'] if len(rows) > page_size else None}
+    finally:
+        db.rollback()
+
+
 class BrowserSessionStatus(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     order_id: int | None = Field(default=None, gt=0, le=2147483647)
@@ -374,6 +398,13 @@ def make_parent_router(origin: str, *, test_generate=None) -> APIRouter:
         result = _owned_order_status(payload, _subject(request, db), db)
         response.headers[FORM_GENERATION_HEADER] = _form_generation(_session_key(request))
         response.headers['Cache-Control'] = 'no-store'
+        return result
+
+    @router.post('/api/web/profiles', dependencies=[Depends(same_origin)])
+    def profiles(payload: BrowserProfiles, request: Request, response: Response,
+                 db: Session = Depends(get_db)):
+        result = _owned_profiles(payload, _subject(request, db, bind_form=True), db)
+        response.headers['Cache-Control'] = 'private, no-store'
         return result
 
     @router.post('/api/web/first-profile', dependencies=[Depends(same_origin)])
