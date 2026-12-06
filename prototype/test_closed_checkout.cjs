@@ -10,7 +10,7 @@ const storage = new Map(), calls = [], queue = [];
 let downloaded = [], navigated = [];
 function load(){
   const elements = Object.fromEntries([...html.matchAll(/\bid="([^"]+)"/g)].map(m=>[m[1],{value:'',hidden:false,disabled:false,textContent:'',children:[],replaceChildren(){this.children=[]},append(x){this.children.push(x)},removeAttribute(k){delete this[k]},addEventListener(k,f){this[k]=f}}]));
-  elements.entry.hidden=true; elements.order.hidden=true; elements.pay.hidden=true;
+  elements.entry.hidden=true; elements.order.hidden=true; elements.pay.hidden=true; elements['return-library'].hidden=true; elements['library-download'].hidden=true;
   Object.assign(elements.form,{reset(){for(const id of ['name','age','note','animal','color','hobby','place'])elements[id].value=''}});
   elements.gender.value='neutral'; elements.purpose.value='bedtime'; elements.genre.value='magic'; elements.art.value='watercolor';
   const docEvents={},windowEvents={}, timers=new Map();let nextTimer=0;
@@ -18,7 +18,7 @@ function load(){
   const clearTimer=id=>timers.delete(id);
   elements.expireLogout=()=>{assert.equal(timers.size,1);const [id,fn]=timers.entries().next().value;timers.delete(id);fn();};
   elements.pendingTimers=()=>timers.size;
-  const document={hidden:false,addEventListener(k,f){docEvents[k]=f},getElementById:id=>elements[id],querySelectorAll:()=>['prepare','open','pay','confirm','download','logout','profiles-open','profiles-more','profiles-back','books-open','books-more'].map(id=>elements[id]),body:{append(){}},createElement(){return {click(){downloaded.push({href:this.href,name:this.download})},remove(){}}}};
+  const document={hidden:false,addEventListener(k,f){docEvents[k]=f},getElementById:id=>elements[id],querySelectorAll:()=>['prepare','open','pay','confirm','download','logout','profiles-open','profiles-more','profiles-back','books-open','books-more','download-library','return-library'].map(id=>elements[id]),body:{append(){}},createElement(){return {click(){downloaded.push({href:this.href,name:this.download})},remove(){}}}};
   const window={addEventListener(k,f){windowEvents[k]=f},location:{assign(url){navigated.push(url)}}};
   elements.lifecycle={document,docEvents,windowEvents};
   const sessionStorage={getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)};
@@ -226,5 +226,25 @@ async function click(e,id){await e[id].onclick();}
  reply('books',{books:[],next_after_story_id:null});await click(e,'books-open');
  assert.deepEqual(calls.at(-1).body,{child_id:12});reply('prepare',{order_id:65,money:{version:1,currency:'RUB',minor_units:35000}});await submit(e);
  assert.equal(calls.at(-1).body.story_mode,'new');assert.equal(calls.at(-1).body.child_id,12);assert(!('source_story_id' in calls.at(-1).body));
+ // Completed order can leave the tab only after a valid PDF and fresh owner/session readback.
+ storage.set(key,JSON.stringify({request_id:'f'.repeat(32),order_id:31,minor_units:35000}));
+ reply('session-status',verifiedQuote);e=load();await tick();
+ const beforeReturn=calls.length;await click(e,'return-library');assert.equal(calls.length,beforeReturn);assert(e['return-library'].hidden);
+ queue.push({path:'download-book',pdf:true,data:'bad'});await click(e,'download');assert(e['return-library'].hidden);
+ queue.push({path:'download-book',pdf:true,data:'%PDF-test'});await click(e,'download');assert(!e['return-library'].hidden);
+ reply('session-status',verifiedQuote);await click(e,'return-library');assert(!e.entry.hidden);assert(e.order.hidden);assert.equal(e.quote.textContent,'');assert(!storage.has(key));
+ // The library permits redelivery even when continuation is unavailable.
+ reply('profiles',{profiles:[{child_id:9,name:'Тест',age:7}],next_after_child_id:null});await click(e,'profiles-open');
+ e['profile-choice'].value='9';e['profile-choice'].change();
+ reply('books',{books:[{story_id:18,order_id:28,title:'Без текста',episode_number:1,can_continue:false}],next_after_story_id:null});await click(e,'books-open');
+ assert(e['book-choice'].children.at(-1).disabled);assert(!e['library-download'].hidden);assert(!e['download-choice'].children.at(-1).disabled);
+ e['download-choice'].value='18';const beforeLibrary=downloaded.length;queue.push({path:'download-book',pdf:true,data:'%PDF-test'});await click(e,'download-library');
+ assert.equal(downloaded.length,beforeLibrary+1);assert.deepEqual(calls.at(-1).body,{order_id:28});assert(!storage.has(key));
+ reply('download-book',{},404);await click(e,'download-library');assert.equal(downloaded.length,beforeLibrary+1);assert(e.entry.hidden);assert(!storage.has(key));
+ // A changed generation cannot release an old order into the entry screen.
+ storage.set(key,JSON.stringify({request_id:'f'.repeat(32),order_id:31,minor_units:35000}));
+ reply('session-status',verifiedQuote);e=load();await tick();queue.push({path:'download-book',pdf:true,data:'%PDF-test'});await click(e,'download');
+ queue.push({path:'session-status',data:verifiedQuote,generation:'b'.repeat(64)});await click(e,'return-library');
+ assert(e.entry.hidden);assert(e.order.hidden);assert.equal(JSON.parse(storage.get(key)).order_id,31);
  assert.equal(queue.length,0);console.log('PASS: existing checkout contracts plus foreground/BFCache revalidation, current invoice before navigation, refund/foreign payment denied, late invoice/PDF discarded, logout remains closed. Node VM, mock DOM/HTTP.');
 })().catch(e=>{console.error(e);process.exitCode=1});
