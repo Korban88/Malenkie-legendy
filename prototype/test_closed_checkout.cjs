@@ -43,7 +43,22 @@ async function click(e,id){await e[id].onclick();}
  const cached=JSON.parse(storage.get(key));cached.minor_units=100;storage.set(key,JSON.stringify(cached));
  reply('session-status',{status:'authenticated',order_id:31,money:{version:1,currency:'RUB',minor_units:35000}});e=load();await tick();assert.equal(e.order.hidden,false);assert.match(e.quote.textContent,/350/);assert(e.pay.hidden);
  reply('confirm-test-payment',{},503);await click(e,'confirm');assert.match(e.status.textContent,/Не удалось/);
- reply('download-book',{},404);await click(e,'download');assert.match(e.status.textContent,/пока недоступны/);
+ // A 404 on an already-open tab must clear the old payment link and recheck ownership.
+ reply('open-test-invoice',{order_id:31,status:'payment_required',payment_url:'https://yoomoney.ru/test-only'});await click(e,'open');assert(!e.pay.hidden);
+ const verifiedQuote={status:'authenticated',order_id:31,money:{version:1,currency:'RUB',minor_units:42000}};
+ let resumeVerification;const verificationDelay=new Promise(r=>resumeVerification=r);
+ reply('download-book',{},404);queue.push({path:'session-status',data:verifiedQuote,wait:verificationDelay});
+ const verification=click(e,'download');await tick();await tick();
+ assert(e.order.hidden);assert.equal(e.quote.textContent,'');assert(e.pay.hidden);assert(!e.pay.href);assert(e.download.disabled);
+ resumeVerification();await verification;assert(!e.order.hidden);assert.match(e.quote.textContent,/420/);assert(e.pay.hidden);assert(!e.pay.href);assert.match(e.status.textContent,/пока недоступны/);
+ assert.equal(JSON.parse(storage.get(key)).request_id,attempts[0].body.client_request_id);
+ for(const status of [401,404,503]){
+   reply('open-test-invoice',{order_id:31,status:'payment_required',payment_url:'https://yoomoney.ru/test-only'});await click(e,'open');
+   reply('download-book',{},404);reply('session-status',{},status);await click(e,'download');
+   assert(e.entry.hidden);assert(e.order.hidden);assert.equal(e.quote.textContent,'');assert(e.pay.hidden);assert(!e.pay.href);
+   assert.equal(JSON.parse(storage.get(key)).order_id,31);
+   reply('session-status',verifiedQuote);e=load();await tick();assert(!e.order.hidden);assert(e.pay.hidden);
+ }
  reply('confirm-test-payment',{order_id:31,status:'paid'});await click(e,'confirm');assert.match(e.status.textContent,/Оплата подтверждена/);
  queue.push({path:'download-book',pdf:true,data:'bad'});await click(e,'download');assert.equal(downloaded.length,0);
  for(let i=0;i<2;i++){queue.push({path:'download-book',pdf:true,data:'%PDF-test'});await click(e,'download');}assert.equal(downloaded.length,2);assert(downloaded.every(x=>x.name==='legendkids.pdf'));
