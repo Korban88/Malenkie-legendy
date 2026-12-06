@@ -18,7 +18,7 @@ function load(){
   const clearTimer=id=>timers.delete(id);
   elements.expireLogout=()=>{assert.equal(timers.size,1);const [id,fn]=timers.entries().next().value;timers.delete(id);fn();};
   elements.pendingTimers=()=>timers.size;
-  const document={hidden:false,addEventListener(k,f){docEvents[k]=f},getElementById:id=>elements[id],querySelectorAll:()=>['prepare','open','pay','confirm','download','logout','profiles-open','profiles-more','profiles-back'].map(id=>elements[id]),body:{append(){}},createElement(){return {click(){downloaded.push({href:this.href,name:this.download})},remove(){}}}};
+  const document={hidden:false,addEventListener(k,f){docEvents[k]=f},getElementById:id=>elements[id],querySelectorAll:()=>['prepare','open','pay','confirm','download','logout','profiles-open','profiles-more','profiles-back','books-open','books-more'].map(id=>elements[id]),body:{append(){}},createElement(){return {click(){downloaded.push({href:this.href,name:this.download})},remove(){}}}};
   const window={addEventListener(k,f){windowEvents[k]=f},location:{assign(url){navigated.push(url)}}};
   elements.lifecycle={document,docEvents,windowEvents};
   const sessionStorage={getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)};
@@ -205,5 +205,26 @@ async function click(e,id){await e[id].onclick();}
  let releaseProfiles;queue.push({path:'profiles',data:{profiles:[{child_id:9,name:'Тест',age:7}],next_after_child_id:null},wait:new Promise(r=>releaseProfiles=r)});
  const oldProfiles=click(e,'profiles-open');await tick();reply('logout',{status:'signed-out'});await click(e,'logout');releaseProfiles();await oldProfiles;
  assert(e['profile-picker'].hidden);assert.equal(e['profile-choice'].children.length,0);assert(e.entry.hidden);
+ // Select the earlier of two independent books, including a cursor over filtered candidates.
+ storage.clear();reply('session-status',{status:'authenticated'});e=load();await tick();
+ reply('profiles',{profiles:[{child_id:9,name:'Тест',age:7},{child_id:12,name:'Тест',age:7}],next_after_child_id:null});await click(e,'profiles-open');
+ e['profile-choice'].value='9';e['profile-choice'].change();
+ reply('books',{books:[{story_id:11,order_id:21,title:'Первая',episode_number:1,can_continue:true}],next_after_story_id:15});await click(e,'books-open');
+ assert.equal(calls.at(-1).headers['X-Legend-Session-Generation'],'a'.repeat(64));assert.deepEqual(calls.at(-1).body,{child_id:9});
+ reply('books',{books:[{story_id:17,order_id:27,title:'Другая',episode_number:1,can_continue:true},{story_id:18,order_id:28,title:'Без текста',episode_number:1,can_continue:false}],next_after_story_id:null});await click(e,'books-more');
+ assert.deepEqual(calls.at(-1).body,{child_id:9,after_story_id:15});assert(e['book-choice'].children.at(-1).disabled);
+ e['book-choice'].value='18';const beforeBook=calls.length;await submit(e);assert.equal(calls.length,beforeBook);
+ e['book-choice'].value='11';reply('prepare',{order_id:64,money:{version:1,currency:'RUB',minor_units:35000}});await submit(e);
+ assert.equal(calls.at(-1).body.story_mode,'continue');assert.equal(calls.at(-1).body.source_story_id,11);assert.equal(calls.at(-1).body.child_id,9);assert.equal(e['book-choice'].children.length,0);
+ // A late response for the first child must not become selectable under the second child.
+ storage.clear();reply('session-status',{status:'authenticated'});e=load();await tick();
+ reply('profiles',{profiles:[{child_id:9,name:'Тест',age:7},{child_id:12,name:'Тест',age:7}],next_after_child_id:null});await click(e,'profiles-open');
+ e['profile-choice'].value='9';e['profile-choice'].change();
+ let releaseBooks;queue.push({path:'books',data:{books:[{story_id:11,order_id:21,title:'Первая',episode_number:1,can_continue:true}],next_after_story_id:null},wait:new Promise(r=>releaseBooks=r)});
+ const oldBooks=click(e,'books-open');await tick();e['profile-choice'].value='12';e['profile-choice'].change();releaseBooks();await oldBooks;
+ assert(e['book-picker'].hidden);assert.equal(e['book-choice'].children.length,0);
+ reply('books',{books:[],next_after_story_id:null});await click(e,'books-open');
+ assert.deepEqual(calls.at(-1).body,{child_id:12});reply('prepare',{order_id:65,money:{version:1,currency:'RUB',minor_units:35000}});await submit(e);
+ assert.equal(calls.at(-1).body.story_mode,'new');assert.equal(calls.at(-1).body.child_id,12);assert(!('source_story_id' in calls.at(-1).body));
  assert.equal(queue.length,0);console.log('PASS: existing checkout contracts plus foreground/BFCache revalidation, current invoice before navigation, refund/foreign payment denied, late invoice/PDF discarded, logout remains closed. Node VM, mock DOM/HTTP.');
 })().catch(e=>{console.error(e);process.exitCode=1});
