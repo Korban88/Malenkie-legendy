@@ -40,10 +40,11 @@ async function checkSession(){
  if(!storageOk||signedOut||document.hidden)return;
  const epoch=sessionEpoch;
  try{
-  const r=await post('session-status',state.order_id?{order_id:state.order_id}:{});
+  const r=await post('session-status',state.order_id?{order_id:state.order_id}:state.request_id?{client_request_id:state.request_id}:{});
   if(epoch!==sessionEpoch)return;
   if(r.status!=='authenticated')throw Error('session');
   if(state.order_id){if(r.order_id!==state.order_id||!validQuote(r))throw Error('quote');save({...state,minor_units:r.money.minor_units});}
+  if(!state.order_id&&state.request_id&&r.order_id!==undefined){if(!validQuote(r))throw Error('quote');save({...state,order_id:r.order_id,minor_units:r.money.minor_units});}
   authenticated=true;
   if(state.order_id){showOrder();report('Заказ восстановлен. Проверьте оплату или получите PDF.');}
   else{$('entry').hidden=false;report(state.request_id?'Предыдущий запрос мог сохраниться. Повторите ту же анкету, не меняя ответы.':'Подготовьте тестовый заказ.');}

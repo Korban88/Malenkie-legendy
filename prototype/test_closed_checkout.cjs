@@ -99,5 +99,18 @@ async function click(e,id){await e[id].onclick();}
  queue.push({path:'session-status',data:{status:'authenticated'},wait:delay});e=load();
  reply('logout',{status:'signed-out'});await click(e,'logout');release();await tick();
  assert(e.entry.hidden);assert(e.order.hidden);assert.match(e.status.textContent,/Вы вышли/);
+ // A committed prepare whose response was lost must be restored by its request ID without replaying the questionnaire.
+ storage.set(key,JSON.stringify({request_id:'a'.repeat(32)}));
+ const beforeReadback=calls.length;
+ reply('session-status',{status:'authenticated',order_id:91,money:{version:1,currency:'RUB',minor_units:35000}});
+ e=load();await tick();await tick();
+ assert(!e.order.hidden);assert(e.entry.hidden);assert.match(e.quote.textContent,/91/);
+ assert.equal(JSON.parse(storage.get(key)).order_id,91);
+ assert.equal(calls.length,beforeReadback+1);
+ assert.deepEqual(calls[beforeReadback].body,{client_request_id:'a'.repeat(32)});
+ // Missing/foreign request never reveals a quote.
+ storage.set(key,JSON.stringify({request_id:'b'.repeat(32)}));
+ reply('session-status',{status:'authenticated'});e=load();await tick();
+ assert(e.order.hidden);assert(!e.entry.hidden);assert.equal(JSON.parse(storage.get(key)).order_id,undefined);
  assert.equal(queue.length,0);console.log('PASS: existing checkout contracts plus foreground/BFCache revalidation, current invoice before navigation, refund/foreign payment denied, late invoice/PDF discarded, logout remains closed. Node VM, mock DOM/HTTP.');
 })().catch(e=>{console.error(e);process.exitCode=1});

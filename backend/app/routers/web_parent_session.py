@@ -89,30 +89,54 @@ class BrowserOrder(BaseModel):
 class BrowserSessionStatus(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     order_id: int | None = Field(default=None, gt=0, le=2147483647)
+    client_request_id: str | None = Field(default=None, pattern=r'^[a-f0-9]{32}$')
+
+    @model_validator(mode='after')
+    def one_lookup(self):
+        if self.order_id is not None and self.client_request_id is not None:
+            raise ValueError('Choose one order lookup')
+        return self
 
 
 def _owned_order_status(payload: BrowserSessionStatus, subject: str, db: Session) -> dict:
-    """Only restore the quote of the currently authenticated family."""
+    """Recover a committed checkout without replaying the family questionnaire."""
     from ..models import Child, Order, User
     from ..money import Money
+    from ..services.payment_service import prepared_input_digest
 
     result = {'status': 'authenticated'}
-    if payload.order_id is None:
+    if payload.order_id is None and payload.client_request_id is None:
         return result
-    row = db.execute(select(Order.id, Order.amount_rub).join(
-        User, Order.user_id == User.id).join(Child, Order.child_id == Child.id).where(
-        Order.id == payload.order_id, User.external_id == 'web:' + subject,
-        User.channel == 'web', Child.user_id == User.id,
-        Order.provider == 'link', Order.tariff == 'story')).one_or_none()
-    db.rollback()
-    if row is None:
-        raise HTTPException(404, 'Order unavailable', headers={'Cache-Control': 'no-store'})
-    order_id, amount_rub = row
+    query = select(Order).join(User, Order.user_id == User.id).join(
+        Child, Order.child_id == Child.id).where(
+        User.external_id == 'web:' + subject, User.channel == 'web',
+        Child.user_id == User.id, Order.provider == 'link', Order.tariff == 'story')
+    if payload.order_id is not None:
+        query = query.where(Order.id == payload.order_id)
+    else:
+        query = query.where(Order.meta['web_checkout_v1']['client_request_id'].as_string() == payload.client_request_id)
     try:
-        money = Money.from_rubles(amount_rub).to_metadata()
-    except ValueError:
+        rows = db.scalars(query.limit(2)).all()
+        if not rows:
+            if payload.client_request_id is not None:
+                return result
+            raise HTTPException(404, 'Order unavailable', headers={'Cache-Control': 'no-store'})
+        if len(rows) != 1:
+            raise ValueError('Ambiguous checkout')
+        order = rows[0]
+        if payload.client_request_id is not None and order.status == 'created':
+            expected = order.meta.get('prepared_input_v1')
+            actual = prepared_input_digest(order.meta, order_id=order.id,
+                owner_id=order.user_id, child_id=order.child_id, tariff=order.tariff,
+                amount_rub=order.amount_rub, provider=order.provider)
+            if expected != actual:
+                raise ValueError('Prepared checkout integrity mismatch')
+        money = Money.from_rubles(order.amount_rub).to_metadata()
+        return {**result, 'order_id': order.id, 'money': money}
+    except (ValueError, TypeError):
         raise HTTPException(409, 'Order unavailable', headers={'Cache-Control': 'no-store'}) from None
-    return {**result, 'order_id': order_id, 'money': money}
+    finally:
+        db.rollback()
 
 
 class BrowserConfirmation(BaseModel):

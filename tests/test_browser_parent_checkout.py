@@ -72,6 +72,14 @@ def test_parent_session_prepares_owned_order(request, monkeypatch, fixture, corr
                                  "money": original["money"]}
         assert other.post(status_path, headers=headers, json={"order_id": original["order_id"]}).status_code == 404
         assert client.post(status_path, headers=headers, json={"order_id": True}).status_code == 422
+        lookup = {"client_request_id": payload["client_request_id"]}
+        recovered = client.post(status_path, headers=headers, json=lookup)
+        assert recovered.status_code == 200 and recovered.headers["cache-control"] == "no-store"
+        assert recovered.json() == status.json()
+        assert other.post(status_path, headers=headers, json=lookup).json() == {"status": "authenticated"}
+        assert client.post(status_path, headers=headers, json={"client_request_id": "b" * 32}).json() == {"status": "authenticated"}
+        assert client.post(status_path, headers=headers, json={"client_request_id": "invalid"}).status_code == 422
+        assert client.post(status_path, headers=headers, json={**lookup, "order_id": original["order_id"]}).status_code == 422
         with Session(engine) as db:
             order = db.get(Order, original["order_id"])
             meta = dict(order.meta)
@@ -90,6 +98,8 @@ def test_parent_session_prepares_owned_order(request, monkeypatch, fixture, corr
                 meta.pop("prepared_input_v1")
             order.meta = meta
             db.commit()
+        readback = client.post(status_path, headers=headers, json=lookup)
+        assert readback.status_code == (200 if corruption == "none" else 409)
         replay = client.post(prepare_path, headers=headers, json=payload)
         assert replay.status_code == (200 if corruption == "none" else 409), replay.text
         if corruption == "none":
