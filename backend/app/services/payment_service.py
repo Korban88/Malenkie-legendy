@@ -108,6 +108,13 @@ def create_order(
             raise ValueError('Invalid source book')
         source = story_source(db, {'external_user_id': external_user_id, 'channel': channel,
                                    'child_id': child_id}, source_story_id, verify_pdf=True)
+        if questionnaire is not None:
+            # Prepared RUB web orders must use the same verified receipt gate
+            # as the private browser library. Keep legacy non-web flows intact.
+            from .web_test_invoice import require_verified_test_invoice
+            if source.Order.provider != 'link' or source.Order.tariff != 'story':
+                raise ValueError('Source book is unavailable for this child')
+            require_verified_test_invoice(db, source.Order)
 
     snapshot = None
     if questionnaire is not None:

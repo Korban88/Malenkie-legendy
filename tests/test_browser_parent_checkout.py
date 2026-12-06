@@ -466,13 +466,20 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
                            json=selection).status_code == 401
         assert client.post(library, headers=headers, json={**selection, "owner_id": args["owner_id"]}).status_code == 422
         assert client.post(library, headers=headers, json={**selection, "after_story_id": saved_id}).json() == empty_page
+        continuation = {**selection, "tariff": "story", "story_mode": "continue",
+            "source_story_id": saved_id, "client_request_id": "b"*32,
+            "questionnaire": {"purpose": "bedtime", "style": "adventure", "image_style": "watercolor"}}
+        prepare = "/api/web/prepare"
+        assert other.post(prepare, headers=headers, json=continuation).status_code == 404
         with Session(engine) as db:
             order = db.get(Order, body["order_id"])
             original_meta = dict(order.meta)
             order.meta = {**original_meta, "yookassa_test_receipt_v1": {}}
             db.commit()
         assert client.post(library, headers=headers, json=selection).json() == empty_page
+        assert client.post(prepare, headers=headers, json=continuation).status_code == 409
         with Session(engine) as db:
+            assert db.scalar(select(func.count()).select_from(Order)) == 1
             order = db.get(Order, body["order_id"])
             order.meta = original_meta
             ready = db.get(Story, saved_id)
@@ -489,6 +496,15 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
         with Session(engine) as db:
             db.get(Story, saved_id).story_text = original_text
             db.commit()
+        continued = client.post(prepare, headers=headers, json=continuation)
+        assert continued.status_code == 200, continued.text
+        continued_id = continued.json()["order_id"]
+        assert client.post(prepare, headers=headers, json=continuation).json()["order_id"] == continued_id
+        with Session(engine) as db:
+            order = db.get(Order, continued_id)
+            assert order.status == "created"
+            assert order.meta["series_v1"]["parent_story_id"] == saved_id
+            assert order.meta["questionnaire_v1"]["source_story_id"] == saved_id
         assert client.post(download, json=body).status_code == 403
         assert other.post(download, headers=headers, json=body).status_code == 404
         assert other.post(download, headers=headers, json={**body, "owner_id": args["owner_id"]}).status_code == 422
@@ -497,6 +513,8 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
         assert client.post("/api/web/confirm-test-payment", headers=headers, json=body).json()["status"] == "refunded"
         assert client.post(download, headers=headers, json=body).status_code == 404
         assert client.post(library, headers=headers, json=selection).json() == empty_page
+        assert client.post(prepare, headers=headers,
+                           json={**continuation, "client_request_id": "c"*32}).status_code == 409
         client.post("/api/web/logout", headers=headers).raise_for_status()
         assert client.post(download, headers=headers, json=body).status_code == 401
         assert client.post(library, headers=headers, json=selection).status_code == 401
