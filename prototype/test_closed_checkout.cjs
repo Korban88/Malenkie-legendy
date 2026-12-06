@@ -7,13 +7,16 @@ const html = fs.readFileSync(require('node:path').join(__dirname,'closed-checkou
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 const key = 'legendkids.closed.checkout.v1';
 const storage = new Map(), calls = [], queue = [];
-let downloaded = [];
+let downloaded = [], navigated = [];
 function load(){
   const elements = Object.fromEntries([...html.matchAll(/\bid="([^"]+)"/g)].map(m=>[m[1],{value:'',hidden:false,disabled:false,textContent:'',removeAttribute(k){delete this[k]},addEventListener(k,f){this[k]=f}}]));
   elements.entry.hidden=true; elements.order.hidden=true; elements.pay.hidden=true;
   Object.assign(elements.form,{reset(){for(const id of ['name','age','note'])elements[id].value=''}});
   elements.gender.value='neutral'; elements.purpose.value='bedtime'; elements.genre.value='magic'; elements.art.value='watercolor';
-  const document={getElementById:id=>elements[id],querySelectorAll:()=>['prepare','open','confirm','download','logout'].map(id=>elements[id]),body:{append(){}},createElement(){return {click(){downloaded.push({href:this.href,name:this.download})},remove(){}}}};
+  const docEvents={},windowEvents={};
+  const document={hidden:false,addEventListener(k,f){docEvents[k]=f},getElementById:id=>elements[id],querySelectorAll:()=>['prepare','open','pay','confirm','download','logout'].map(id=>elements[id]),body:{append(){}},createElement(){return {click(){downloaded.push({href:this.href,name:this.download})},remove(){}}}};
+  const window={addEventListener(k,f){windowEvents[k]=f},location:{assign(url){navigated.push(url)}}};
+  elements.lifecycle={document,docEvents,windowEvents};
   const sessionStorage={getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)};
   const fetch=async (path,options)=>{
     assert(path.startsWith('/api/web/'));assert.equal(options.method,'POST');assert.equal(options.credentials,'same-origin');assert.equal(options.cache,'no-store');assert.equal(options.redirect,'error');
@@ -21,7 +24,7 @@ function load(){
     if(item.wait)await item.wait;
     if(item.fail)throw Error('network');return new Response(item.pdf?item.data:JSON.stringify(item.data??{}),{status:item.status??200,headers:{'content-type':item.pdf?'application/pdf':'application/json'}});
   };
-  vm.runInNewContext(script,{document,sessionStorage,fetch,crypto:webcrypto,URL,setTimeout:(f)=>f(),Number,JSON,Error});
+  vm.runInNewContext(script,{document,window,sessionStorage,fetch,crypto:webcrypto,URL,setTimeout:(f)=>f(),Number,JSON,Error});
   return elements;
 }
 function reply(path,data,status=200){queue.push({path,data,status})}
@@ -36,7 +39,7 @@ async function click(e,id){await e[id].onclick();}
  assert.equal(e.order.hidden,false);assert.match(e.quote.textContent,/350/);
  const attempts=calls.filter(c=>c.path.endsWith('/prepare'));assert.equal(attempts.length,2);assert.equal(attempts[0].body.client_request_id,attempts[1].body.client_request_id);assert.equal(attempts[0].body.story_mode,'new');assert.equal(attempts[0].body.questionnaire.purpose,'bedtime');assert.deepEqual(Object.keys(JSON.parse(storage.get(key))).sort(),['minor_units','order_id','request_id']);
  reply('open-test-invoice',{order_id:31,status:'payment_required',payment_url:'https://yoomoney.ru.evil.invalid/'});await click(e,'open');assert(e.pay.hidden);assert(!e.pay.href);
- reply('open-test-invoice',{order_id:31,status:'payment_required',payment_url:'https://yoomoney.ru/test-only'});await click(e,'open');assert.equal(e.pay.href,'https://yoomoney.ru/test-only');
+ reply('open-test-invoice',{order_id:31,status:'payment_required',payment_url:'https://yoomoney.ru/test-only'});await click(e,'open');assert(!e.pay.hidden);assert(!e.pay.href);
  // A different family must not see the saved order/quote.
  reply('session-status',{},404);e=load();await tick();assert(e.entry.hidden);assert(e.order.hidden);assert.equal(e.quote.textContent,'');
  // Restore price from the server, not from editable tab storage.
@@ -62,12 +65,39 @@ async function click(e,id){await e[id].onclick();}
  reply('confirm-test-payment',{order_id:31,status:'paid'});await click(e,'confirm');assert.match(e.status.textContent,/Оплата подтверждена/);
  queue.push({path:'download-book',pdf:true,data:'bad'});await click(e,'download');assert.equal(downloaded.length,0);
  for(let i=0;i<2;i++){queue.push({path:'download-book',pdf:true,data:'%PDF-test'});await click(e,'download');}assert.equal(downloaded.length,2);assert(downloaded.every(x=>x.name==='legendkids.pdf'));
+ // A payment action must query the current server state rather than expose an old URL.
+ const goodInvoice={order_id:31,status:'payment_required',payment_url:'https://yoomoney.ru/test-only'};
+ reply('open-test-invoice',goodInvoice);await click(e,'open');assert(!e.pay.hidden);assert(!e.pay.href);
+ reply('open-test-invoice',goodInvoice);await click(e,'pay');assert.deepEqual(navigated,['https://yoomoney.ru/test-only']);
+ reply('open-test-invoice',goodInvoice);await click(e,'open');
+ reply('open-test-invoice',{order_id:31,status:'refunded'});await click(e,'pay');assert.equal(navigated.length,1);assert(e.pay.hidden);assert.match(e.status.textContent,/возвращена/);
+ reply('open-test-invoice',goodInvoice);await click(e,'open');
+ reply('open-test-invoice',{},404);reply('session-status',{},404);await click(e,'pay');assert.equal(navigated.length,1);assert(e.order.hidden);assert(!e.pay.href);
+ reply('session-status',verifiedQuote);e=load();await tick();
+ // Hide immediately even during an outstanding request; discard its late response.
+ let releaseInvoice;const invoiceDelay=new Promise(r=>releaseInvoice=r);
+ queue.push({path:'open-test-invoice',data:goodInvoice,wait:invoiceDelay});
+ const outstanding=click(e,'open');await tick();
+ e.lifecycle.document.hidden=true;e.lifecycle.docEvents.visibilitychange();assert(e.order.hidden);assert(e.pay.hidden);assert.equal(e.quote.textContent,'');
+ e.lifecycle.document.hidden=false;reply('session-status',{},404);e.lifecycle.docEvents.visibilitychange();
+ releaseInvoice();await outstanding;await tick();await tick();assert(e.order.hidden);assert(e.pay.hidden);assert.equal(navigated.length,1);
+ // Return to the same owner through foreground/BFCache: never restore an old URL.
+ reply('session-status',verifiedQuote);await e.lifecycle.windowEvents.focus();assert(!e.order.hidden);assert(e.pay.hidden);
+ reply('open-test-invoice',goodInvoice);await click(e,'open');e.lifecycle.windowEvents.pagehide();assert(e.order.hidden);assert(e.pay.hidden);
+ reply('session-status',verifiedQuote);e.lifecycle.windowEvents.pageshow({persisted:true});await tick();assert(!e.order.hidden);assert(e.pay.hidden);assert(!e.pay.href);
+ // A late download after tab invalidation must not expose the old PDF.
+ let releaseDownload;const downloadDelay=new Promise(r=>releaseDownload=r);
+ queue.push({path:'download-book',pdf:true,data:'%PDF-test',wait:downloadDelay});
+ const oldDownload=click(e,'download');await tick();e.lifecycle.document.hidden=true;e.lifecycle.docEvents.visibilitychange();e.lifecycle.document.hidden=false;reply('session-status',{},404);e.lifecycle.docEvents.visibilitychange();
+ releaseDownload();await oldDownload;await tick();await tick();assert.equal(downloaded.length,2);assert(e.order.hidden);
+ reply('session-status',verifiedQuote);e=load();await tick();
  reply('logout',{status:'signed-out'});await click(e,'logout');assert.equal(storage.size,0);assert.equal(e.entry.hidden,true);
+ const afterLogout=calls.length;e.lifecycle.windowEvents.focus();e.lifecycle.windowEvents.pageshow({persisted:true});await tick();assert.equal(calls.length,afterLogout);assert(e.order.hidden);
  storage.set(key,'invalid JSON');e=load();assert(e.entry.hidden);reply('logout',{status:'signed-out'});await click(e,'logout');assert.equal(storage.size,0);
  // A late successful session check must not reopen the form after logout.
  let release;const delay=new Promise(r=>release=r);
  queue.push({path:'session-status',data:{status:'authenticated'},wait:delay});e=load();
  reply('logout',{status:'signed-out'});await click(e,'logout');release();await tick();
  assert(e.entry.hidden);assert(e.order.hidden);assert.match(e.status.textContent,/Вы вышли/);
- assert.equal(queue.length,0);console.log('PASS: session gate, foreign quote hidden, authoritative price, logout with bad storage, late session result ignored, lost response/reload same key, hostile URL, safe URL, 503 retry, 404, non-PDF reject, two downloads. Node VM, mock DOM/HTTP.');
+ assert.equal(queue.length,0);console.log('PASS: existing checkout contracts plus foreground/BFCache revalidation, current invoice before navigation, refund/foreign payment denied, late invoice/PDF discarded, logout remains closed. Node VM, mock DOM/HTTP.');
 })().catch(e=>{console.error(e);process.exitCode=1});
