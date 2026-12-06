@@ -450,6 +450,45 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
             ready = db.get(Story, saved_id)
             assert book_release.require_complete_pdf(ready.pdf_url) == hashlib.sha256(first.content).hexdigest()
         assert client.post(download, headers=headers, json=body).content == first.content
+        # The family library must use the same verified receipt and file gate
+        # as download, not only the legacy paid/status markers.
+        library = "/api/web/books"
+        selection = {"child_id": profile.json()["child_id"]}
+        empty_page = {"books": [], "next_after_story_id": None}
+        listed = client.post(library, headers=headers, json=selection)
+        assert listed.status_code == 200 and listed.headers["cache-control"] == "private, no-store"
+        assert listed.json() == {"books": [{"story_id": saved_id, "order_id": body["order_id"],
+            "title": "Синтетическая проверка", "episode_number": 1, "can_continue": True}],
+            "next_after_story_id": None}
+        assert other.post(library, headers=headers, json=selection).json() == empty_page
+        assert client.post(library, json=selection).status_code == 403
+        assert client.post(library, headers={**headers, FORM_GENERATION_HEADER: "0"*64},
+                           json=selection).status_code == 401
+        assert client.post(library, headers=headers, json={**selection, "owner_id": args["owner_id"]}).status_code == 422
+        assert client.post(library, headers=headers, json={**selection, "after_story_id": saved_id}).json() == empty_page
+        with Session(engine) as db:
+            order = db.get(Order, body["order_id"])
+            original_meta = dict(order.meta)
+            order.meta = {**original_meta, "yookassa_test_receipt_v1": {}}
+            db.commit()
+        assert client.post(library, headers=headers, json=selection).json() == empty_page
+        with Session(engine) as db:
+            order = db.get(Order, body["order_id"])
+            order.meta = original_meta
+            ready = db.get(Story, saved_id)
+            original_url, original_text = ready.pdf_url, ready.story_text
+            ready.pdf_url = origin + "/files/stories/" + uuid.uuid4().hex + ".pdf"
+            db.commit()
+        assert client.post(library, headers=headers, json=selection).json() == empty_page
+        with Session(engine) as db:
+            ready = db.get(Story, saved_id)
+            ready.pdf_url = original_url
+            ready.story_text = ""
+            db.commit()
+        assert client.post(library, headers=headers, json=selection).json()["books"][0]["can_continue"] is False
+        with Session(engine) as db:
+            db.get(Story, saved_id).story_text = original_text
+            db.commit()
         assert client.post(download, json=body).status_code == 403
         assert other.post(download, headers=headers, json=body).status_code == 404
         assert other.post(download, headers=headers, json={**body, "owner_id": args["owner_id"]}).status_code == 422
@@ -457,8 +496,10 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
             "refunded_amount": {"value": "350.00", "currency": "RUB"}})
         assert client.post("/api/web/confirm-test-payment", headers=headers, json=body).json()["status"] == "refunded"
         assert client.post(download, headers=headers, json=body).status_code == 404
+        assert client.post(library, headers=headers, json=selection).json() == empty_page
         client.post("/api/web/logout", headers=headers).raise_for_status()
         assert client.post(download, headers=headers, json=body).status_code == 401
+        assert client.post(library, headers=headers, json=selection).status_code == 401
         assert calls == ["text", "images"]
 
 

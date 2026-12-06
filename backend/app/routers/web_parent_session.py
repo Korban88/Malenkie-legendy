@@ -112,6 +112,51 @@ def _owned_profiles(payload: BrowserProfiles, subject: str, db: Session) -> dict
         db.rollback()
 
 
+class BrowserBooks(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    child_id: int = Field(gt=0, le=2147483647)
+    after_story_id: int | None = Field(default=None, gt=0, le=2147483647)
+
+
+def _owned_books(payload: BrowserBooks, subject: str, db: Session) -> dict:
+    from ..book_release import require_complete_pdf
+    from ..models import Child, Order, Story, User
+    from ..services.web_test_invoice import require_verified_test_invoice
+
+    # Bound the number of potentially expensive PDF checks per request. The
+    # cursor advances over candidates, including unavailable books.
+    page_size = 5
+    query = select(Story, Order).join(Order, Story.order_id == Order.id).join(
+        Child, Story.child_id == Child.id).join(User, Order.user_id == User.id).where(
+        User.external_id == 'web:' + subject, User.channel == 'web',
+        Child.user_id == User.id, Order.child_id == Child.id,
+        Story.child_id == payload.child_id, Order.provider == 'link',
+        Order.tariff == 'story', Order.status == 'paid', Story.status == 'ready',
+        Story.pdf_url != '', Order.provider_payment_id != '')
+    if payload.after_story_id is not None:
+        query = query.where(Story.id > payload.after_story_id)
+    try:
+        rows = db.execute(query.order_by(Story.id).limit(page_size + 1)
+                          .with_for_update(of=Order).execution_options(populate_existing=True)).all()
+        books = []
+        for story, order in rows[:page_size]:
+            try:
+                require_verified_test_invoice(db, order)
+            except ValueError:
+                continue
+            try:
+                require_complete_pdf(story.pdf_url)
+            except Exception:
+                continue
+            books.append({'story_id': story.id, 'order_id': order.id,
+                          'title': story.title or '', 'episode_number': story.episode_number,
+                          'can_continue': bool((story.story_text or '').strip())})
+        return {'books': books, 'next_after_story_id': rows[page_size - 1][0].id
+                if len(rows) > page_size else None}
+    finally:
+        db.rollback()
+
+
 class BrowserSessionStatus(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     order_id: int | None = Field(default=None, gt=0, le=2147483647)
@@ -404,6 +449,13 @@ def make_parent_router(origin: str, *, test_generate=None) -> APIRouter:
     def profiles(payload: BrowserProfiles, request: Request, response: Response,
                  db: Session = Depends(get_db)):
         result = _owned_profiles(payload, _subject(request, db, bind_form=True), db)
+        response.headers['Cache-Control'] = 'private, no-store'
+        return result
+
+    @router.post('/api/web/books', dependencies=[Depends(same_origin)])
+    def books(payload: BrowserBooks, request: Request, response: Response,
+              db: Session = Depends(get_db)):
+        result = _owned_books(payload, _subject(request, db, bind_form=True), db)
         response.headers['Cache-Control'] = 'private, no-store'
         return result
 
