@@ -34,7 +34,7 @@ function report(s){$('status').textContent=s;}
 function save(next){sessionStorage.setItem(KEY,JSON.stringify(next));state=next;}
 function showOrder(){if(!idOk(state.order_id))return;$('entry').hidden=true;$('form').reset();$('order').hidden=false;$('quote').textContent='Тестовый заказ № '+state.order_id+'. Сумма при оформлении: '+(state.minor_units/100).toLocaleString('ru-RU')+' ₽.';}
 try{const raw=sessionStorage.getItem(KEY);if(raw){const v=JSON.parse(raw);if(!v||!/^[a-f0-9]{32}$/.test(v.request_id)||(v.order_id!==undefined&&(!idOk(v.order_id)||!Number.isSafeInteger(v.minor_units)||v.minor_units<=0)))throw Error('storage');state=v;}}catch{storageOk=false;report('Не удалось восстановить состояние вкладки. Не создавайте новый заказ.');}
-async function post(route,body,pdf=false){const epoch=sessionEpoch;const headers={'Content-Type':'application/json'};if(route==='first-profile'||route==='prepare'){if(!generationOk(formGeneration)){const e=Error('session');e.status=401;throw e;}headers['X-Legend-Session-Generation']=formGeneration;}const r=await fetch('/api/web/'+route,{method:'POST',credentials:'same-origin',cache:'no-store',redirect:'error',headers,body:JSON.stringify(body)});if(epoch!==sessionEpoch)throw Error('stale');if(!r.ok){const e=Error('http');e.status=r.status;throw e;}if(pdf){if(!/^application\/pdf(?:;|$)/i.test(r.headers.get('content-type')||''))throw Error('pdf');const b=await r.blob();if(await b.slice(0,5).text()!=='%PDF-')throw Error('pdf');if(epoch!==sessionEpoch)throw Error('stale');return b;}const result=await r.json();if(epoch!==sessionEpoch)throw Error('stale');if(route==='session-status')return {...result,formGeneration:r.headers.get('x-legend-session-generation')};return result;}
+async function post(route,body,pdf=false,signal=undefined){const epoch=sessionEpoch;const headers={'Content-Type':'application/json'};if(route==='first-profile'||route==='prepare'){if(!generationOk(formGeneration)){const e=Error('session');e.status=401;throw e;}headers['X-Legend-Session-Generation']=formGeneration;}const r=await fetch('/api/web/'+route,{method:'POST',credentials:'same-origin',cache:'no-store',redirect:'error',headers,body:JSON.stringify(body),signal});if(epoch!==sessionEpoch)throw Error('stale');if(!r.ok){const e=Error('http');e.status=r.status;throw e;}if(pdf){if(!/^application\/pdf(?:;|$)/i.test(r.headers.get('content-type')||''))throw Error('pdf');const b=await r.blob();if(await b.slice(0,5).text()!=='%PDF-')throw Error('pdf');if(epoch!==sessionEpoch)throw Error('stale');return b;}const result=await r.json();if(epoch!==sessionEpoch)throw Error('stale');if(route==='session-status')return {...result,formGeneration:r.headers.get('x-legend-session-generation')};return result;}
 function lock(){authenticated=false;formGeneration=null;$('entry').hidden=true;$('order').hidden=true;$('form').reset();$('quote').textContent='';clearPay();}
 function validQuote(r){return idOk(r.order_id)&&r.money?.version===1&&r.money.currency==='RUB'&&Number.isSafeInteger(r.money.minor_units)&&r.money.minor_units>0;}
 async function checkSession(){
@@ -68,6 +68,12 @@ $('open').onclick=()=>run(async()=>{clearPay();const r=await post('open-test-inv
 $('pay').onclick=()=>run(async()=>{if($('pay').hidden)return;clearPay();const r=await post('open-test-invoice',body());if(r.order_id!==state.order_id)throw Error('order');if(r.status==='payment_required'){window.location.assign(paymentUrl(r.payment_url));}else if(r.status==='verification_required')report('Счёт уже существует. Проверьте оплату.');else if(r.status==='refunded')report('Оплата возвращена. Книга недоступна.');else throw Error('status');});
 $('confirm').onclick=()=>run(async()=>{clearPay();const r=await post('confirm-test-payment',body());if(r.order_id!==state.order_id)throw Error('order');if(r.status==='paid')report('Оплата подтверждена. Книга может ещё готовиться. Попробуйте получить PDF.');else if(r.status==='refunded')report('Оплата возвращена. Книга недоступна.');else throw Error('status');});
 $('download').onclick=()=>run(async()=>{const blob=await post('download-book',body(),true);const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='legendkids.pdf';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);report('PDF получен.');});
+// Bound the entire revoke exchange, including a stalled response body. Abort is not proof of revocation.
+async function boundedLogout(){
+ const controller=new AbortController();let timer;
+ try{return await Promise.race([post('logout',{},false,controller.signal),new Promise((_,reject)=>{timer=setTimeout(()=>{controller.abort();reject(Error('logout timeout'));},10000);})]);}
+ finally{clearTimeout(timer);}
+}
 // Local closure is independent of an outstanding order/payment/download request.
 $('logout').onclick=async()=>{
  if(logoutBusy||logoutConfirmed)return;
@@ -76,7 +82,7 @@ $('logout').onclick=async()=>{
  let cleared=true;try{sessionStorage.removeItem(KEY);}catch{cleared=false;}
  report('Данные скрыты. Проверяем завершение сессии на сервере.');
  try{
-  const r=await post('logout',{});
+  const r=await boundedLogout();
   if(r.status!=='signed-out')throw Error('logout');
   logoutConfirmed=true;
   report(cleared?'Вы вышли. Для нового заказа войдите через закрытый вход.':'Сессия закрыта. Очистить состояние вкладки не удалось.');

@@ -13,18 +13,22 @@ function load(){
   elements.entry.hidden=true; elements.order.hidden=true; elements.pay.hidden=true;
   Object.assign(elements.form,{reset(){for(const id of ['name','age','note'])elements[id].value=''}});
   elements.gender.value='neutral'; elements.purpose.value='bedtime'; elements.genre.value='magic'; elements.art.value='watercolor';
-  const docEvents={},windowEvents={};
+  const docEvents={},windowEvents={}, timers=new Map();let nextTimer=0;
+  const setTimer=(fn,ms)=>{if(ms!==10000){fn();return 0;}const id=++nextTimer;timers.set(id,fn);return id;};
+  const clearTimer=id=>timers.delete(id);
+  elements.expireLogout=()=>{assert.equal(timers.size,1);const [id,fn]=timers.entries().next().value;timers.delete(id);fn();};
+  elements.pendingTimers=()=>timers.size;
   const document={hidden:false,addEventListener(k,f){docEvents[k]=f},getElementById:id=>elements[id],querySelectorAll:()=>['prepare','open','pay','confirm','download','logout'].map(id=>elements[id]),body:{append(){}},createElement(){return {click(){downloaded.push({href:this.href,name:this.download})},remove(){}}}};
   const window={addEventListener(k,f){windowEvents[k]=f},location:{assign(url){navigated.push(url)}}};
   elements.lifecycle={document,docEvents,windowEvents};
   const sessionStorage={getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)};
   const fetch=async (path,options)=>{
     assert(path.startsWith('/api/web/'));assert.equal(options.method,'POST');assert.equal(options.credentials,'same-origin');assert.equal(options.cache,'no-store');assert.equal(options.redirect,'error');
-    const body=JSON.parse(options.body);calls.push({path,body,headers:options.headers});const item=queue.shift();assert(item,'unexpected fetch');assert.equal(path,'/api/web/'+item.path);
+    const body=JSON.parse(options.body);calls.push({path,body,headers:options.headers,signal:options.signal});const item=queue.shift();assert(item,'unexpected fetch');assert.equal(path,'/api/web/'+item.path);
     if(item.wait)await item.wait;
-    if(item.fail)throw Error('network');return new Response(item.pdf?item.data:JSON.stringify(item.data??{}),{status:item.status??200,headers:{'content-type':item.pdf?'application/pdf':'application/json',...(item.path==='session-status'&&item.data?.status==='authenticated'?{'x-legend-session-generation':item.generation??'a'.repeat(64)}:{})}});
+    if(item.fail)throw Error('network');if(item.bodyWait)return {ok:true,json:()=>item.bodyWait};return new Response(item.pdf?item.data:JSON.stringify(item.data??{}),{status:item.status??200,headers:{'content-type':item.pdf?'application/pdf':'application/json',...(item.path==='session-status'&&item.data?.status==='authenticated'?{'x-legend-session-generation':item.generation??'a'.repeat(64)}:{})}});
   };
-  vm.runInNewContext(script,{document,window,sessionStorage,fetch,crypto:webcrypto,URL,setTimeout:(f)=>f(),Number,JSON,Error});
+  vm.runInNewContext(script,{document,window,sessionStorage,fetch,crypto:webcrypto,URL,AbortController,setTimeout:setTimer,clearTimeout:clearTimer,Number,JSON,Error});
   return elements;
 }
 function reply(path,data,status=200){queue.push({path,data,status})}
@@ -140,5 +144,23 @@ async function click(e,id){await e[id].onclick();}
   assert.match(e.status.textContent,/не подтверждён/);assert.equal(storage.size,0);
   resolvePdf();await pendingPdf;assert.equal(downloaded.length,downloadsBefore);assert.match(e.status.textContent,/не подтверждён/);
   reply('logout',{status:'signed-out'});await click(e,'logout');assert.match(e.status.textContent,/Вы вышли/);
+
+  // Deadline includes waiting for headers and reading a stalled JSON body.
+  for(const phase of ['headers','body']){
+    storage.set(key,JSON.stringify({request_id:'e'.repeat(32),order_id:31,minor_units:35000}));
+    reply('session-status',verifiedQuote);e=load();await tick();
+    let releaseLate;const late=new Promise(r=>releaseLate=r);
+    queue.push(phase==='headers'?{path:'logout',data:{status:'signed-out'},wait:late}:{path:'logout',bodyWait:late});
+    const pending=click(e,'logout');await tick();assert(e.logout.disabled);assert(e.order.hidden);
+    const signal=calls.at(-1).signal;assert(signal);assert(!signal.aborted);
+    e.expireLogout();await pending;assert(signal.aborted);assert(!e.logout.disabled);
+    assert.match(e.status.textContent,/не подтверждён/);assert.equal(e.pendingTimers(),0);
+    // Late success after timeout is not treated as confirmation; retry uses a distinct signal.
+    releaseLate({status:'signed-out'});await tick();await tick();
+    assert.match(e.status.textContent,/не подтверждён/);assert(e.order.hidden);
+    reply('logout',{status:'signed-out'});await click(e,'logout');
+    assert.match(e.status.textContent,/Вы вышли/);assert.notEqual(calls.at(-1).signal,signal);
+    assert.equal(e.pendingTimers(),0);
+  }
  assert.equal(queue.length,0);console.log('PASS: existing checkout contracts plus foreground/BFCache revalidation, current invoice before navigation, refund/foreign payment denied, late invoice/PDF discarded, logout remains closed. Node VM, mock DOM/HTTP.');
 })().catch(e=>{console.error(e);process.exitCode=1});
