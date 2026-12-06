@@ -117,5 +117,28 @@ async function click(e,id){await e[id].onclick();}
  reply('first-profile',{},401);await submit(e);assert(e.entry.hidden);assert.equal(e.name.value,'');assert.equal(calls.at(-1).headers['X-Legend-Session-Generation'],'a'.repeat(64));
  storage.clear();reply('session-status',{status:'authenticated'});e=load();await tick();
  reply('first-profile',{child_id:9});reply('prepare',{},401);await submit(e);assert(e.entry.hidden);assert.equal(e.name.value,'');assert.equal(calls.at(-2).headers['X-Legend-Session-Generation'],'a'.repeat(64));assert.equal(calls.at(-1).headers['X-Legend-Session-Generation'],'a'.repeat(64));
+  // Logout stays available during an outstanding request and closes locally before readback.
+  storage.set(key,JSON.stringify({request_id:'c'.repeat(32),order_id:31,minor_units:35000}));
+  reply('session-status',verifiedQuote);e=load();await tick();
+  let resolveConfirm,resolveLogout;
+  queue.push({path:'confirm-test-payment',data:{order_id:31,status:'paid'},wait:new Promise(r=>resolveConfirm=r)});
+  const pendingConfirm=click(e,'confirm');await tick();assert(!e.logout.disabled);
+  queue.push({path:'logout',data:{status:'signed-out'},wait:new Promise(r=>resolveLogout=r)});
+  const pendingLogout=click(e,'logout');await tick();
+  assert(e.entry.hidden);assert(e.order.hidden);assert.equal(e.quote.textContent,'');assert.equal(storage.size,0);
+  assert.match(e.status.textContent,/Проверяем завершение/);
+  const sent=calls.length;await click(e,'logout');assert.equal(calls.length,sent);
+  resolveConfirm();await pendingConfirm;assert.match(e.status.textContent,/Проверяем завершение/);assert(e.logout.disabled);
+  resolveLogout();await pendingLogout;assert.match(e.status.textContent,/Вы вышли/);
+  // A failed server logout must not reopen the form and can be retried while locally closed.
+  storage.set(key,JSON.stringify({request_id:'d'.repeat(32),order_id:31,minor_units:35000}));
+  reply('session-status',verifiedQuote);e=load();await tick();
+  let resolvePdf;const downloadsBefore=downloaded.length;
+  queue.push({path:'download-book',pdf:true,data:'%PDF-test',wait:new Promise(r=>resolvePdf=r)});
+  const pendingPdf=click(e,'download');await tick();assert(!e.logout.disabled);
+  queue.push({path:'logout',fail:true});await click(e,'logout');assert(!e.logout.disabled);assert(e.order.hidden);
+  assert.match(e.status.textContent,/не подтверждён/);assert.equal(storage.size,0);
+  resolvePdf();await pendingPdf;assert.equal(downloaded.length,downloadsBefore);assert.match(e.status.textContent,/не подтверждён/);
+  reply('logout',{status:'signed-out'});await click(e,'logout');assert.match(e.status.textContent,/Вы вышли/);
  assert.equal(queue.length,0);console.log('PASS: existing checkout contracts plus foreground/BFCache revalidation, current invoice before navigation, refund/foreign payment denied, late invoice/PDF discarded, logout remains closed. Node VM, mock DOM/HTTP.');
 })().catch(e=>{console.error(e);process.exitCode=1});
