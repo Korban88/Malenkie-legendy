@@ -9,7 +9,7 @@ const key = 'legendkids.closed.checkout.v1';
 const storage = new Map(), calls = [], queue = [];
 let downloaded = [], navigated = [];
 function load(){
-  const elements = Object.fromEntries([...html.matchAll(/\bid="([^"]+)"/g)].map(m=>[m[1],{value:'',hidden:false,disabled:false,textContent:'',removeAttribute(k){delete this[k]},addEventListener(k,f){this[k]=f}}]));
+  const elements = Object.fromEntries([...html.matchAll(/\bid="([^"]+)"/g)].map(m=>[m[1],{value:'',hidden:false,disabled:false,textContent:'',children:[],replaceChildren(){this.children=[]},append(x){this.children.push(x)},removeAttribute(k){delete this[k]},addEventListener(k,f){this[k]=f}}]));
   elements.entry.hidden=true; elements.order.hidden=true; elements.pay.hidden=true;
   Object.assign(elements.form,{reset(){for(const id of ['name','age','note','animal','color','hobby','place'])elements[id].value=''}});
   elements.gender.value='neutral'; elements.purpose.value='bedtime'; elements.genre.value='magic'; elements.art.value='watercolor';
@@ -18,7 +18,7 @@ function load(){
   const clearTimer=id=>timers.delete(id);
   elements.expireLogout=()=>{assert.equal(timers.size,1);const [id,fn]=timers.entries().next().value;timers.delete(id);fn();};
   elements.pendingTimers=()=>timers.size;
-  const document={hidden:false,addEventListener(k,f){docEvents[k]=f},getElementById:id=>elements[id],querySelectorAll:()=>['prepare','open','pay','confirm','download','logout'].map(id=>elements[id]),body:{append(){}},createElement(){return {click(){downloaded.push({href:this.href,name:this.download})},remove(){}}}};
+  const document={hidden:false,addEventListener(k,f){docEvents[k]=f},getElementById:id=>elements[id],querySelectorAll:()=>['prepare','open','pay','confirm','download','logout','profiles-open','profiles-more','profiles-back'].map(id=>elements[id]),body:{append(){}},createElement(){return {click(){downloaded.push({href:this.href,name:this.download})},remove(){}}}};
   const window={addEventListener(k,f){windowEvents[k]=f},location:{assign(url){navigated.push(url)}}};
   elements.lifecycle={document,docEvents,windowEvents};
   const sessionStorage={getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)};
@@ -192,5 +192,18 @@ async function click(e,id){await e[id].onclick();}
  storage.clear();reply('session-status',{status:'authenticated'});e=load();await tick();e.animal.value='Лиса';e.color.value='Зелёный';e.hobby.value='Рисование';e.place.value='Лес';
  reply('first-profile',{},401);await submit(e);assert(e.entry.hidden);
  for(const id of ['animal','color','hobby','place'])assert.equal(e[id].value,'');
+ // Existing profile: no bootstrap, exact owned ID, cursor and generation bound to the session.
+ storage.clear();reply('session-status',{status:'authenticated'});e=load();await tick();
+ reply('profiles',{profiles:[{child_id:9,name:'Тест',age:7}],next_after_child_id:9});await click(e,'profiles-open');
+ assert.equal(calls.at(-1).headers['X-Legend-Session-Generation'],'a'.repeat(64));assert(!e['profile-picker'].hidden);assert(e['first-fields'].disabled);
+ reply('profiles',{profiles:[{child_id:12,name:'Тест',age:7}],next_after_child_id:null});await click(e,'profiles-more');
+ assert.deepEqual(calls.at(-1).body,{after_child_id:9});assert(e['profiles-more'].hidden);assert.equal(e['profile-choice'].children.length,3);
+ const beforeChoice=calls.length;await submit(e);assert.equal(calls.length,beforeChoice);
+ e['profile-choice'].value='9';reply('prepare',{order_id:63,money:{version:1,currency:'RUB',minor_units:35000}});await submit(e);
+ assert.equal(calls.at(-1).path,'/api/web/prepare');assert.equal(calls.at(-1).body.child_id,9);assert.equal(calls.at(-1).body.story_mode,'new');assert(!('source_story_id' in calls.at(-1).body));assert.equal(e['profile-choice'].children.length,0);
+ storage.clear();reply('session-status',{status:'authenticated'});e=load();await tick();
+ let releaseProfiles;queue.push({path:'profiles',data:{profiles:[{child_id:9,name:'Тест',age:7}],next_after_child_id:null},wait:new Promise(r=>releaseProfiles=r)});
+ const oldProfiles=click(e,'profiles-open');await tick();reply('logout',{status:'signed-out'});await click(e,'logout');releaseProfiles();await oldProfiles;
+ assert(e['profile-picker'].hidden);assert.equal(e['profile-choice'].children.length,0);assert(e.entry.hidden);
  assert.equal(queue.length,0);console.log('PASS: existing checkout contracts plus foreground/BFCache revalidation, current invoice before navigation, refund/foreign payment denied, late invoice/PDF discarded, logout remains closed. Node VM, mock DOM/HTTP.');
 })().catch(e=>{console.error(e);process.exitCode=1});
