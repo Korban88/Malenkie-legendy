@@ -205,6 +205,15 @@ def _owned_order_status(payload: BrowserSessionStatus, subject: str, db: Session
         money = Money.from_rubles(order.amount_rub).to_metadata()
         result = {**result, 'order_id': order.id, 'money': money}
         if payload.client_request_id is not None:
+            result['checkout_status'] = order.status
+            if order.status == 'created':
+                # Only the owned, integrity-checked production snapshot.
+                snapshot = order.meta.get('questionnaire_v1')
+                if not isinstance(snapshot, dict) or snapshot.get('version') != 1:
+                    raise ValueError('Prepared questionnaire unavailable')
+                fields = ('child_name', 'age', 'gender', 'purpose', 'style', 'image_style',
+                          'favorite_animal', 'favorite_color', 'hobby', 'favorite_place', 'parent_note')
+                result['checkout_questionnaire'] = {key: snapshot.get(key) for key in fields}
             # The browser must compare the committed choice with its pending
             # session-bound digest before accepting a recovered quote.
             from ..services.story_lineage import saved_series

@@ -12,7 +12,7 @@ const storage = new Map(), calls = [], queue = [];
 let downloaded = [], navigated = [];
 function load(){
   const elements = Object.fromEntries([...html.matchAll(/\bid="([^"]+)"/g)].map(m=>[m[1],{value:'',hidden:false,disabled:false,textContent:'',children:[],replaceChildren(){this.children=[]},append(x){this.children.push(x)},removeAttribute(k){delete this[k]},addEventListener(k,f){this[k]=f}}]));
-  elements.entry.hidden=true; elements.order.hidden=true; elements.pay.hidden=true; elements['return-library'].hidden=true; elements['library-download'].hidden=true;
+  elements.entry.hidden=true; elements.order.hidden=true; elements.recovery.hidden=true; elements.pay.hidden=true; elements['return-library'].hidden=true; elements['library-download'].hidden=true;
   Object.assign(elements.form,{reset(){for(const id of ['name','age','note','animal','color','hobby','place'])elements[id].value='';for(const [id,value] of Object.entries({gender:'neutral',purpose:'bedtime',genre:'magic',art:'watercolor'}))elements[id].value=value;}});
   elements.gender.value='neutral'; elements.purpose.value='bedtime'; elements.genre.value='magic'; elements.art.value='watercolor';
   const docEvents={},windowEvents={}, timers=new Map();let nextTimer=0;
@@ -20,7 +20,7 @@ function load(){
   const clearTimer=id=>timers.delete(id);
   elements.expireLogout=()=>{assert.equal(timers.size,1);const [id,fn]=timers.entries().next().value;timers.delete(id);fn();};
   elements.pendingTimers=()=>timers.size;
-  const document={hidden:false,addEventListener(k,f){docEvents[k]=f},getElementById:id=>elements[id],querySelectorAll:()=>['prepare','open','pay','confirm','download','logout','profiles-open','profiles-more','profiles-back','books-open','books-more','download-library','return-library'].map(id=>elements[id]),body:{append(){}},createElement(){return {click(){downloaded.push({href:this.href,name:this.download})},remove(){}}}};
+  const document={hidden:false,addEventListener(k,f){docEvents[k]=f},getElementById:id=>elements[id],querySelectorAll:()=>['prepare','accept-recovery','open','pay','confirm','download','logout','profiles-open','profiles-more','profiles-back','books-open','books-more','download-library','return-library'].map(id=>elements[id]),body:{append(){}},createElement(){return {click(){downloaded.push({href:this.href,name:this.download})},remove(){}}}};
   const window={addEventListener(k,f){windowEvents[k]=f},location:{assign(url){navigated.push(url)}}};
   elements.lifecycle={document,docEvents,windowEvents};
   const sessionStorage={getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)};
@@ -108,7 +108,7 @@ async function click(e,id){await e[id].onclick();}
  // A committed prepare whose response was lost must be restored by its request ID without replaying the questionnaire.
  storage.set(key,JSON.stringify({request_id:'a'.repeat(32)}));
  const beforeReadback=calls.length;
- reply('session-status',{status:'authenticated',order_id:91,money:{version:1,currency:'RUB',minor_units:35000}});
+ reply('session-status',{status:'authenticated',checkout_status:'paid',order_id:91,money:{version:1,currency:'RUB',minor_units:35000}});
  e=load();await tick();await tick();
  assert(!e.order.hidden);assert(e.entry.hidden);assert.match(e.quote.textContent,/91/);
  assert.equal(JSON.parse(storage.get(key)).order_id,91);
@@ -429,7 +429,8 @@ async function click(e,id){await e[id].onclick();}
  // If the server did persist the order, restore it instead of requiring a new prepare.
  x=await laterHero();queue.push({path:'prepare',fail:true});await submit(x);
  const pendingReadback=storage.get(key);
- const recoveredQuote={status:'authenticated',order_id:80,money:{version:1,currency:'RUB',minor_units:35000}};
+ const recoveryQuestionnaire={child_name:'Synthetic',age:7,gender:'neutral',purpose:'bedtime',style:'magic',image_style:'watercolor',favorite_animal:null,favorite_color:null,hobby:null,favorite_place:null,parent_note:'Synthetic saved answers'};
+ const recoveredQuote={status:'authenticated',checkout_status:'created',checkout_questionnaire:recoveryQuestionnaire,order_id:80,money:{version:1,currency:'RUB',minor_units:35000}};
  const choice={child_id:21,story_mode:'continue',source_story_id:101};
  for(const wrong of [undefined,{...choice,source_story_id:202},{...choice,child_id:22},{...choice,story_mode:'new',source_story_id:null}]){
   reply('session-status',{...recoveredQuote,checkout_choice:wrong});
@@ -439,7 +440,16 @@ async function click(e,id){await e[id].onclick();}
  queue.push({path:'session-status',data:{...recoveredQuote,checkout_choice:choice},generation:'b'.repeat(64)});
  x=load();await tick();await tick();assert(x.order.hidden);assert.equal(storage.get(key),pendingReadback);
  reply('session-status',{...recoveredQuote,checkout_choice:choice});
- x=load();await tick();await tick();assert(!x.order.hidden);assert.deepEqual(Object.keys(JSON.parse(storage.get(key))).sort(),['minor_units','order_id','request_id']);
+ x=load();await tick();await tick();assert(x.order.hidden);assert(!x.recovery.hidden);
+ assert.match(x['recovery-summary'].textContent,/Synthetic saved answers/);
+ assert.equal(storage.get(key),pendingReadback);
+ n=calls.length;await click(x,'open');assert.equal(calls.length,n);
+ x.lifecycle.document.hidden=true;x.lifecycle.docEvents.visibilitychange();
+ assert(x.recovery.hidden);assert.equal(x['recovery-summary'].textContent,'');
+ x.lifecycle.document.hidden=false;reply('session-status',{...recoveredQuote,checkout_choice:choice});x.lifecycle.docEvents.visibilitychange();await tick();await tick();
+ assert(!x.recovery.hidden);assert(x.order.hidden);assert.equal(storage.get(key),pendingReadback);
+ await click(x,'accept-recovery');assert(!x.order.hidden);assert(x.recovery.hidden);assert.equal(x['recovery-summary'].textContent,'');
+ assert.deepEqual(Object.keys(JSON.parse(storage.get(key))).sort(),['minor_units','order_id','request_id']);
 
  assert.equal(queue.length,0);console.log('PASS: existing checkout contracts plus foreground/BFCache revalidation, current invoice before navigation, refund/foreign payment denied, late invoice/PDF discarded, logout remains closed. Node VM, mock DOM/HTTP.');
 })().catch(e=>{console.error(e);process.exitCode=1});
