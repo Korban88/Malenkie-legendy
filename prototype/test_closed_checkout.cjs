@@ -324,5 +324,50 @@ async function click(e,id){await e[id].onclick();}
  reply('prepare',{order_id:75,money:{version:1,currency:'RUB',minor_units:35000}});await submit(e);
  assert.equal(calls.at(-1).body.child_id,12);assert.equal(calls.at(-1).body.story_mode,'new');assert(!('source_story_id' in calls.at(-1).body));
 
+
+ // A selected hero on a later page must not become a new story on refresh.
+ async function laterHero(){
+  storage.clear();reply('session-status',{status:'authenticated'});const x=load();await tick();
+  reply('profiles',{profiles:[{child_id:1,name:'Test',age:7}],next_after_child_id:1});await click(x,'profiles-open');
+  reply('profiles',{profiles:[{child_id:21,name:'Test',age:7}],next_after_child_id:null});await click(x,'profiles-more');
+  x['profile-choice'].value='21';x['profile-choice'].change();
+  reply('books',{books:[{story_id:101,order_id:201,title:'Earlier',episode_number:1,can_continue:true}],next_after_story_id:null});await click(x,'books-open');
+  x['book-choice'].value='101';x['download-choice'].value='101';return x;
+ }
+ const firstPage={profiles:[{child_id:1,name:'Test',age:7}],next_after_child_id:1};
+ const laterPage={profiles:[{child_id:21,name:'Test',age:7}],next_after_child_id:null};
+ const earlierBook={books:[{story_id:101,order_id:201,title:'Earlier',episode_number:1,can_continue:true}],next_after_story_id:null};
+ let x=await laterHero();
+ reply('profiles',firstPage);await click(x,'profiles-open');
+ assert.equal(x['profile-choice'].value,'21');assert(x['profile-choice'].children.find(o=>o.value==='21').disabled);
+ assert(x['book-picker'].hidden);assert.equal(x['book-choice'].value,'101');assert.equal(x['download-choice'].value,'');
+ let n=calls.length;await submit(x);await click(x,'books-open');assert.equal(calls.length,n);assert(!storage.has(key));
+ // The same authenticated session restores even a temporarily missing selection.
+ reply('session-status',{status:'authenticated'});await x.lifecycle.windowEvents.focus();
+ assert.equal(x['profile-choice'].value,'21');assert.equal(x['book-choice'].value,'101');assert(x['book-picker'].hidden);
+ n=calls.length;await submit(x);assert.equal(calls.length,n);
+ // On return to page two the exact book remains selected but must be revalidated.
+ reply('profiles',laterPage);await click(x,'profiles-more');
+ assert.equal(x['profile-choice'].value,'21');assert.equal(x['book-choice'].value,'101');assert(!x['book-picker'].hidden);
+ assert(x['book-choice'].children.find(o=>o.value==='101').disabled);
+ n=calls.length;await submit(x);assert.equal(calls.length,n);
+ reply('books',earlierBook);await click(x,'books-open');assert.equal(x['book-choice'].value,'101');
+ reply('prepare',{order_id:76,money:{version:1,currency:'RUB',minor_units:35000}});await submit(x);
+ assert.equal(calls.at(-1).body.child_id,21);assert.equal(calls.at(-1).body.story_mode,'continue');assert.equal(calls.at(-1).body.source_story_id,101);
+ // An explicit choice of a new story for the recovered hero is still valid.
+ x=await laterHero();reply('profiles',firstPage);await click(x,'profiles-open');reply('profiles',laterPage);await click(x,'profiles-more');
+ x['book-choice'].value='';reply('prepare',{order_id:77,money:{version:1,currency:'RUB',minor_units:35000}});await submit(x);
+ assert.equal(calls.at(-1).body.child_id,21);assert.equal(calls.at(-1).body.story_mode,'new');assert(!('source_story_id' in calls.at(-1).body));
+ // Explicitly choosing a different hero removes the prior intent.
+ x=await laterHero();reply('profiles',firstPage);await click(x,'profiles-open');x['profile-choice'].value='1';x['profile-choice'].change();
+ assert.equal(x['book-choice'].value,'');assert(x['book-picker'].hidden);
+ reply('prepare',{order_id:78,money:{version:1,currency:'RUB',minor_units:35000}});await submit(x);
+ assert.equal(calls.at(-1).body.child_id,1);assert.equal(calls.at(-1).body.story_mode,'new');assert(!('source_story_id' in calls.at(-1).body));
+ // A different session generation must discard the entire suspended intent.
+ x=await laterHero();reply('profiles',firstPage);await click(x,'profiles-open');
+ queue.push({path:'session-status',data:{status:'authenticated'},generation:'b'.repeat(64)});await x.lifecycle.windowEvents.focus();
+ assert.equal(x['profile-choice'].value,'');assert.equal(x['book-choice'].value,'');assert(x['book-picker'].hidden);
+ assert.equal(queue.length,0);
+
  assert.equal(queue.length,0);console.log('PASS: existing checkout contracts plus foreground/BFCache revalidation, current invoice before navigation, refund/foreign payment denied, late invoice/PDF discarded, logout remains closed. Node VM, mock DOM/HTTP.');
 })().catch(e=>{console.error(e);process.exitCode=1});

@@ -69,13 +69,21 @@ function clearProfiles(){
  $('profile-picker').hidden=true;$('profiles-more').hidden=true;
  $('first-fields').hidden=false;$('first-fields').disabled=false;
 }
-function renderProfiles(){
- const picker=$('profile-choice'), previous=picker.value;
+function renderProfiles(previous=$('profile-choice').value){
+ const picker=$('profile-choice');
  picker.replaceChildren();
  const blank=document.createElement('option');blank.value='';blank.textContent='Выберите героя';picker.append(blank);
  for(const p of profileRows){const option=document.createElement('option');option.value=String(p.child_id);option.textContent=p.name+' — '+p.age+' лет (№ '+p.child_id+')';picker.append(option);}
- picker.value=profileRows.some(p=>String(p.child_id)===previous)?previous:'';
- if(booksChild!==null&&chosenProfile()?.child_id!==booksChild)clearBooks();
+ const present=profileRows.some(p=>String(p.child_id)===previous);
+ // Pagination is not an explicit change of hero. Keep a missing selection disabled
+ // and withhold the books until the exact profile is available again.
+ if(previous&&!present){const missing=document.createElement('option');missing.value=previous;missing.textContent='Выбранный герой пока недоступен. Проверьте следующие профили или выберите другого героя.';missing.disabled=true;picker.append(missing);}
+ picker.value=previous;
+ if(booksChild!==null){
+  if(String(booksChild)!==previous)clearBooks();
+  else if(!present){bookRows=[];bookCursor=null;renderBooks($('book-choice').value,'');$('book-picker').hidden=true;$('books-more').hidden=true;}
+  else if($('book-picker').hidden)renderBooks();
+ }
  $('profile-picker').hidden=false;$('first-fields').hidden=true;$('first-fields').disabled=true;
  $('profiles-more').hidden=profileCursor===null;profileMode=true;
 }
@@ -89,7 +97,7 @@ async function loadProfiles(more=false){
  const next=r.next_after_child_id;
  if(next!==null&&(!idOk(next)||next!==previous||next<=after||r.profiles.length===0))throw Error('cursor');
  profileRows=more?[...profileRows,...r.profiles]:r.profiles;profileCursor=next;
- renderProfiles();report(profileRows.length?'Выберите героя для новой сказки.':'Пока нет сохранённых героев. Вернитесь к первой анкете.');
+ renderProfiles();report($('profile-choice').value&&!chosenProfile()?'Выбранный герой пока недоступен. Проверьте следующие профили или явно выберите другого героя.':profileRows.length?'Выберите героя и сказку.':'Пока нет сохранённых героев. Вернитесь к первой анкете.');
 }
 function chosenProfile(){return profileMode?profileRows.find(p=>String(p.child_id)===$('profile-choice').value):null;}
 function clearBooks(){
@@ -114,7 +122,7 @@ function renderBooks(previous=$('book-choice').value,previousDownload=$('downloa
 }
 async function loadBooks(more=false){
  const chosen=chosenProfile();
- if(!chosen){clearBooks();report('Сначала выберите героя.');return;}
+ if(!chosen){report('Сначала выберите доступного героя.');return;}
  if(more&&(booksChild!==chosen.child_id||bookCursor===null))return;
  const after=more?bookCursor:0;
  if(booksChild!==chosen.child_id)clearBooks();
@@ -129,7 +137,7 @@ async function loadBooks(more=false){
  renderBooks();const selection=$('book-choice').value;
  report(selection&&!bookRows.some(b=>b.can_continue&&String(b.story_id)===selection)?'Выбранное продолжение пока недоступно. Проверьте следующие книги или явно выберите другой вариант.':bookRows.length?'Выберите конкретную книгу для продолжения или начните новую сказку.':next!==null?'На этой странице нет доступных книг. Проверьте следующую страницу.':'Пока нет приобретённых сказок. Можно начать новую.');
 }
-$('profile-choice').addEventListener('change',()=>{clearBooks();});
+$('profile-choice').addEventListener('change',()=>{if(booksChild===null||String(booksChild)!==$('profile-choice').value)clearBooks();});
 $('books-open').onclick=()=>run(()=>loadBooks());
 $('books-more').onclick=()=>run(()=>loadBooks(true));
 $('profiles-open').onclick=()=>run(()=>loadProfiles());
@@ -149,10 +157,11 @@ function restoreDraft(view){
  if(!view.fields)return;
  for(const id of draftFields)$(id).value=view.fields[id];
  if(!view.profileMode)return;
- profileRows=view.profileRows;profileCursor=view.profileCursor;renderProfiles();
- if(profileRows.some(p=>String(p.child_id)===view.profileChoice))$('profile-choice').value=view.profileChoice;
- if(view.booksChild!==null&&chosenProfile()?.child_id===view.booksChild){
-  bookRows=view.bookRows;bookCursor=view.bookCursor;booksChild=view.booksChild;renderBooks(view.bookChoice,view.downloadChoice);
+ profileRows=view.profileRows;profileCursor=view.profileCursor;renderProfiles(view.profileChoice);
+ if(view.booksChild!==null&&String(view.booksChild)===view.profileChoice){
+  const present=chosenProfile()?.child_id===view.booksChild;
+  bookRows=present?view.bookRows:[];bookCursor=present?view.bookCursor:null;booksChild=view.booksChild;renderBooks(view.bookChoice,present?view.downloadChoice:'');
+  if(!present){$('book-picker').hidden=true;$('books-more').hidden=true;}
  }
 }
 function suspendSession(){if(authenticated&&generationOk(formGeneration))suspendedView=captureView();sessionEpoch++;refreshPending=true;lock(true);}
