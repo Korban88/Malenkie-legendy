@@ -7,13 +7,13 @@
 <title>Маленькие легенды — закрытый тест заказа</title>
 <style>
 :root{color-scheme:light;--green:#416652;--terra:#a25a48;--paper:#fffdf8;--ink:#293b32}
-*{box-sizing:border-box}body{margin:0;background:#f8f5ee;color:var(--ink);font:16px/1.5 Arial,sans-serif;letter-spacing:.025em}main{max-width:570px;margin:auto;padding:20px 16px 36px}header{color:var(--green);font:700 19px/1.3 Georgia,serif;letter-spacing:.04em;border-bottom:1px solid #deded1;padding:0 0 16px}h1{font:400 33px/1.12 Georgia,serif;letter-spacing:.01em;margin:24px 0 12px}h2{font:400 24px/1.2 Georgia,serif;margin:0 0 12px}section{background:var(--paper);border:1px solid #deded1;border-radius:20px;padding:20px;margin-top:18px}label{display:block;margin:14px 0 5px;font-weight:600}input,select,textarea,button,a.action{font:inherit;letter-spacing:inherit}input,select,textarea{width:100%;min-height:44px;border:1px solid #b9c9bd;border-radius:10px;padding:10px;background:#fff;color:var(--ink)}textarea{resize:vertical}button,a.action{display:block;width:100%;min-height:48px;margin-top:12px;padding:12px 14px;border:1px solid var(--green);border-radius:11px;background:var(--green);color:white;text-align:center;text-decoration:none;cursor:pointer}button.secondary{color:var(--green);background:transparent}button:disabled{opacity:.55;cursor:default}button.action,a.action{background:var(--terra);border-color:var(--terra)}:focus-visible{outline:3px solid var(--terra);outline-offset:3px}.hint{color:#53675b;font-size:14px}.status{overflow-wrap:anywhere;min-height:48px;border-left:3px solid var(--terra);padding:10px 12px;background:#f4eee5} [hidden]{display:none!important}
+*{box-sizing:border-box}body{margin:0;background:#f8f5ee;color:var(--ink);font:16px/1.5 Arial,sans-serif;letter-spacing:.025em}main{max-width:570px;margin:auto;padding:20px 16px 36px}header{color:var(--green);font:700 19px/1.3 Georgia,serif;letter-spacing:.04em;border-bottom:1px solid #deded1;padding:0 0 16px}h1{font:400 33px/1.12 Georgia,serif;letter-spacing:.01em;margin:24px 0 12px}h2{font:400 24px/1.2 Georgia,serif;margin:0 0 12px}section{background:var(--paper);border:1px solid #deded1;border-radius:20px;padding:20px;margin-top:18px}label{display:block;margin:14px 0 5px;font-weight:600}input,select,textarea,button,a.action{font:inherit;letter-spacing:inherit}input,select,textarea{width:100%;min-height:44px;border:1px solid #b9c9bd;border-radius:10px;padding:10px;background:#fff;color:var(--ink)}textarea{resize:vertical}button,a.action{display:block;width:100%;min-height:48px;margin-top:12px;padding:12px 14px;border:1px solid var(--green);border-radius:11px;background:var(--green);color:white;text-align:center;text-decoration:none;cursor:pointer}button.secondary{color:var(--green);background:transparent}button:disabled{opacity:.55;cursor:default}button.action,a.action{background:var(--terra);border-color:var(--terra)}:focus-visible{outline:3px solid var(--terra);outline-offset:3px}.hint{color:#53675b;font-size:14px}.selection-detail{font-size:14px;line-height:1.5;margin:6px 0 0;overflow-wrap:anywhere;color:var(--ink)}.status{overflow-wrap:anywhere;min-height:48px;border-left:3px solid var(--terra);padding:10px 12px;background:#f4eee5} [hidden]{display:none!important}
 </style>
 </head>
 <body><main>
 <header>Маленькие легенды</header><h1>Первая сказка</h1>
 <p class="hint">Закрытый тест. Только тестовые данные и тестовая оплата. Не вводите сведения реального ребёнка. Для заказа нужна доверенная сессия родителя, выданная закрытым входом.</p>
-<section id="entry" hidden><h2>О вашем герое</h2><button class="secondary" type="button" id="profiles-open">Выбрать существующего героя</button><div id="profile-picker" hidden><label for="profile-choice">Ваши герои</label><select id="profile-choice"></select><button class="secondary" type="button" id="profiles-more" hidden>Следующие профили</button><button class="secondary" type="button" id="profiles-back">Вернуться к первой анкете</button><button class="secondary" type="button" id="books-open">Показать приобретённые сказки</button><div id="book-picker" hidden><label for="book-choice">Какую сказку вы хотите заказать?</label><select id="book-choice"></select><button class="secondary" type="button" id="books-more" hidden>Следующие книги</button><div id="library-download" hidden><label for="download-choice">Повторное получение книги</label><select id="download-choice"></select><button class="secondary" type="button" id="download-library">Получить выбранный PDF</button></div></div></div><form id="form" autocomplete="off"><fieldset id="first-fields" style="border:0;padding:0;margin:0;min-width:0">
+<section id="entry" hidden><h2>О вашем герое</h2><button class="secondary" type="button" id="profiles-open">Выбрать существующего героя</button><div id="profile-picker" hidden><label for="profile-choice">Ваши герои</label><select id="profile-choice" aria-describedby="profile-choice-detail"></select><p class="selection-detail" id="profile-choice-detail" aria-live="polite" hidden></p><button class="secondary" type="button" id="profiles-more" hidden>Следующие профили</button><button class="secondary" type="button" id="profiles-back">Вернуться к первой анкете</button><button class="secondary" type="button" id="books-open">Показать приобретённые сказки</button><div id="book-picker" hidden><label for="book-choice">Какую сказку вы хотите заказать?</label><select id="book-choice" aria-describedby="book-choice-detail"></select><p class="selection-detail" id="book-choice-detail" aria-live="polite" hidden></p><button class="secondary" type="button" id="books-more" hidden>Следующие книги</button><div id="library-download" hidden><label for="download-choice">Повторное получение книги</label><select id="download-choice" aria-describedby="download-choice-detail"></select><p class="selection-detail" id="download-choice-detail" aria-live="polite" hidden></p><button class="secondary" type="button" id="download-library">Получить выбранный PDF</button></div></div></div><form id="form" autocomplete="off"><fieldset id="first-fields" style="border:0;padding:0;margin:0;min-width:0">
 <label for="name">Имя</label><input id="name" required maxlength="120" autocomplete="off">
 <label for="age">Возраст</label><input id="age" type="number" min="2" max="12" step="1" required inputmode="numeric">
 <label for="gender">Пол</label><select id="gender"><option value="neutral">Не указывать</option><option value="female">Девочка</option><option value="male">Мальчик</option></select>
@@ -62,10 +62,18 @@ async function checkSession(){
  }catch(e){if(epoch!==sessionEpoch)return;lock();if(e.status===401)report('Войдите через закрытый вход и обновите страницу.');else if(e.status===404)report('Сохранённый заказ недоступен этой сессии. Войдите в прежний аккаунт и обновите страницу.');else report('Не удалось проверить защищённый вход. Обновите страницу.');}
 }
 async function run(fn){if(busy||signedOut||!storageOk||!authenticated)return;busy=true;const epoch=sessionEpoch;const buttons=[...document.querySelectorAll('button')].filter(b=>b!==$('logout'));buttons.forEach(b=>b.disabled=true);try{await fn();}catch(e){if(epoch!==sessionEpoch)return;if(e.status===401){lock();report('Войдите через закрытый вход и обновите страницу.');}else if(e.status===404){lock();if(idOk(state.order_id)){report('Проверяем доступ к сохранённому заказу.');await checkSession();if(authenticated)report('Заказ или книга пока недоступны. Повторите действие позже.');}else report('Заказ или книга недоступны. Обновите страницу.');}else if(e.status===409)report('Заказ требует проверки. Повторите прежние данные, не создавая новый заказ.');else report('Не удалось завершить действие. Повторите его в этой вкладке; новый заказ не нужен.');}finally{busy=false;if(!signedOut)buttons.forEach(b=>b.disabled=false);if(refreshPending&&!document.hidden&&!signedOut)refreshSession();}}
+// The native select may clip the distinguishing episode or profile number.
+function syncSelectionDetail(id){
+ const picker=$(id),detail=$(id+'-detail');
+ const option=picker.value?Array.from(picker.children).find(o=>o.value===picker.value):null;
+ const label=option?option.textContent:'';
+ if(detail.textContent!==label)detail.textContent=label;
+ detail.hidden=!label;
+}
 function clearProfiles(){
  clearBooks();
  profileRows=[];profileCursor=null;profileMode=false;
- $('profile-choice').replaceChildren();$('profile-choice').value='';
+ $('profile-choice').replaceChildren();$('profile-choice').value='';syncSelectionDetail('profile-choice');
  $('profile-picker').hidden=true;$('profiles-more').hidden=true;
  $('first-fields').hidden=false;$('first-fields').disabled=false;
 }
@@ -78,7 +86,7 @@ function renderProfiles(previous=$('profile-choice').value){
  // Pagination is not an explicit change of hero. Keep a missing selection disabled
  // and withhold the books until the exact profile is available again.
  if(previous&&!present){const missing=document.createElement('option');missing.value=previous;missing.textContent='Выбранный герой пока недоступен. Проверьте следующие профили или выберите другого героя.';missing.disabled=true;picker.append(missing);}
- picker.value=previous;
+ picker.value=previous;syncSelectionDetail('profile-choice');
  if(booksChild!==null){
   if(String(booksChild)!==previous)clearBooks();
   else if(!present){bookRows=[];bookCursor=null;renderBooks($('book-choice').value,'');$('book-picker').hidden=true;$('books-more').hidden=true;}
@@ -102,9 +110,9 @@ async function loadProfiles(more=false){
 function chosenProfile(){return profileMode?profileRows.find(p=>String(p.child_id)===$('profile-choice').value):null;}
 function clearBooks(){
  bookRows=[];bookCursor=null;booksChild=null;
- $('book-choice').replaceChildren();$('book-choice').value='';
+ $('book-choice').replaceChildren();$('book-choice').value='';syncSelectionDetail('book-choice');
  $('book-picker').hidden=true;$('books-more').hidden=true;
- $('download-choice').replaceChildren();$('download-choice').value='';$('library-download').hidden=true;
+ $('download-choice').replaceChildren();$('download-choice').value='';syncSelectionDetail('download-choice');$('library-download').hidden=true;
 }
 function renderBooks(previous=$('book-choice').value,previousDownload=$('download-choice').value){
  const picker=$('book-choice'), downloads=$('download-choice');
@@ -114,11 +122,11 @@ function renderBooks(previous=$('book-choice').value,previousDownload=$('downloa
  // Keep the exact continuation intent even when a refresh omits the selected book.
  // A disabled placeholder prevents an implicit switch to a new story; submit still checks eligibility.
  if(previous&&!bookRows.some(b=>String(b.story_id)===previous)){const missing=document.createElement('option');missing.value=previous;missing.textContent='Выбранная книга пока недоступна. Выберите книгу или новую сказку.';missing.disabled=true;picker.append(missing);}
- picker.value=previous;
+ picker.value=previous;syncSelectionDetail('book-choice');
  $('book-picker').hidden=false;$('books-more').hidden=bookCursor===null;
  downloads.replaceChildren();const blank=document.createElement('option');blank.value='';blank.textContent='Выберите книгу';downloads.append(blank);
  for(const b of bookRows){const option=document.createElement('option');option.value=String(b.story_id);option.textContent=(b.title||'Сказка')+' — часть '+b.episode_number+' (№ '+b.story_id+')';downloads.append(option);}
- downloads.value=bookRows.some(b=>String(b.story_id)===previousDownload)?previousDownload:'';$('library-download').hidden=bookRows.length===0;
+ downloads.value=bookRows.some(b=>String(b.story_id)===previousDownload)?previousDownload:'';syncSelectionDetail('download-choice');$('library-download').hidden=bookRows.length===0;
 }
 async function loadBooks(more=false){
  const chosen=chosenProfile();
@@ -137,7 +145,9 @@ async function loadBooks(more=false){
  renderBooks();const selection=$('book-choice').value;
  report(selection&&!bookRows.some(b=>b.can_continue&&String(b.story_id)===selection)?'Выбранное продолжение пока недоступно. Проверьте следующие книги или явно выберите другой вариант.':bookRows.length?'Выберите конкретную книгу для продолжения или начните новую сказку.':next!==null?'На этой странице нет доступных книг. Проверьте следующую страницу.':'Пока нет приобретённых сказок. Можно начать новую.');
 }
-$('profile-choice').addEventListener('change',()=>{if(booksChild===null||String(booksChild)!==$('profile-choice').value)clearBooks();});
+$('book-choice').addEventListener('change',()=>syncSelectionDetail('book-choice'));
+$('download-choice').addEventListener('change',()=>syncSelectionDetail('download-choice'));
+$('profile-choice').addEventListener('change',()=>{syncSelectionDetail('profile-choice');if(booksChild===null||String(booksChild)!==$('profile-choice').value)clearBooks();});
 $('books-open').onclick=()=>run(()=>loadBooks());
 $('books-more').onclick=()=>run(()=>loadBooks(true));
 $('profiles-open').onclick=()=>run(()=>loadProfiles());

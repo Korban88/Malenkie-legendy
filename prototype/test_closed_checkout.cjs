@@ -369,5 +369,30 @@ async function click(e,id){await e[id].onclick();}
  assert.equal(x['profile-choice'].value,'');assert.equal(x['book-choice'].value,'');assert(x['book-picker'].hidden);
  assert.equal(queue.length,0);
 
+ // Display the complete identity outside the native select; clear on session or profile changes.
+ x=await laterHero();
+ x['book-choice'].change();x['download-choice'].change();
+ assert.match(x['profile-choice-detail'].textContent,/№ 21/);
+ assert.equal(x['book-choice-detail'].textContent,'Продолжить: Earlier — часть 1 (№ 101)');
+ assert.equal(x['download-choice-detail'].textContent,'Earlier — часть 1 (№ 101)');
+ const longTitle='Приключение в волшебной стране удивительных фонарей <test>';
+ const longBooks={books:[{story_id:101,order_id:201,title:longTitle,episode_number:1,can_continue:true},{story_id:202,order_id:302,title:longTitle,episode_number:2,can_continue:true}],next_after_story_id:null};
+ reply('books',longBooks);await click(x,'books-open');
+ assert.match(x['book-choice-detail'].textContent,/часть 1 \(№ 101\)$/);
+ x['book-choice'].value='202';x['book-choice'].change();
+ x['download-choice'].value='202';x['download-choice'].change();
+ assert.equal(x['book-choice-detail'].textContent,'Продолжить: '+longTitle+' — часть 2 (№ 202)');
+ assert.equal(x['download-choice-detail'].textContent,longTitle+' — часть 2 (№ 202)');
+ reply('session-status',{status:'authenticated'});await x.lifecycle.windowEvents.focus();
+ assert.match(x['book-choice-detail'].textContent,/часть 2 \(№ 202\)$/);
+ assert.match(x['download-choice-detail'].textContent,/часть 2 \(№ 202\)$/);
+ reply('books',earlierBook);await click(x,'books-open');
+ assert.match(x['book-choice-detail'].textContent,/пока недоступна/);
+ assert(x['download-choice-detail'].hidden);assert.equal(x['download-choice-detail'].textContent,'');
+ x['book-choice'].value='';x['book-choice'].change();
+ assert(x['book-choice-detail'].hidden);assert.equal(x['book-choice-detail'].textContent,'');
+ queue.push({path:'session-status',data:{status:'authenticated'},generation:'b'.repeat(64)});await x.lifecycle.windowEvents.focus();
+ for(const id of ['profile-choice','book-choice','download-choice']){assert(x[id+'-detail'].hidden);assert.equal(x[id+'-detail'].textContent,'');}
+
  assert.equal(queue.length,0);console.log('PASS: existing checkout contracts plus foreground/BFCache revalidation, current invoice before navigation, refund/foreign payment denied, late invoice/PDF discarded, logout remains closed. Node VM, mock DOM/HTTP.');
 })().catch(e=>{console.error(e);process.exitCode=1});
