@@ -428,8 +428,18 @@ async function click(e,id){await e[id].onclick();}
  reply('session-status',{status:'authenticated'});x=load();await tick();n=calls.length;await submit(x);assert.equal(calls.length,n);
  // If the server did persist the order, restore it instead of requiring a new prepare.
  x=await laterHero();queue.push({path:'prepare',fail:true});await submit(x);
- reply('session-status',{status:'authenticated',order_id:80,money:{version:1,currency:'RUB',minor_units:35000}});
- x=load();await tick();assert(!x.order.hidden);assert.deepEqual(Object.keys(JSON.parse(storage.get(key))).sort(),['minor_units','order_id','request_id']);
+ const pendingReadback=storage.get(key);
+ const recoveredQuote={status:'authenticated',order_id:80,money:{version:1,currency:'RUB',minor_units:35000}};
+ const choice={child_id:21,story_mode:'continue',source_story_id:101};
+ for(const wrong of [undefined,{...choice,source_story_id:202},{...choice,child_id:22},{...choice,story_mode:'new',source_story_id:null}]){
+  reply('session-status',{...recoveredQuote,checkout_choice:wrong});
+  x=load();await tick();await tick();assert(x.order.hidden);assert(x.entry.hidden);
+  assert.equal(storage.get(key),pendingReadback);assert.match(x.status.textContent,/не совпадает/);
+ }
+ queue.push({path:'session-status',data:{...recoveredQuote,checkout_choice:choice},generation:'b'.repeat(64)});
+ x=load();await tick();await tick();assert(x.order.hidden);assert.equal(storage.get(key),pendingReadback);
+ reply('session-status',{...recoveredQuote,checkout_choice:choice});
+ x=load();await tick();await tick();assert(!x.order.hidden);assert.deepEqual(Object.keys(JSON.parse(storage.get(key))).sort(),['minor_units','order_id','request_id']);
 
  assert.equal(queue.length,0);console.log('PASS: existing checkout contracts plus foreground/BFCache revalidation, current invoice before navigation, refund/foreign payment denied, late invoice/PDF discarded, logout remains closed. Node VM, mock DOM/HTTP.');
 })().catch(e=>{console.error(e);process.exitCode=1});

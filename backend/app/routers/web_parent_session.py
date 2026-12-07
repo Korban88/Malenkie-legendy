@@ -203,7 +203,18 @@ def _owned_order_status(payload: BrowserSessionStatus, subject: str, db: Session
             if expected != actual:
                 raise ValueError('Prepared checkout integrity mismatch')
         money = Money.from_rubles(order.amount_rub).to_metadata()
-        return {**result, 'order_id': order.id, 'money': money}
+        result = {**result, 'order_id': order.id, 'money': money}
+        if payload.client_request_id is not None:
+            # The browser must compare the committed choice with its pending
+            # session-bound digest before accepting a recovered quote.
+            from ..services.story_lineage import saved_series
+            series = saved_series(order)
+            if series is not None:
+                result['checkout_choice'] = {
+                    'child_id': order.child_id, 'story_mode': series['mode'],
+                    'source_story_id': series.get('parent_story_id'),
+                }
+        return result
     except (ValueError, TypeError):
         raise HTTPException(409, 'Order unavailable', headers={'Cache-Control': 'no-store'}) from None
     finally:

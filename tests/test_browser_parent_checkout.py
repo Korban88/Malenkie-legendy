@@ -86,7 +86,8 @@ def test_parent_session_prepares_owned_order(request, monkeypatch, fixture, corr
         lookup = {"client_request_id": payload["client_request_id"]}
         recovered = client.post(status_path, headers=headers, json=lookup)
         assert recovered.status_code == 200 and recovered.headers["cache-control"] == "no-store"
-        assert recovered.json() == status.json()
+        assert recovered.json() == {**status.json(), "checkout_choice": {
+            "child_id": child, "story_mode": "new", "source_story_id": None}}
         assert other.post(status_path, headers=headers, json=lookup).json() == {"status": "authenticated"}
         assert client.post(status_path, headers=headers, json={"client_request_id": "b" * 32}).json() == {"status": "authenticated"}
         assert client.post(status_path, headers=headers, json={"client_request_id": "invalid"}).status_code == 422
@@ -500,6 +501,12 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
         assert continued.status_code == 200, continued.text
         continued_id = continued.json()["order_id"]
         assert client.post(prepare, headers=headers, json=continuation).json()["order_id"] == continued_id
+        lookup = {"client_request_id": continuation["client_request_id"]}
+        recovered = client.post("/api/web/session-status", headers=headers, json=lookup)
+        assert recovered.status_code == 200 and recovered.json()["order_id"] == continued_id
+        assert recovered.json()["checkout_choice"] == {
+            "child_id": selection["child_id"], "story_mode": "continue", "source_story_id": saved_id}
+        assert other.post("/api/web/session-status", headers=headers, json=lookup).json() == {"status": "authenticated"}
         with Session(engine) as db:
             order = db.get(Order, continued_id)
             assert order.status == "created"

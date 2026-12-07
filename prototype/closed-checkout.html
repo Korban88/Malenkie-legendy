@@ -45,6 +45,18 @@ async function pendingDigest(generation,requestId,parts){
  const hash=await crypto.subtle.digest('SHA-256',bytes);
  return Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join('');
 }
+// A committed readback must match the pending intent, not just its request key.
+async function recoveredChoiceMatches(choice,generation,pending){
+ if(pending.pending_intent===undefined&&pending.pending_child===undefined)return true; // legacy committed lookup only
+ if(!generationOk(pending.pending_intent)||!generationOk(pending.pending_child)||!choice||!idOk(choice.child_id))return false;
+ const {child_id,story_mode,source_story_id}=choice;
+ if(!['new','continue'].includes(story_mode)||(story_mode==='continue'?!idOk(source_story_id):source_story_id!==null))return false;
+ const child=await pendingDigest(generation,pending.request_id,['child',child_id]);
+ if(child!==pending.pending_child)return false;
+ const existing=await pendingDigest(generation,pending.request_id,['existing',child_id,story_mode,source_story_id]);
+ if(existing===pending.pending_intent)return true;
+ return story_mode==='new'&&(await pendingDigest(generation,pending.request_id,['first',null,'new',null]))===pending.pending_intent;
+}
 function showOrder(){if(!idOk(state.order_id))return;clearCompleted();clearProfiles();$('entry').hidden=true;$('form').reset();$('order').hidden=false;$('quote').textContent='Тестовый заказ № '+state.order_id+'. Сумма при оформлении: '+(state.minor_units/100).toLocaleString('ru-RU')+' ₽.';}
 try{const raw=sessionStorage.getItem(KEY);if(raw){const v=JSON.parse(raw);if(v?.logout_pending===true&&(v.generation===null||generationOk(v.generation))){signedOut=true;pendingLogoutStored=true;lastGeneration=v.generation;}else{if(!v||!/^[a-f0-9]{32}$/.test(v.request_id)||(v.order_id!==undefined&&(!idOk(v.order_id)||!Number.isSafeInteger(v.minor_units)||v.minor_units<=0)))throw Error('storage');state=v;}}}catch{storageOk=false;report('Не удалось восстановить состояние вкладки. Не создавайте новый заказ.');}
 async function post(route,body,pdf=false,signal=undefined){const epoch=sessionEpoch;const headers={'Content-Type':'application/json'};if(['first-profile','prepare','profiles','books'].includes(route)){if(!generationOk(formGeneration)){const e=Error('session');e.status=401;throw e;}headers['X-Legend-Session-Generation']=formGeneration;}const r=await fetch('/api/web/'+route,{method:'POST',credentials:'same-origin',cache:'no-store',redirect:'error',headers,body:JSON.stringify(body),signal});if(epoch!==sessionEpoch)throw Error('stale');if(!r.ok){const e=Error('http');e.status=r.status;throw e;}if(pdf){if(!/^application\/pdf(?:;|$)/i.test(r.headers.get('content-type')||''))throw Error('pdf');const b=await r.blob();if(await b.slice(0,5).text()!=='%PDF-')throw Error('pdf');if(epoch!==sessionEpoch)throw Error('stale');return b;}const result=await r.json();if(epoch!==sessionEpoch)throw Error('stale');if(route==='session-status')return {...result,formGeneration:r.headers.get('x-legend-session-generation')};return result;}
@@ -59,7 +71,14 @@ async function checkSession(){
   if(epoch!==sessionEpoch)return;
   if(r.status!=='authenticated'||!generationOk(r.formGeneration))throw Error('session');
   if(state.order_id){if(r.order_id!==state.order_id||!validQuote(r))throw Error('quote');save({...state,minor_units:r.money.minor_units});}
-  if(!state.order_id&&state.request_id&&r.order_id!==undefined){if(!validQuote(r))throw Error('quote');save({request_id:state.request_id,order_id:r.order_id,minor_units:r.money.minor_units});}
+  if(!state.order_id&&state.request_id&&r.order_id!==undefined){
+   if(!validQuote(r))throw Error('quote');
+   const pending=state;
+   const matches=await recoveredChoiceMatches(r.checkout_choice,r.formGeneration,pending);
+   if(epoch!==sessionEpoch||signedOut||state!==pending)return;
+   if(!matches){lock();report('Сохранённый заказ не совпадает с исходным выбором или его сессией. Не создавайте другой заказ и не оплачивайте его.');return;}
+   save({request_id:pending.request_id,order_id:r.order_id,minor_units:r.money.minor_units});
+  }
   const previous=suspendedView;suspendedView=null;
   const same=previous&&previous.generation===r.formGeneration&&previous.requestId===state.request_id&&previous.orderId===state.order_id;
   formGeneration=r.formGeneration;lastGeneration=r.formGeneration;authenticated=true;
