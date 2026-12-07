@@ -75,7 +75,7 @@ function renderProfiles(){
  const blank=document.createElement('option');blank.value='';blank.textContent='Выберите героя';picker.append(blank);
  for(const p of profileRows){const option=document.createElement('option');option.value=String(p.child_id);option.textContent=p.name+' — '+p.age+' лет (№ '+p.child_id+')';picker.append(option);}
  picker.value=profileRows.some(p=>String(p.child_id)===previous)?previous:'';
- clearBooks();
+ if(booksChild!==null&&chosenProfile()?.child_id!==booksChild)clearBooks();
  $('profile-picker').hidden=false;$('first-fields').hidden=true;$('first-fields').disabled=true;
  $('profiles-more').hidden=profileCursor===null;profileMode=true;
 }
@@ -98,12 +98,15 @@ function clearBooks(){
  $('book-picker').hidden=true;$('books-more').hidden=true;
  $('download-choice').replaceChildren();$('download-choice').value='';$('library-download').hidden=true;
 }
-function renderBooks(){
- const picker=$('book-choice'), previous=picker.value, downloads=$('download-choice'), previousDownload=downloads.value;
+function renderBooks(previous=$('book-choice').value,previousDownload=$('download-choice').value){
+ const picker=$('book-choice'), downloads=$('download-choice');
  picker.replaceChildren();
  const fresh=document.createElement('option');fresh.value='';fresh.textContent='Начать новую сказку';picker.append(fresh);
  for(const b of bookRows){const option=document.createElement('option');option.value=String(b.story_id);option.textContent=(b.can_continue?'Продолжить: ':'Недоступно для продолжения: ')+(b.title||'Сказка')+' — часть '+b.episode_number+' (№ '+b.story_id+')';option.disabled=!b.can_continue;picker.append(option);}
- picker.value=bookRows.some(b=>b.can_continue&&String(b.story_id)===previous)?previous:'';
+ // Keep the exact continuation intent even when a refresh omits the selected book.
+ // A disabled placeholder prevents an implicit switch to a new story; submit still checks eligibility.
+ if(previous&&!bookRows.some(b=>String(b.story_id)===previous)){const missing=document.createElement('option');missing.value=previous;missing.textContent='Выбранная книга пока недоступна. Выберите книгу или новую сказку.';missing.disabled=true;picker.append(missing);}
+ picker.value=previous;
  $('book-picker').hidden=false;$('books-more').hidden=bookCursor===null;
  downloads.replaceChildren();const blank=document.createElement('option');blank.value='';blank.textContent='Выберите книгу';downloads.append(blank);
  for(const b of bookRows){const option=document.createElement('option');option.value=String(b.story_id);option.textContent=(b.title||'Сказка')+' — часть '+b.episode_number+' (№ '+b.story_id+')';downloads.append(option);}
@@ -114,7 +117,7 @@ async function loadBooks(more=false){
  if(!chosen){clearBooks();report('Сначала выберите героя.');return;}
  if(more&&(booksChild!==chosen.child_id||bookCursor===null))return;
  const after=more?bookCursor:0;
- if(!more)clearBooks();
+ if(booksChild!==chosen.child_id)clearBooks();
  const r=await post('books',{child_id:chosen.child_id,...(more?{after_story_id:after}:{})});
  if(chosenProfile()?.child_id!==chosen.child_id){clearBooks();return;}
  if(!Array.isArray(r.books)||r.books.length>5)throw Error('books');
@@ -123,7 +126,8 @@ async function loadBooks(more=false){
  const next=r.next_after_story_id;
  if(next!==null&&(!idOk(next)||next<previous||next<=after))throw Error('cursor');
  bookRows=more?[...bookRows,...r.books]:r.books;bookCursor=next;booksChild=chosen.child_id;
- renderBooks();report(bookRows.length?'Выберите конкретную книгу для продолжения или начните новую сказку.':next!==null?'На этой странице нет доступных книг. Проверьте следующую страницу.':'Пока нет приобретённых сказок. Можно начать новую.');
+ renderBooks();const selection=$('book-choice').value;
+ report(selection&&!bookRows.some(b=>b.can_continue&&String(b.story_id)===selection)?'Выбранное продолжение пока недоступно. Проверьте следующие книги или явно выберите другой вариант.':bookRows.length?'Выберите конкретную книгу для продолжения или начните новую сказку.':next!==null?'На этой странице нет доступных книг. Проверьте следующую страницу.':'Пока нет приобретённых сказок. Можно начать новую.');
 }
 $('profile-choice').addEventListener('change',()=>{clearBooks();});
 $('books-open').onclick=()=>run(()=>loadBooks());
@@ -148,9 +152,7 @@ function restoreDraft(view){
  profileRows=view.profileRows;profileCursor=view.profileCursor;renderProfiles();
  if(profileRows.some(p=>String(p.child_id)===view.profileChoice))$('profile-choice').value=view.profileChoice;
  if(view.booksChild!==null&&chosenProfile()?.child_id===view.booksChild){
-  bookRows=view.bookRows;bookCursor=view.bookCursor;booksChild=view.booksChild;renderBooks();
-  if(bookRows.some(b=>b.can_continue&&String(b.story_id)===view.bookChoice))$('book-choice').value=view.bookChoice;
-  if(bookRows.some(b=>String(b.story_id)===view.downloadChoice))$('download-choice').value=view.downloadChoice;
+  bookRows=view.bookRows;bookCursor=view.bookCursor;booksChild=view.booksChild;renderBooks(view.bookChoice,view.downloadChoice);
  }
 }
 function suspendSession(){if(authenticated&&generationOk(formGeneration))suspendedView=captureView();sessionEpoch++;refreshPending=true;lock(true);}

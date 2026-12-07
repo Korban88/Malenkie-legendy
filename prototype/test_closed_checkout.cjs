@@ -283,5 +283,46 @@ async function click(e,id){await e[id].onclick();}
  // Explicit logout destroys a suspended draft without waiting for a session readback.
  e.note.value='Discard on logout';e.lifecycle.document.hidden=true;e.lifecycle.docEvents.visibilitychange();reply('logout',{status:'signed-out'});await click(e,'logout');assert(e.entry.hidden);assert.equal(e.note.value,'');
 
+
+ // Refreshes must never silently turn a selected continuation into a new series.
+ async function selectedFamily(){
+  storage.clear();reply('session-status',{status:'authenticated'});const x=load();await tick();
+  reply('profiles',{profiles:[{child_id:9,name:'Test',age:7}],next_after_child_id:9});await click(x,'profiles-open');
+  x['profile-choice'].value='9';x['profile-choice'].change();
+  reply('books',{books:[{story_id:11,order_id:21,title:'First',episode_number:1,can_continue:true},{story_id:17,order_id:27,title:'Other',episode_number:1,can_continue:true}],next_after_story_id:null});await click(x,'books-open');
+  x['book-choice'].value='11';x['download-choice'].value='17';return x;
+ }
+ e=await selectedFamily();
+ reply('profiles',{profiles:[{child_id:12,name:'Test',age:7}],next_after_child_id:null});await click(e,'profiles-more');
+ assert.equal(e['profile-choice'].value,'9');assert.equal(e['book-choice'].value,'11');assert.equal(e['download-choice'].value,'17');assert(!e['book-picker'].hidden);
+ reply('books',{books:[{story_id:11,order_id:21,title:'First',episode_number:1,can_continue:true},{story_id:17,order_id:27,title:'Other',episode_number:1,can_continue:true}],next_after_story_id:null});await click(e,'books-open');
+ assert.equal(e['book-choice'].value,'11');assert.equal(e['download-choice'].value,'17');
+ reply('prepare',{order_id:72,money:{version:1,currency:'RUB',minor_units:35000}});await submit(e);
+ assert.equal(calls.at(-1).body.story_mode,'continue');assert.equal(calls.at(-1).body.source_story_id,11);
+ // A missing choice is held across pagination and foreground session verification.
+ e=await selectedFamily();
+ reply('books',{books:[],next_after_story_id:10});await click(e,'books-open');
+ assert.equal(e['book-choice'].value,'11');assert(e['book-choice'].children.find(o=>o.value==='11').disabled);
+ let blocked=calls.length;await submit(e);assert.equal(calls.length,blocked);assert(!storage.has(key));
+ reply('session-status',{status:'authenticated'});await e.lifecycle.windowEvents.focus();
+ assert.equal(e['book-choice'].value,'11');blocked=calls.length;await submit(e);assert.equal(calls.length,blocked);
+ reply('books',{books:[{story_id:11,order_id:21,title:'First',episode_number:1,can_continue:true}],next_after_story_id:null});await click(e,'books-more');
+ assert.equal(e['book-choice'].value,'11');assert(!e['book-choice'].children.find(o=>o.value==='11').disabled);
+ reply('prepare',{order_id:73,money:{version:1,currency:'RUB',minor_units:35000}});await submit(e);
+ assert.equal(calls.at(-1).body.source_story_id,11);
+ // A now-ineligible source blocks ordering until the parent explicitly chooses another option.
+ e=await selectedFamily();
+ reply('books',{books:[{story_id:11,order_id:21,title:'First',episode_number:1,can_continue:false}],next_after_story_id:null});await click(e,'books-open');
+ assert.equal(e['book-choice'].value,'11');blocked=calls.length;await submit(e);assert.equal(calls.length,blocked);
+ e['book-choice'].value='';reply('prepare',{order_id:74,money:{version:1,currency:'RUB',minor_units:35000}});await submit(e);
+ assert.equal(calls.at(-1).body.story_mode,'new');assert(!('source_story_id' in calls.at(-1).body));
+ // Changing to another profile clears the old intent, including a missing continuation.
+ e=await selectedFamily();
+ reply('books',{books:[],next_after_story_id:null});await click(e,'books-open');
+ reply('profiles',{profiles:[{child_id:12,name:'Test',age:7}],next_after_child_id:null});await click(e,'profiles-more');
+ e['profile-choice'].value='12';e['profile-choice'].change();assert.equal(e['book-choice'].value,'');assert(e['book-picker'].hidden);
+ reply('prepare',{order_id:75,money:{version:1,currency:'RUB',minor_units:35000}});await submit(e);
+ assert.equal(calls.at(-1).body.child_id,12);assert.equal(calls.at(-1).body.story_mode,'new');assert(!('source_story_id' in calls.at(-1).body));
+
  assert.equal(queue.length,0);console.log('PASS: existing checkout contracts plus foreground/BFCache revalidation, current invoice before navigation, refund/foreign payment denied, late invoice/PDF discarded, logout remains closed. Node VM, mock DOM/HTTP.');
 })().catch(e=>{console.error(e);process.exitCode=1});
