@@ -11,7 +11,7 @@ let downloaded = [], navigated = [];
 function load(){
   const elements = Object.fromEntries([...html.matchAll(/\bid="([^"]+)"/g)].map(m=>[m[1],{value:'',hidden:false,disabled:false,textContent:'',children:[],replaceChildren(){this.children=[]},append(x){this.children.push(x)},removeAttribute(k){delete this[k]},addEventListener(k,f){this[k]=f}}]));
   elements.entry.hidden=true; elements.order.hidden=true; elements.pay.hidden=true; elements['return-library'].hidden=true; elements['library-download'].hidden=true;
-  Object.assign(elements.form,{reset(){for(const id of ['name','age','note','animal','color','hobby','place'])elements[id].value=''}});
+  Object.assign(elements.form,{reset(){for(const id of ['name','age','note','animal','color','hobby','place'])elements[id].value='';for(const [id,value] of Object.entries({gender:'neutral',purpose:'bedtime',genre:'magic',art:'watercolor'}))elements[id].value=value;}});
   elements.gender.value='neutral'; elements.purpose.value='bedtime'; elements.genre.value='magic'; elements.art.value='watercolor';
   const docEvents={},windowEvents={}, timers=new Map();let nextTimer=0;
   const setTimer=(fn,ms)=>{if(ms!==10000){fn();return 0;}const id=++nextTimer;timers.set(id,fn);return id;};
@@ -246,5 +246,42 @@ async function click(e,id){await e[id].onclick();}
  reply('session-status',verifiedQuote);e=load();await tick();queue.push({path:'download-book',pdf:true,data:'%PDF-test'});await click(e,'download');
  queue.push({path:'session-status',data:verifiedQuote,generation:'b'.repeat(64)});await click(e,'return-library');
  assert(e.entry.hidden);assert(e.order.hidden);assert.equal(JSON.parse(storage.get(key)).order_id,31);
+
+ // A hidden draft is restored only after the same trusted generation is verified.
+ storage.clear();reply('session-status',{status:'authenticated'});e=load();await tick();
+ e.name.value='Synthetic';e.age.value='7';e.note.value='Test note';e.purpose.value='brave';e.animal.value='Fox';
+ e.lifecycle.document.hidden=true;e.lifecycle.docEvents.visibilitychange();assert(e.entry.hidden);assert.equal(e.name.value,'');assert.equal(e.purpose.value,'bedtime');
+ let finishRecheck;queue.push({path:'session-status',data:{status:'authenticated'},wait:new Promise(r=>finishRecheck=r)});
+ e.lifecycle.document.hidden=false;e.lifecycle.docEvents.visibilitychange();await tick();assert(e.entry.hidden);assert.equal(e.note.value,'');
+ finishRecheck();await tick();await tick();assert(!e.entry.hidden);assert.equal(e.name.value,'Synthetic');assert.equal(e.age.value,'7');assert.equal(e.note.value,'Test note');assert.equal(e.purpose.value,'brave');assert.equal(e.animal.value,'Fox');assert(!storage.has(key));
+ // A different session, including another family, never restores the old form.
+ queue.push({path:'session-status',data:{status:'authenticated'},generation:'b'.repeat(64)});await e.lifecycle.windowEvents.focus();
+ assert(!e.entry.hidden);assert.equal(e.name.value,'');assert.equal(e.note.value,'');assert.equal(e.purpose.value,'bedtime');
+ // Denied revalidation destroys the snapshot, even if the original generation later returns.
+ e.note.value='Do not restore';reply('session-status',{},401);await e.lifecycle.windowEvents.focus();assert(e.entry.hidden);
+ queue.push({path:'session-status',data:{status:'authenticated'},generation:'b'.repeat(64)});await e.lifecycle.windowEvents.focus();assert(!e.entry.hidden);assert.equal(e.note.value,'');
+ // Exact earlier story, current pagination, and separate read choice survive same-session focus.
+ reply('profiles',{profiles:[{child_id:9,name:'Test',age:7},{child_id:12,name:'Test',age:7}],next_after_child_id:12});await click(e,'profiles-open');
+ e['profile-choice'].value='9';e['profile-choice'].change();
+ reply('books',{books:[{story_id:11,order_id:21,title:'First',episode_number:1,can_continue:true},{story_id:17,order_id:27,title:'Other',episode_number:1,can_continue:true}],next_after_story_id:17});await click(e,'books-open');
+ e['book-choice'].value='11';e['download-choice'].value='17';e.note.value='Continue earlier';
+ queue.push({path:'session-status',data:{status:'authenticated'},generation:'b'.repeat(64)});await e.lifecycle.windowEvents.focus();
+ assert.equal(e['profile-choice'].value,'9');assert.equal(e['book-choice'].value,'11');assert.equal(e['download-choice'].value,'17');assert.equal(e.note.value,'Continue earlier');assert(!e['profiles-more'].hidden);assert(!e['books-more'].hidden);assert(!storage.has(key));
+ reply('prepare',{order_id:71,money:{version:1,currency:'RUB',minor_units:35000}});await submit(e);
+ assert.equal(calls.at(-1).body.source_story_id,11);assert.equal(calls.at(-1).body.child_id,9);
+ // A successful delivery remains acknowledged only for the same order and generation.
+ const quote71={status:'authenticated',order_id:71,money:{version:1,currency:'RUB',minor_units:35000}};
+ queue.push({path:'download-book',pdf:true,data:'%PDF-test'});await click(e,'download');assert(!e['return-library'].hidden);
+ queue.push({path:'session-status',data:quote71,generation:'b'.repeat(64)});await e.lifecycle.windowEvents.focus();assert(!e['return-library'].hidden);assert(e.pay.hidden);
+ queue.push({path:'session-status',data:quote71,generation:'c'.repeat(64)});await e.lifecycle.windowEvents.focus();assert(e['return-library'].hidden);
+ // An older successful readback cannot restore a snapshot after a newer denied readback.
+ storage.clear();reply('session-status',{status:'authenticated'});e=load();await tick();e.note.value='Old draft';
+ let releaseOld;queue.push({path:'session-status',data:{status:'authenticated'},wait:new Promise(r=>releaseOld=r)});
+ const oldFocus=e.lifecycle.windowEvents.focus();await tick();reply('session-status',{},401);await e.lifecycle.windowEvents.focus();
+ releaseOld();await oldFocus;assert(e.entry.hidden);assert.equal(e.note.value,'');
+ reply('session-status',{status:'authenticated'});await e.lifecycle.windowEvents.focus();assert(!e.entry.hidden);assert.equal(e.note.value,'');
+ // Explicit logout destroys a suspended draft without waiting for a session readback.
+ e.note.value='Discard on logout';e.lifecycle.document.hidden=true;e.lifecycle.docEvents.visibilitychange();reply('logout',{status:'signed-out'});await click(e,'logout');assert(e.entry.hidden);assert.equal(e.note.value,'');
+
  assert.equal(queue.length,0);console.log('PASS: existing checkout contracts plus foreground/BFCache revalidation, current invoice before navigation, refund/foreign payment denied, late invoice/PDF discarded, logout remains closed. Node VM, mock DOM/HTTP.');
 })().catch(e=>{console.error(e);process.exitCode=1});
