@@ -2,7 +2,9 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const {webcrypto} = require('node:crypto');
+const {webcrypto,createHash} = require('node:crypto');
+// Compute real SHA-256 synchronously inside the mock for deterministic lifecycle scheduling.
+const cryptoMock={randomUUID:()=>webcrypto.randomUUID(),subtle:{digest:async (algorithm,bytes)=>{assert.equal(algorithm,'SHA-256');return Uint8Array.from(createHash('sha256').update(bytes).digest()).buffer;}}};
 const html = fs.readFileSync(require('node:path').join(__dirname,'closed-checkout.html'),'utf8');
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 const key = 'legendkids.closed.checkout.v1';
@@ -28,7 +30,7 @@ function load(){
     if(item.wait)await item.wait;
     if(item.fail)throw Error('network');if(item.bodyWait)return {ok:true,json:()=>item.bodyWait};return new Response(item.pdf?item.data:JSON.stringify(item.data??{}),{status:item.status??200,headers:{'content-type':item.pdf?'application/pdf':'application/json',...(item.path==='session-status'&&item.data?.status==='authenticated'?{'x-legend-session-generation':item.generation??'a'.repeat(64)}:{})}});
   };
-  vm.runInNewContext(script,{document,window,sessionStorage,fetch,crypto:webcrypto,URL,AbortController,setTimeout:setTimer,clearTimeout:clearTimer,Number,JSON,Error});
+  vm.runInNewContext(script,{document,window,sessionStorage,fetch,crypto:cryptoMock,TextEncoder,URL,AbortController,setTimeout:setTimer,clearTimeout:clearTimer,Number,JSON,Error});
   return elements;
 }
 function reply(path,data,status=200){queue.push({path,data,status})}
@@ -393,6 +395,41 @@ async function click(e,id){await e[id].onclick();}
  assert(x['book-choice-detail'].hidden);assert.equal(x['book-choice-detail'].textContent,'');
  queue.push({path:'session-status',data:{status:'authenticated'},generation:'b'.repeat(64)});await x.lifecycle.windowEvents.focus();
  for(const id of ['profile-choice','book-choice','download-choice']){assert(x[id+'-detail'].hidden);assert.equal(x[id+'-detail'].textContent,'');}
+
+
+ // A lost prepare BEFORE persistence must not silently change the intended source after reload.
+ x=await laterHero();
+ x.note.value='Synthetic private note';
+ queue.push({path:'prepare',fail:true});await submit(x);
+ const pending=JSON.parse(storage.get(key)), firstPrepare=calls.at(-1).body;
+ assert.equal(firstPrepare.story_mode,'continue');assert.equal(firstPrepare.source_story_id,101);
+ assert.deepEqual(Object.keys(pending).sort(),['pending_child','pending_intent','request_id']);
+ assert.match(pending.pending_intent,/^[a-f0-9]{64}$/);assert.match(pending.pending_child,/^[a-f0-9]{64}$/);
+ assert(!JSON.stringify(pending).includes('Synthetic private note'));
+ reply('session-status',{status:'authenticated'});x=load();await tick();
+ reply('profiles',laterPage);await click(x,'profiles-open');x['profile-choice'].value='21';x['profile-choice'].change();
+ n=calls.length;await submit(x);assert.equal(calls.length,n);assert.match(x.status.textContent,/исходный выбор/);
+ reply('books',longBooks);await click(x,'books-open');x['book-choice'].value='202';x['book-choice'].change();
+ n=calls.length;await submit(x);assert.equal(calls.length,n);
+ // Same choice in a different generation must also fail closed.
+ queue.push({path:'session-status',data:{status:'authenticated'},generation:'b'.repeat(64)});x=load();await tick();
+ reply('profiles',laterPage);await click(x,'profiles-open');x['profile-choice'].value='21';x['profile-choice'].change();
+ reply('books',longBooks);await click(x,'books-open');x['book-choice'].value='101';x['book-choice'].change();
+ n=calls.length;await submit(x);assert.equal(calls.length,n);
+ // Recover the exact selected source in the original generation, reusing the request ID.
+ reply('session-status',{status:'authenticated'});x=load();await tick();
+ reply('profiles',laterPage);await click(x,'profiles-open');x['profile-choice'].value='21';x['profile-choice'].change();
+ reply('books',longBooks);await click(x,'books-open');x['book-choice'].value='101';x['book-choice'].change();x.note.value='Synthetic private note';
+ reply('prepare',{order_id:79,money:{version:1,currency:'RUB',minor_units:35000}});await submit(x);
+ assert.equal(calls.at(-1).body.source_story_id,101);assert.equal(calls.at(-1).body.client_request_id,firstPrepare.client_request_id);
+ assert.deepEqual(Object.keys(JSON.parse(storage.get(key))).sort(),['minor_units','order_id','request_id']);
+ // Legacy uncommitted request IDs have no verified intent; do not allow replay.
+ storage.set(key,JSON.stringify({request_id:'b'.repeat(32)}));
+ reply('session-status',{status:'authenticated'});x=load();await tick();n=calls.length;await submit(x);assert.equal(calls.length,n);
+ // If the server did persist the order, restore it instead of requiring a new prepare.
+ x=await laterHero();queue.push({path:'prepare',fail:true});await submit(x);
+ reply('session-status',{status:'authenticated',order_id:80,money:{version:1,currency:'RUB',minor_units:35000}});
+ x=load();await tick();assert(!x.order.hidden);assert.deepEqual(Object.keys(JSON.parse(storage.get(key))).sort(),['minor_units','order_id','request_id']);
 
  assert.equal(queue.length,0);console.log('PASS: existing checkout contracts plus foreground/BFCache revalidation, current invoice before navigation, refund/foreign payment denied, late invoice/PDF discarded, logout remains closed. Node VM, mock DOM/HTTP.');
 })().catch(e=>{console.error(e);process.exitCode=1});
