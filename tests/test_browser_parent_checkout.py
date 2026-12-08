@@ -388,7 +388,13 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
     origin = "https://closed.example.invalid"
     app = FastAPI()
     # Inject only in this isolated test; provider calls below are synthetic.
+    dispatch_attempts = []
     def isolated_executor(db, payload):
+        dispatch_attempts.append(dict(payload))
+        if len(dispatch_attempts) == 1:
+            # The verified receipt is already committed, but no provider or
+            # generation claim has been made. Simulate an interrupted handoff.
+            raise ConnectionError("Synthetic interruption before production")
         return story_service.generate_story(db, payload)
     app.include_router(make_parent_router(origin,
         test_generate=isolated_executor if auto_dispatch else None))
@@ -561,11 +567,33 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
         confirm_path = "/api/web/confirm-test-payment"
         if auto_dispatch:
             assert other.post(confirm_path, headers=headers, json=body).status_code == 404
+            interrupted = client.post(confirm_path, headers=headers, json=body)
+            assert interrupted.status_code == 503, interrupted.text
+            assert interrupted.headers["cache-control"] == "no-store"
+            with Session(engine) as db:
+                order = db.get(Order, body["order_id"])
+                assert order.status == "paid"
+                assert order.meta["rub_production_v1"] == "unstarted"
+                receipt_before = dict(order.meta["yookassa_test_receipt_v1"])
+                assert db.scalar(select(Story.id).where(Story.order_id == order.id)) is None
+            assert len(dispatch_attempts) == 1 and calls == []
+            # The PDF-only worker must not spend or start an unstarted order.
+            from sqlalchemy.orm import sessionmaker
+            assert not story_service.recover_next_paid_pdf(sessionmaker(bind=engine), allow_web=True)
+            assert other.post(confirm_path, headers=headers, json=body).status_code == 404
+            assert len(dispatch_attempts) == 1 and calls == []
+            # The same parent can retry with a new trusted session, without a new invoice.
+            client.post("/api/internal/web/parent-session", headers=issuer,
+                        json={"parent_subject": "1"*32}).raise_for_status()
+            bind_form(client, headers)
             failed = client.post(confirm_path, headers=headers, json=body)
             assert failed.status_code == 503, failed.text
             assert failed.headers["cache-control"] == "no-store"
             with Session(engine) as db:
-                assert db.get(Order, body["order_id"]).status == "paid"
+                order = db.get(Order, body["order_id"])
+                assert order.status == "paid"
+                assert order.meta["yookassa_test_receipt_v1"] == receipt_before
+            assert len(dispatch_attempts) == 2 and dispatch_attempts[0] == dispatch_attempts[1]
             # Retrying confirmation cannot create another invoice or regenerate.
             assert client.post(confirm_path, headers=headers, json=body).json() == {
                 **body, "status": "paid"}
