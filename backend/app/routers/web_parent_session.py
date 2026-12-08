@@ -579,13 +579,22 @@ def make_parent_router(origin: str, *, test_generate=None) -> APIRouter:
     return router
 
 
-def make_configured_parent_router(settings):
-    """Explicit activation only; never infer consent from the bot key."""
+def make_configured_parent_router(settings, *, test_generate=None):
+    """Explicit activation; a synthetic executor is an in-process test seam only."""
     if not settings.web_checkout_origin:
+        if test_generate is not None:
+            raise ValueError('Synthetic executor requires a closed test origin')
         return None
     if not settings.web_session_issuer_token or len(settings.web_session_issuer_token) < 32:
         raise ValueError('A separate parent session issuer is required')
     if (settings.backend_internal_token and hmac.compare_digest(
             settings.web_session_issuer_token.encode(), settings.backend_internal_token.encode())):
         raise ValueError('Parent session issuer must differ from bot key')
+    if test_generate is not None:
+        hostname = urlsplit(settings.web_checkout_origin).hostname or ''
+        if (not callable(test_generate) or not hostname.endswith('.invalid')
+                or not settings.web_yookassa_test_creation_enabled
+                or not settings.web_yookassa_test_readback_enabled):
+            raise ValueError('Synthetic executor requires an isolated test checkout')
+        return make_parent_router(settings.web_checkout_origin, test_generate=test_generate)
     return make_parent_router(settings.web_checkout_origin)

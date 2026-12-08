@@ -1008,6 +1008,7 @@ def test_browser_paid_exact_continuation_and_new_series(request, monkeypatch, fi
         "web_yookassa_test_account_id": "12345",
         "web_yookassa_test_secret": "test_synthetic",
         "public_base_url": origin,
+        "web_checkout_origin": origin,
         "images_dir": str(images_dir),
         "stories_dir": str(stories_dir),
     }.items():
@@ -1052,7 +1053,8 @@ def test_browser_paid_exact_continuation_and_new_series(request, monkeypatch, fi
     monkeypatch.setattr(story_service, "generate_pdf", pdf_service.generate_pdf)
 
     app = FastAPI()
-    app.include_router(make_parent_router(origin, test_generate=story_service.generate_story))
+    from backend.app.routers.web_parent_session import make_configured_parent_router
+    app.include_router(make_configured_parent_router(cfg, test_generate=story_service.generate_story))
     def dependency():
         with Session(engine) as db:
             yield db
@@ -1165,3 +1167,54 @@ def test_browser_paid_exact_continuation_and_new_series(request, monkeypatch, fi
             assert db.scalar(select(func.count()).select_from(Story)) == 4
         assert len({key for key, _ in posts}) == 4
         assert image_calls == [5, 5, 5, 5]
+
+
+@pytest.mark.parametrize("case", [
+    "disabled", "default", "valid", "no_origin", "external", "creation_off",
+    "readback_off", "not_callable", "no_issuer", "same_key",
+])
+def test_configured_router_synthetic_executor_gate(monkeypatch, case):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from backend.app.routers import web_parent_session as module
+
+    factory = Mock()
+    monkeypatch.setattr(module, "make_parent_router", factory)
+    cfg = SimpleNamespace(
+        web_checkout_origin="https://closed.example.invalid",
+        web_session_issuer_token="a" * 32,
+        backend_internal_token="b" * 32,
+        web_yookassa_test_creation_enabled=True,
+        web_yookassa_test_readback_enabled=True,
+    )
+    executor = Mock()
+    if case == "disabled":
+        cfg.web_checkout_origin = ""
+        assert module.make_configured_parent_router(cfg) is None
+        factory.assert_not_called()
+    elif case == "default":
+        module.make_configured_parent_router(cfg)
+        factory.assert_called_once_with(cfg.web_checkout_origin)
+    elif case == "valid":
+        module.make_configured_parent_router(cfg, test_generate=executor)
+        factory.assert_called_once_with(cfg.web_checkout_origin, test_generate=executor)
+    else:
+        if case == "no_origin":
+            cfg.web_checkout_origin = ""
+        elif case == "external":
+            cfg.web_checkout_origin = "https://closed.example.com"
+        elif case == "creation_off":
+            cfg.web_yookassa_test_creation_enabled = False
+        elif case == "readback_off":
+            cfg.web_yookassa_test_readback_enabled = False
+        elif case == "not_callable":
+            executor = "not a callable"
+        elif case == "no_issuer":
+            cfg.web_session_issuer_token = ""
+        elif case == "same_key":
+            cfg.web_session_issuer_token = cfg.backend_internal_token
+        with pytest.raises(ValueError):
+            module.make_configured_parent_router(cfg, test_generate=executor)
+        factory.assert_not_called()
+    if callable(executor):
+        executor.assert_not_called()
