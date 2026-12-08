@@ -371,8 +371,11 @@ finally:
 
 
 
-@pytest.mark.parametrize("fixture", ["checkout_engine", "checkout_postgres"])
-@pytest.mark.parametrize("auto_dispatch", [False, True, "isolated_recovery"])
+@pytest.mark.parametrize("auto_dispatch,fixture", [
+    (mode, fixture)
+    for mode in (False, True, "isolated_recovery")
+    for fixture in ("checkout_engine", "checkout_postgres")
+] + [pytest.param("isolated_race", "checkout_postgres", id="isolated_race-postgresql")])
 def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeypatch, fixture, tmp_path, auto_dispatch):
     from backend.app.services import yookassa_test_transport as transport
     from test_web_test_invoice import _mock_invoice_readback, PAYMENT
@@ -582,7 +585,7 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
             assert not story_service.recover_next_paid_pdf(sessionmaker(bind=engine), allow_web=True)
             assert other.post(confirm_path, headers=headers, json=body).status_code == 404
             assert len(dispatch_attempts) == 1 and calls == []
-            if auto_dispatch == "isolated_recovery":
+            if auto_dispatch in ("isolated_recovery", "isolated_race"):
                 from backend.app.routers.web_parent_session import recover_isolated_web_order
                 from backend.app.services import yookassa_test_readback as readback_service
                 monkeypatch.setattr(cfg, "web_checkout_origin", origin)
@@ -615,8 +618,47 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
                         order.status = "paid"
                         db.commit()
                     # The expected renderer failure leaves staged inputs for PDF recovery.
-                    with pytest.raises(FileNotFoundError):
-                        recover_isolated_web_order(cfg, sessions, **recovery)
+                    if auto_dispatch == "isolated_race":
+                        from concurrent.futures import ThreadPoolExecutor
+                        from threading import Barrier
+
+                        assert engine.dialect.name == "postgresql"
+                        handoff = Barrier(2, timeout=15)
+
+                        def race_executor(db, payload):
+                            # Both dispatchers have verified the same receipt and released
+                            # their read locks. Neither may skip the generator's own claim.
+                            assert not db.in_transaction()
+                            handoff.wait()
+                            return isolated_executor(db, payload)
+
+                        def recover_once():
+                            try:
+                                recover_isolated_web_order(cfg, sessions,
+                                    **{**recovery, "test_generate": race_executor})
+                            except FileNotFoundError as exc:
+                                assert str(exc) == "Synthetic storage interruption"
+                                return "staged"
+                            except ValueError as exc:
+                                assert str(exc) == "Production attempt requires reconciliation before retry"
+                                return "rejected"
+                            raise AssertionError("Unexpected successful recovery")
+
+                        with ThreadPoolExecutor(max_workers=2) as pool:
+                            futures = [pool.submit(recover_once) for _ in range(2)]
+                            outcomes = [future.result(timeout=60) for future in futures]
+                        # A late claimant may retry only the already staged PDF.
+                        assert "staged" in outcomes
+                        assert set(outcomes) <= {"staged", "rejected"}
+                        with Session(engine) as db:
+                            order = db.get(Order, body["order_id"])
+                            assert order.meta["rub_production_v1"] == "started"
+                            assert order.meta["yookassa_test_receipt_v1"] == receipt_before
+                            assert db.scalar(select(func.count()).select_from(Story).where(
+                                Story.order_id == order.id)) == 1
+                    else:
+                        with pytest.raises(FileNotFoundError):
+                            recover_isolated_web_order(cfg, sessions, **recovery)
                     assert not recover_isolated_web_order(cfg, sessions, **recovery)
                     assert calls == ["text", "images"]
                     assert client.post(download, headers=headers, json=body).status_code == 401
@@ -624,7 +666,7 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
             client.post("/api/internal/web/parent-session", headers=issuer,
                         json={"parent_subject": "1"*32}).raise_for_status()
             bind_form(client, headers)
-            if auto_dispatch != "isolated_recovery":
+            if auto_dispatch not in ("isolated_recovery", "isolated_race"):
                 failed = client.post(confirm_path, headers=headers, json=body)
                 assert failed.status_code == 503, failed.text
                 assert failed.headers["cache-control"] == "no-store"
@@ -632,7 +674,8 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
                 order = db.get(Order, body["order_id"])
                 assert order.status == "paid"
                 assert order.meta["yookassa_test_receipt_v1"] == receipt_before
-            assert len(dispatch_attempts) == 2 and dispatch_attempts[0] == dispatch_attempts[1]
+            assert len(dispatch_attempts) == (3 if auto_dispatch == "isolated_race" else 2)
+            assert all(attempt == dispatch_attempts[0] for attempt in dispatch_attempts)
             # Retrying confirmation cannot create another invoice or regenerate.
             assert client.post(confirm_path, headers=headers, json=body).json() == {
                 **body, "status": "paid"}
