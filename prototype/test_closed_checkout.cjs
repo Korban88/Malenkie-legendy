@@ -451,5 +451,17 @@ async function click(e,id){await e[id].onclick();}
  await click(x,'accept-recovery');assert(!x.order.hidden);assert(x.recovery.hidden);assert.equal(x['recovery-summary'].textContent,'');
  assert.deepEqual(Object.keys(JSON.parse(storage.get(key))).sort(),['minor_units','order_id','request_id']);
 
+ // Reload with a known order ID before an invoice exists: require the same review.
+ const knownReadback=storage.get(key);
+ reply('session-status',{...recoveredQuote,checkout_choice:choice});
+ x=load();await tick();await tick();assert(x.order.hidden);assert(!x.recovery.hidden);
+ assert.match(x['recovery-summary'].textContent,/Synthetic saved answers/);
+ assert.equal(storage.get(key),knownReadback);
+ n=calls.length;await click(x,'open');assert.equal(calls.length,n);
+ await click(x,'accept-recovery');assert(!x.order.hidden);assert(x.recovery.hidden);
+ assert.equal(x['recovery-summary'].textContent,'');assert.equal(storage.get(key),knownReadback);
+ // The server rejects a corrupted saved snapshot instead of offering payment.
+ reply('session-status',{},409);x=load();await tick();assert(x.order.hidden);assert(x.recovery.hidden);
+ n=calls.length;await click(x,'open');assert.equal(calls.length,n);
  assert.equal(queue.length,0);console.log('PASS: existing checkout contracts plus foreground/BFCache revalidation, current invoice before navigation, refund/foreign payment denied, late invoice/PDF discarded, logout remains closed. Node VM, mock DOM/HTTP.');
 })().catch(e=>{console.error(e);process.exitCode=1});

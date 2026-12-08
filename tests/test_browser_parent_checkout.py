@@ -79,14 +79,16 @@ def test_parent_session_prepares_owned_order(request, monkeypatch, fixture, corr
         assert "payment_url" not in original
         status = client.post(status_path, headers=headers, json={"order_id": original["order_id"]})
         assert status.status_code == 200 and status.headers["cache-control"] == "no-store"
-        assert status.json() == {"status": "authenticated", "order_id": original["order_id"],
-                                 "money": original["money"]}
+        assert {k: status.json()[k] for k in ("status", "order_id", "money")} == {
+            "status": "authenticated", "order_id": original["order_id"], "money": original["money"]}
         assert other.post(status_path, headers=headers, json={"order_id": original["order_id"]}).status_code == 404
         assert client.post(status_path, headers=headers, json={"order_id": True}).status_code == 422
         lookup = {"client_request_id": payload["client_request_id"]}
         recovered = client.post(status_path, headers=headers, json=lookup)
         assert recovered.status_code == 200 and recovered.headers["cache-control"] == "no-store"
-        assert recovered.json() == {**status.json(), "checkout_status": "created",
+        assert status.json() == recovered.json()
+        assert recovered.json() == {"status": "authenticated", "order_id": original["order_id"],
+            "money": original["money"], "checkout_status": "created",
             "checkout_choice": {"child_id": child, "story_mode": "new", "source_story_id": None},
             "checkout_questionnaire": {"child_name": profile["name"], "age": profile["age"],
                 "gender": profile["gender"], "purpose": "bedtime", "style": "adventure",
@@ -116,6 +118,9 @@ def test_parent_session_prepares_owned_order(request, monkeypatch, fixture, corr
             db.commit()
         readback = client.post(status_path, headers=headers, json=lookup)
         assert readback.status_code == (200 if corruption == "none" else 409)
+        by_order = client.post(status_path, headers=headers, json={"order_id": original["order_id"]})
+        assert by_order.status_code == readback.status_code
+        assert by_order.json() == readback.json()
         replay = client.post(prepare_path, headers=headers, json=payload)
         assert replay.status_code == (200 if corruption == "none" else 409), replay.text
         if corruption == "none":

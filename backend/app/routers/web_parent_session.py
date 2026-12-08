@@ -195,8 +195,17 @@ def _owned_order_status(payload: BrowserSessionStatus, subject: str, db: Session
         if len(rows) != 1:
             raise ValueError('Ambiguous checkout')
         order = rows[0]
-        if payload.client_request_id is not None and order.status == 'created':
-            expected = order.meta.get('prepared_input_v1')
+        meta = order.meta
+        bound = (order.provider_payment_id is not None
+                 or isinstance(meta, dict) and 'yookassa_test_invoice_v1' in meta)
+        # A committed but still unbound order needs the same protected readback
+        # whether the tab retained the order ID or only its request ID.
+        recover_checkout = (payload.client_request_id is not None
+                            or order.status == 'created' and not bound)
+        if recover_checkout and order.status == 'created':
+            if not isinstance(meta, dict):
+                raise ValueError('Prepared checkout unavailable')
+            expected = meta.get('prepared_input_v1')
             actual = prepared_input_digest(order.meta, order_id=order.id,
                 owner_id=order.user_id, child_id=order.child_id, tariff=order.tariff,
                 amount_rub=order.amount_rub, provider=order.provider)
@@ -204,7 +213,7 @@ def _owned_order_status(payload: BrowserSessionStatus, subject: str, db: Session
                 raise ValueError('Prepared checkout integrity mismatch')
         money = Money.from_rubles(order.amount_rub).to_metadata()
         result = {**result, 'order_id': order.id, 'money': money}
-        if payload.client_request_id is not None:
+        if recover_checkout:
             result['checkout_status'] = order.status
             if order.status == 'created':
                 # Only the owned, integrity-checked production snapshot.
