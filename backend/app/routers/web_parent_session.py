@@ -302,7 +302,7 @@ def _confirm_owned_test_payment(payload: BrowserConfirmation, subject: str,
 
 def _open_owned_test_invoice(payload: BrowserInvoiceOpen, subject: str,
                              db: Session, settings, origin: str, *,
-                             confirmation_generation: str) -> dict:
+                             confirmation_generation: str, require_active_session) -> dict:
     """Open or recover a test invoice using only trusted server parameters."""
     from ..models import Child, Order, User
     from ..services.yookassa_test_creation import (
@@ -351,7 +351,8 @@ def _open_owned_test_invoice(payload: BrowserInvoiceOpen, subject: str,
             invoice = create_reserved_test_invoice(db, **args,
                 return_url=origin + '/', post_test_payment=transport.post_test_payment,
                 confirmed_quote_digest=payload.checkout_digest,
-                confirmation_generation=confirmation_generation)
+                confirmation_generation=confirmation_generation,
+                require_active_session=require_active_session)
     except ValueError:
         raise HTTPException(409, 'Test invoice requires reconciliation') from None
     result = {'order_id': payload.order_id, 'status': 'verification_required'}
@@ -440,6 +441,16 @@ def _subject(request: Request, db: Session, *, bind_form: bool = False) -> str:
     # its writer lock; no untrusted identity is accepted from the browser.
     db.rollback()
     return subject
+
+
+def _require_active_session_for_reservation(db: Session, session_key: str, subject: str) -> None:
+    """Lock the parent session inside the invoice reservation transaction."""
+    record = db.scalar(select(ParentSession).where(ParentSession.digest == session_key)
+        .with_for_update().execution_options(populate_existing=True))
+    if (record is None or record.subject != subject or record.revoked_at is not None
+            or record.expires_at <= int(time.time())):
+        raise HTTPException(401, 'Parent session required',
+                            headers={'Cache-Control': 'no-store'})
 
 
 def make_parent_router(origin: str, *, test_generate=None) -> APIRouter:
@@ -534,8 +545,11 @@ def make_parent_router(origin: str, *, test_generate=None) -> APIRouter:
     def open_invoice(payload: BrowserInvoiceOpen, request: Request, response: Response,
                      db: Session = Depends(get_db)):
         subject = _subject(request, db, bind_form=True)
+        session_key = _session_key(request)
         result = _open_owned_test_invoice(payload, subject, db, get_settings(), origin,
-            confirmation_generation=_form_generation(_session_key(request)))
+            confirmation_generation=_form_generation(session_key),
+            require_active_session=lambda active_db: _require_active_session_for_reservation(
+                active_db, session_key, subject))
         response.headers['Cache-Control'] = 'no-store'
         return result
 

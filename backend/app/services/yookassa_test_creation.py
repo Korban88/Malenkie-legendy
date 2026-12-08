@@ -53,18 +53,19 @@ def validate_creation_response(data, reservation):
 
 def create_reserved_test_invoice(db, *, order_id, owner_id, account_id, quote_digest,
                                  return_url, post_test_payment, confirmed_quote_digest=None,
-                                 confirmation_generation=None):
+                                 confirmation_generation=None, require_active_session=None):
     """Commit reservation before I/O, then bind before returning a redirect.
 
     The callable must be a server-owned test-shop transport, not browser input.
     No automatic payment confirmation, generation or retry after binding here.
-    The optional confirmation pair is for the future session-bound caller; this
-    service does not authenticate a browser or infer that a parent saw a snapshot.
+    A browser caller supplies a trusted session-locking callback, invoked inside
+    the reservation transaction. This service does not authenticate a browser.
     """
     reservation = reserve_test_invoice_creation(db, order_id=order_id, owner_id=owner_id,
         account_id=account_id, quote_digest=quote_digest, return_url=return_url,
         confirmed_quote_digest=confirmed_quote_digest,
-        confirmation_generation=confirmation_generation)
+        confirmation_generation=confirmation_generation,
+        require_active_session=require_active_session)
     from copy import deepcopy
     data = post_test_payment(account_id=account_id, idempotency_key=reservation['idempotency_key'],
                              request=deepcopy(reservation['request']))

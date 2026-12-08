@@ -321,6 +321,32 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
             order = db.get(Order, body["order_id"])
             assert "yookassa_test_creation_v1" not in order.meta
             assert "web_checkout_confirmation_v1" not in order.meta
+        # Revoke after the route has authenticated, but before the reserve transaction.
+        from backend.app.routers.web_parent_session import ParentSession, _digest
+        from backend.app.services import yookassa_test_creation as creation
+        from sqlalchemy import update
+        import time
+
+        original_reserve = creation.reserve_test_invoice_creation
+        session_key = _digest(client.cookies.get(COOKIE))
+        def revoke_before_reserve(db, **kwargs):
+            with Session(engine) as concurrent:
+                concurrent.execute(update(ParentSession).where(
+                    ParentSession.digest == session_key,
+                    ParentSession.revoked_at.is_(None)).values(revoked_at=int(time.time())))
+                concurrent.commit()
+            return original_reserve(db, **kwargs)
+        with monkeypatch.context() as patch:
+            patch.setattr(creation, "reserve_test_invoice_creation", revoke_before_reserve)
+            assert client.post(path, headers=headers, json=proof).status_code == 401
+        assert not posts and not reads
+        with Session(engine) as db:
+            order = db.get(Order, body["order_id"])
+            assert "yookassa_test_creation_v1" not in order.meta
+            assert "web_checkout_confirmation_v1" not in order.meta
+        client.post("/api/internal/web/parent-session", headers=issuer,
+                    json={"parent_subject": "1"*32}).raise_for_status()
+        bind_form(client, headers)
         assert client.post(path, headers=headers, json=proof).status_code == 409
         with Session(engine) as db:
             order = db.get(Order, body["order_id"])

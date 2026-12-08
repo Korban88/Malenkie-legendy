@@ -290,7 +290,7 @@ def _checkout_confirmation(order, quote_digest, confirmed_quote_digest, confirma
 def reserve_test_invoice_creation(db, *, order_id: int, owner_id: int,
                                   account_id: str, quote_digest: str,
                                   return_url: str, confirmed_quote_digest=None,
-                                  confirmation_generation=None) -> dict:
+                                  confirmation_generation=None, require_active_session=None) -> dict:
     """Persist one creation request before provider I/O; no network or payment here."""
     if db.in_transaction():
         raise ValueError('Invoice creation requires a fresh session')
@@ -312,6 +312,10 @@ def reserve_test_invoice_creation(db, *, order_id: int, owner_id: int,
                 or 'yookassa_test_invoice_v1' in order.meta
                 or 'yookassa_test_receipt_v1' in order.meta):
             raise ValueError('Order cannot receive an invoice creation attempt')
+        # Order first, then session; logout only locks the session. SQLite already
+        # holds BEGIN IMMEDIATE. No session lock survives the reservation commit.
+        if require_active_session is not None:
+            require_active_session(db)
         confirmation = _checkout_confirmation(order, quote_digest,
             confirmed_quote_digest, confirmation_generation)
         now = int(time.time())
