@@ -268,9 +268,29 @@ CREATION_KEY = 'yookassa_test_creation_v1'
 CREATION_RETRY_SECONDS = 23 * 60 * 60
 
 
+CHECKOUT_CONFIRMATION_KEY = 'web_checkout_confirmation_v1'
+
+
+def _checkout_confirmation(order, quote_digest, confirmed_quote_digest, confirmation_generation):
+    """Evidence from the trusted, session-bound browser route; no family data."""
+    if confirmed_quote_digest is None and confirmation_generation is None:
+        if CHECKOUT_CONFIRMATION_KEY in order.meta:
+            raise ValueError('Explicit checkout confirmation required')
+        return None  # Existing caller, until the browser protocol is migrated.
+    if (not isinstance(confirmed_quote_digest, str)
+            or not DIGEST.fullmatch(confirmed_quote_digest)
+            or confirmed_quote_digest != quote_digest
+            or not isinstance(confirmation_generation, str)
+            or not DIGEST.fullmatch(confirmation_generation)):
+        raise ValueError('Checkout confirmation does not match prepared quote')
+    return {'version': 1, 'order_id': order.id, 'owner_id': order.user_id,
+            'quote_digest': quote_digest, 'session_generation': confirmation_generation}
+
+
 def reserve_test_invoice_creation(db, *, order_id: int, owner_id: int,
                                   account_id: str, quote_digest: str,
-                                  return_url: str) -> dict:
+                                  return_url: str, confirmed_quote_digest=None,
+                                  confirmation_generation=None) -> dict:
     """Persist one creation request before provider I/O; no network or payment here."""
     if db.in_transaction():
         raise ValueError('Invoice creation requires a fresh session')
@@ -292,6 +312,8 @@ def reserve_test_invoice_creation(db, *, order_id: int, owner_id: int,
                 or 'yookassa_test_invoice_v1' in order.meta
                 or 'yookassa_test_receipt_v1' in order.meta):
             raise ValueError('Order cannot receive an invoice creation attempt')
+        confirmation = _checkout_confirmation(order, quote_digest,
+            confirmed_quote_digest, confirmation_generation)
         now = int(time.time())
         amount = money.minor_units
         expected = {'version': 1, 'account_id': account_id, 'order_id': order_id,
@@ -318,6 +340,8 @@ def reserve_test_invoice_creation(db, *, order_id: int, owner_id: int,
         else:
             record = {**expected, 'idempotency_key': uuid4().hex, 'reserved_at': now}
             order.meta = {**order.meta, CREATION_KEY: record}
+        if confirmation is not None:
+            order.meta = {**order.meta, CHECKOUT_CONFIRMATION_KEY: confirmation}
         db.commit()
         return record
     except Exception:

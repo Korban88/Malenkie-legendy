@@ -796,3 +796,99 @@ def test_bound_invoice_recovery_guard(prepared, case):
         assert order.status == ('refunded' if case == 'refund_during_get' else 'created')
         assert order.provider_payment_id == PAYMENT
         assert 'yookassa_test_receipt_v1' not in order.meta
+
+
+def _reservation_confirmation_args(first):
+    return {**{k: first[k] for k in ('order_id', 'owner_id', 'account_id', 'quote_digest')},
+            'return_url': 'https://closed.example.invalid/return',
+            'confirmed_quote_digest': first['quote_digest'], 'confirmation_generation': 'a' * 64}
+
+
+@pytest.mark.parametrize('bad', [
+    {'confirmed_quote_digest': '0' * 64},
+    {'confirmed_quote_digest': None},
+    {'confirmation_generation': None},
+    {'confirmation_generation': 'invalid'},
+])
+def test_checkout_confirmation_pair_rejects_without_reservation(prepared, bad):
+    from backend.app.services import web_test_invoice as service
+
+    engine, (first, _) = prepared
+    with Session(engine) as db, pytest.raises(ValueError):
+        service.reserve_test_invoice_creation(db, **{**_reservation_confirmation_args(first), **bad})
+    with Session(engine) as db:
+        meta = db.get(Order, first['order_id']).meta
+        assert service.CREATION_KEY not in meta
+        assert service.CHECKOUT_CONFIRMATION_KEY not in meta
+
+
+def test_checkout_confirmation_atomic_reservation_and_retry(prepared):
+    from backend.app.services import web_test_invoice as service
+
+    engine, (first, second) = prepared
+    args = _reservation_confirmation_args(first)
+    with Session(engine) as db, pytest.raises(ValueError):
+        service.reserve_test_invoice_creation(db, **{**args, 'owner_id': second['owner_id']})
+    with Session(engine) as db:
+        record = service.reserve_test_invoice_creation(db, **args)
+    with Session(engine) as db:
+        meta = db.get(Order, first['order_id']).meta
+        assert meta[service.CREATION_KEY] == record
+        assert meta[service.CHECKOUT_CONFIRMATION_KEY] == {
+            'version': 1, 'order_id': first['order_id'], 'owner_id': first['owner_id'],
+            'quote_digest': first['quote_digest'], 'session_generation': 'a' * 64}
+        assert 'session_generation' not in record['request']['metadata']
+    with Session(engine) as db:
+        assert service.reserve_test_invoice_creation(db, **args) == record
+    legacy = {k: v for k, v in args.items()
+              if k not in ('confirmed_quote_digest', 'confirmation_generation')}
+    with Session(engine) as db, pytest.raises(ValueError):
+        service.reserve_test_invoice_creation(db, **legacy)
+    with Session(engine) as db, pytest.raises(ValueError):
+        service.reserve_test_invoice_creation(db, **{**args, 'confirmation_generation': 'b' * 64,
+            'return_url': 'https://different.example.invalid/return'})
+    with Session(engine) as db:
+        assert db.get(Order, first['order_id']).meta == meta
+        db.rollback()
+        assert service.reserve_test_invoice_creation(db, **{**args,
+            'confirmation_generation': 'b' * 64}) == record
+    with Session(engine) as db:
+        assert db.get(Order, first['order_id']).meta[service.CHECKOUT_CONFIRMATION_KEY][
+            'session_generation'] == 'b' * 64
+
+
+def test_checkout_confirmation_stale_snapshot_rejected_under_lock(prepared):
+    from backend.app.services import web_test_invoice as service
+
+    engine, (first, _) = prepared
+    args = _reservation_confirmation_args(first)
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        order.meta = {**order.meta, 'questionnaire_v1': {'purpose': 'fear'}}
+        new_digest = prepared_input_digest(order.meta, order_id=order.id,
+            owner_id=order.user_id, child_id=order.child_id, tariff=order.tariff,
+            amount_rub=order.amount_rub, provider=order.provider)
+        order.meta = {**order.meta, 'prepared_input_v1': new_digest}
+        db.commit()
+    with Session(engine) as db, pytest.raises(ValueError):
+        service.reserve_test_invoice_creation(db, **{**args, 'quote_digest': new_digest})
+    with Session(engine) as db:
+        meta = db.get(Order, first['order_id']).meta
+        assert service.CREATION_KEY not in meta
+        assert service.CHECKOUT_CONFIRMATION_KEY not in meta
+
+
+def test_checkout_confirmation_upgrades_existing_reservation(prepared):
+    from backend.app.services import web_test_invoice as service
+
+    engine, (first, _) = prepared
+    args = _reservation_confirmation_args(first)
+    legacy = {k: v for k, v in args.items()
+              if k not in ('confirmed_quote_digest', 'confirmation_generation')}
+    with Session(engine) as db:
+        record = service.reserve_test_invoice_creation(db, **legacy)
+    with Session(engine) as db:
+        assert service.reserve_test_invoice_creation(db, **args) == record
+    with Session(engine) as db:
+        assert db.get(Order, first['order_id']).meta[service.CREATION_KEY] == record
+        assert service.CHECKOUT_CONFIRMATION_KEY in db.get(Order, first['order_id']).meta
