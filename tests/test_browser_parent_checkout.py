@@ -981,7 +981,7 @@ def test_invoice_reservation_holds_session_lock_until_commit(request, monkeypatc
 
 @pytest.mark.parametrize("fixture", ["checkout_engine", "checkout_postgres"])
 def test_browser_paid_exact_continuation_and_new_series(request, monkeypatch, fixture, tmp_path):
-    """Four synthetic web orders: two roots, exact earlier sequel, independent new root."""
+    """Four synthetic web orders via the real ASGI entrypoint on an isolated DB."""
     from copy import deepcopy
     from io import BytesIO
     import hashlib
@@ -1052,16 +1052,55 @@ def test_browser_paid_exact_continuation_and_new_series(request, monkeypatch, fi
     monkeypatch.setattr(story_service, "generate_images", synthetic_images)
     monkeypatch.setattr(story_service, "generate_pdf", pdf_service.generate_pdf)
 
-    app = FastAPI()
-    from backend.app.routers.web_parent_session import make_configured_parent_router
-    app.include_router(make_configured_parent_router(cfg, test_generate=story_service.generate_story))
-    def dependency():
-        with Session(engine) as db:
-            yield db
-    app.dependency_overrides[get_db] = dependency
+    # Load the actual ASGI entrypoint under a fresh module name so its
+    # import-time configuration and lifespan run against this isolated DB.
+    # No production environment flag is introduced for the test executor.
+    from contextlib import closing
+    from importlib.util import module_from_spec, spec_from_file_location
+    from pathlib import Path
+    from threading import Event
+    from sqlalchemy.orm import sessionmaker
+    from backend.app import db as db_module
+    from backend.app.routers import web_parent_session
+
+    session_factory = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+    monkeypatch.setattr(db_module, "engine", engine)
+    monkeypatch.setattr(db_module, "SessionLocal", session_factory)
+    factory = web_parent_session.make_configured_parent_router
+    monkeypatch.setattr(web_parent_session, "make_configured_parent_router",
+                        lambda settings: factory(settings, test_generate=story_service.generate_story))
+    recovery = story_service.recover_next_paid_pdf
+    started, observations = Event(), []
+
+    def observe_recovery(session_factory_arg, *, allow_web=False):
+        try:
+            assert session_factory_arg is session_factory
+            result = recovery(session_factory_arg, allow_web=allow_web)
+            observations.append((allow_web, result))
+            return result
+        finally:
+            started.set()
+
+    monkeypatch.setattr(story_service, "recover_next_paid_pdf", observe_recovery)
+    spec = spec_from_file_location("backend.app._isolated_checkout_main",
+                                  Path(db_module.__file__).with_name("main.py"))
+    assert spec is not None and spec.loader is not None
+    entrypoint = module_from_spec(spec)
+    spec.loader.exec_module(entrypoint)
+    assert entrypoint.engine is engine and entrypoint.SessionLocal is session_factory
+    assert entrypoint.web_parent_router is not None
+    # Run the real first recovery tick on the empty fixture; do not interleave
+    # further periodic ticks with the separate foreground checkout assertions.
+    entrypoint.PDF_RECOVERY_INTERVAL = 3600
+    app = entrypoint.app
+    assert not app.dependency_overrides
     headers = {"Origin": origin}
     issuer = {"X-Legend-Web-Issuer-Key": cfg.web_session_issuer_token}
-    with TestClient(app, base_url=origin) as owner, TestClient(app, base_url=origin) as other:
+    # One lifespan worker, two independent cookie jars.
+    with TestClient(app, base_url=origin) as owner, closing(TestClient(app, base_url=origin)) as other:
+        assert owner.get("/health").json() == {"status": "ok"}
+        assert started.wait(timeout=10)
+        assert observations == [(True, False)]
         for c, subject in ((owner, "1"*32), (other, "2"*32)):
             c.post("/api/internal/web/parent-session", headers=issuer,
                    json={"parent_subject": subject}).raise_for_status()
