@@ -748,3 +748,100 @@ def test_browser_profiles_are_owned_paginated_and_session_bound(request, monkeyp
         with Session(engine) as db:
             assert db.scalar(select(func.count()).select_from(Child)) == 23
             assert db.scalar(select(func.count()).select_from(Order)) == 0
+
+
+@pytest.mark.parametrize("fixture", ["checkout_engine", "checkout_postgres"])
+def test_invoice_reservation_holds_session_lock_until_commit(request, monkeypatch, fixture):
+    """Two overlapping DB transactions, with no external transport or payment."""
+    import time
+    from fastapi import HTTPException
+    from sqlalchemy import update
+    from sqlalchemy.exc import OperationalError
+    from backend.app.routers.web_parent_session import (
+        ParentSession, _digest, _require_active_session_for_reservation,
+    )
+    from backend.app.services.web_test_invoice import reserve_test_invoice_creation
+
+    engine = request.getfixturevalue(fixture)
+    cfg = get_settings()
+    monkeypatch.setattr(cfg, "backend_internal_token", secrets.token_hex(32))
+    monkeypatch.setattr(cfg, "web_session_issuer_token", secrets.token_hex(32))
+    origin = "https://closed.example.invalid"
+    subject = "1" * 32
+    app = FastAPI()
+    app.include_router(make_parent_router(origin))
+
+    def dependency():
+        with Session(engine) as db:
+            yield db
+
+    app.dependency_overrides[get_db] = dependency
+    headers = {"Origin": origin}
+    issuer = {"X-Legend-Web-Issuer-Key": cfg.web_session_issuer_token}
+    with TestClient(app, base_url=origin) as client:
+        client.post("/api/internal/web/parent-session", headers=issuer,
+                    json={"parent_subject": subject}).raise_for_status()
+        generation = bind_form(client, headers)
+        session_key = _digest(client.cookies.get(COOKIE))
+        profile = client.post("/api/web/first-profile", headers=headers,
+                              json={"name": "Synthetic child", "age": 6, "gender": "neutral"})
+        profile.raise_for_status()
+        prepared = client.post("/api/web/prepare", headers=headers, json={
+            "child_id": profile.json()["child_id"], "tariff": "story", "story_mode": "new",
+            "client_request_id": "a" * 32, "questionnaire": {
+                "purpose": "bedtime", "style": "adventure", "image_style": "watercolor"}})
+        prepared.raise_for_status()
+    order_id = prepared.json()["order_id"]
+    digest = prepared.json()["checkout_digest"]
+    with Session(engine) as observer:
+        owner_id = observer.get(Order, order_id).user_id
+    args = dict(order_id=order_id, owner_id=owner_id, account_id="12345",
+                quote_digest=digest, confirmed_quote_digest=digest,
+                confirmation_generation=generation, return_url=origin + "/")
+
+    def revoke_statement():
+        return update(ParentSession).where(ParentSession.digest == session_key,
+            ParentSession.revoked_at.is_(None)).values(revoked_at=int(time.time()))
+
+    def guard(db):
+        _require_active_session_for_reservation(db, session_key, subject)
+
+    def guard_with_competing_logout(db):
+        guard(db)
+        # A separate connection must not be able to commit logout while
+        # the reservation owns the session lock. Bound the wait in the DB,
+        # rather than making an assertion about thread scheduling.
+        with engine.connect() as competitor:
+            sqlite = engine.dialect.name == "sqlite"
+            competitor.exec_driver_sql("PRAGMA busy_timeout = 0" if sqlite
+                                       else "SET LOCAL lock_timeout = '250ms'")
+            try:
+                with pytest.raises(OperationalError) as caught:
+                    competitor.execute(revoke_statement())
+                if sqlite:
+                    assert getattr(caught.value.orig, "sqlite_errorcode", None) == 5
+                else:
+                    assert getattr(caught.value.orig, "sqlstate", None) == "55P03"
+            finally:
+                competitor.rollback()
+                if sqlite:
+                    competitor.exec_driver_sql("PRAGMA busy_timeout = 5000")
+
+    with Session(engine) as db:
+        reservation = reserve_test_invoice_creation(
+            db, **args, require_active_session=guard_with_competing_logout)
+        assert not db.in_transaction()
+    # The lock must be gone after commit; the same logout now succeeds.
+    with Session(engine) as db:
+        assert db.execute(revoke_statement()).rowcount == 1
+        db.commit()
+    with Session(engine) as db:
+        with pytest.raises(HTTPException) as rejected:
+            reserve_test_invoice_creation(db, **args, require_active_session=guard)
+        assert rejected.value.status_code == 401
+        assert not db.in_transaction()
+        order = db.get(Order, order_id)
+        assert order.meta["yookassa_test_creation_v1"] == reservation
+        assert order.meta["web_checkout_confirmation_v1"]["quote_digest"] == digest
+        assert db.get(ParentSession, session_key).revoked_at is not None
+        assert order.provider_payment_id is None
