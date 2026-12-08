@@ -372,7 +372,7 @@ finally:
 
 
 @pytest.mark.parametrize("fixture", ["checkout_engine", "checkout_postgres"])
-@pytest.mark.parametrize("auto_dispatch", [False, True])
+@pytest.mark.parametrize("auto_dispatch", [False, True, "isolated_recovery"])
 def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeypatch, fixture, tmp_path, auto_dispatch):
     from backend.app.services import yookassa_test_transport as transport
     from test_web_test_invoice import _mock_invoice_readback, PAYMENT
@@ -582,13 +582,52 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
             assert not story_service.recover_next_paid_pdf(sessionmaker(bind=engine), allow_web=True)
             assert other.post(confirm_path, headers=headers, json=body).status_code == 404
             assert len(dispatch_attempts) == 1 and calls == []
-            # The same parent can retry with a new trusted session, without a new invoice.
+            if auto_dispatch == "isolated_recovery":
+                from backend.app.routers.web_parent_session import recover_isolated_web_order
+                from backend.app.services import yookassa_test_readback as readback_service
+                monkeypatch.setattr(cfg, "web_checkout_origin", origin)
+                client.post("/api/web/logout", headers=headers).raise_for_status()
+                assert client.post(confirm_path, headers=headers, json=body).status_code == 401
+                # A fresh worker session, not a second payment read or parent request.
+                sessions = sessionmaker(bind=engine)
+                recovery = dict(order_id=body["order_id"], owner_id=args["owner_id"],
+                                test_generate=isolated_executor)
+                with monkeypatch.context() as patch:
+                    patch.setattr(readback_service, "read_verified_test_payment", forbidden)
+                    assert not recover_isolated_web_order(cfg, sessions,
+                        **{**recovery, "owner_id": args["owner_id"] + 1})
+                    with Session(engine) as db:
+                        order = db.get(Order, body["order_id"])
+                        saved_meta = dict(order.meta)
+                        order.meta = {**saved_meta, "yookassa_test_receipt_v1": {}}
+                        db.commit()
+                    with pytest.raises(ValueError):
+                        recover_isolated_web_order(cfg, sessions, **recovery)
+                    with Session(engine) as db:
+                        order = db.get(Order, body["order_id"])
+                        order.meta = saved_meta
+                        order.status = "refunded"
+                        db.commit()
+                    assert not recover_isolated_web_order(cfg, sessions, **recovery)
+                    assert len(dispatch_attempts) == 1 and calls == []
+                    with Session(engine) as db:
+                        order = db.get(Order, body["order_id"])
+                        order.status = "paid"
+                        db.commit()
+                    # The expected renderer failure leaves staged inputs for PDF recovery.
+                    with pytest.raises(FileNotFoundError):
+                        recover_isolated_web_order(cfg, sessions, **recovery)
+                    assert not recover_isolated_web_order(cfg, sessions, **recovery)
+                    assert calls == ["text", "images"]
+                    assert client.post(download, headers=headers, json=body).status_code == 401
+            # Re-establish the owner's trusted session only after isolated recovery.
             client.post("/api/internal/web/parent-session", headers=issuer,
                         json={"parent_subject": "1"*32}).raise_for_status()
             bind_form(client, headers)
-            failed = client.post(confirm_path, headers=headers, json=body)
-            assert failed.status_code == 503, failed.text
-            assert failed.headers["cache-control"] == "no-store"
+            if auto_dispatch != "isolated_recovery":
+                failed = client.post(confirm_path, headers=headers, json=body)
+                assert failed.status_code == 503, failed.text
+                assert failed.headers["cache-control"] == "no-store"
             with Session(engine) as db:
                 order = db.get(Order, body["order_id"])
                 assert order.status == "paid"
@@ -1238,7 +1277,7 @@ def test_browser_paid_exact_continuation_and_new_series(request, monkeypatch, fi
 
 @pytest.mark.parametrize("case", [
     "disabled", "default", "valid", "no_origin", "external", "creation_off",
-    "readback_off", "not_callable", "no_issuer", "same_key",
+    "readback_off", "not_callable", "no_issuer", "same_key", "insecure", "path",
 ])
 def test_configured_router_synthetic_executor_gate(monkeypatch, case):
     from types import SimpleNamespace
@@ -1280,8 +1319,23 @@ def test_configured_router_synthetic_executor_gate(monkeypatch, case):
             cfg.web_session_issuer_token = ""
         elif case == "same_key":
             cfg.web_session_issuer_token = cfg.backend_internal_token
+        elif case == "insecure":
+            cfg.web_checkout_origin = "http://closed.example.invalid"
+        elif case == "path":
+            cfg.web_checkout_origin = "https://closed.example.invalid/path"
         with pytest.raises(ValueError):
             module.make_configured_parent_router(cfg, test_generate=executor)
         factory.assert_not_called()
+        sessions = Mock()
+        with pytest.raises(ValueError):
+            module.recover_isolated_web_order(cfg, sessions, order_id=1,
+                                              owner_id=1, test_generate=executor)
+        sessions.assert_not_called()
+    if case in ("disabled", "default"):
+        sessions = Mock()
+        with pytest.raises(ValueError):
+            module.recover_isolated_web_order(cfg, sessions, order_id=1,
+                                              owner_id=1, test_generate=None)
+        sessions.assert_not_called()
     if callable(executor):
         executor.assert_not_called()

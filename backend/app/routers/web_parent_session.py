@@ -579,22 +579,51 @@ def make_parent_router(origin: str, *, test_generate=None) -> APIRouter:
     return router
 
 
+def _require_separate_parent_issuer(settings):
+    if not settings.web_session_issuer_token or len(settings.web_session_issuer_token) < 32:
+        raise ValueError('A separate parent session issuer is required')
+    if (settings.backend_internal_token and hmac.compare_digest(
+            settings.web_session_issuer_token.encode(), settings.backend_internal_token.encode())):
+        raise ValueError('Parent session issuer must differ from bot key')
+
+
+def _require_isolated_test_executor(settings, test_generate):
+    origin = settings.web_checkout_origin or ''
+    parsed = urlsplit(origin)
+    if (not callable(test_generate) or parsed.scheme != 'https'
+            or not (parsed.hostname or '').endswith('.invalid')
+            or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment
+            or origin != 'https://' + parsed.netloc
+            or not settings.web_yookassa_test_creation_enabled
+            or not settings.web_yookassa_test_readback_enabled):
+        raise ValueError('Synthetic executor requires an isolated test checkout')
+
+
+def recover_isolated_web_order(settings, session_factory, *, order_id: int,
+                               owner_id: int, test_generate) -> bool:
+    """One explicitly scoped test recovery tick, independent of browser sessions.
+
+    No default executor, order discovery, HTTP route, or startup registration.
+    The isolated caller must supply a synthetic executor and an owned test order.
+    Never use a paid provider here. The existing dispatcher validates the durable
+    receipt and the generator enforces its single-attempt claim.
+    """
+    _require_separate_parent_issuer(settings)
+    _require_isolated_test_executor(settings, test_generate)
+    from ..services.story_service import dispatch_verified_web_order
+    with session_factory() as db:
+        return dispatch_verified_web_order(db, order_id=order_id, owner_id=owner_id,
+                                           generate=test_generate)
+
+
 def make_configured_parent_router(settings, *, test_generate=None):
     """Explicit activation; a synthetic executor is an in-process test seam only."""
     if not settings.web_checkout_origin:
         if test_generate is not None:
             raise ValueError('Synthetic executor requires a closed test origin')
         return None
-    if not settings.web_session_issuer_token or len(settings.web_session_issuer_token) < 32:
-        raise ValueError('A separate parent session issuer is required')
-    if (settings.backend_internal_token and hmac.compare_digest(
-            settings.web_session_issuer_token.encode(), settings.backend_internal_token.encode())):
-        raise ValueError('Parent session issuer must differ from bot key')
+    _require_separate_parent_issuer(settings)
     if test_generate is not None:
-        hostname = urlsplit(settings.web_checkout_origin).hostname or ''
-        if (not callable(test_generate) or not hostname.endswith('.invalid')
-                or not settings.web_yookassa_test_creation_enabled
-                or not settings.web_yookassa_test_readback_enabled):
-            raise ValueError('Synthetic executor requires an isolated test checkout')
+        _require_isolated_test_executor(settings, test_generate)
         return make_parent_router(settings.web_checkout_origin, test_generate=test_generate)
     return make_parent_router(settings.web_checkout_origin)
