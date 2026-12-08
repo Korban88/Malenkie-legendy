@@ -242,6 +242,135 @@ def test_browser_confirm_reserved_test_payment(request, monkeypatch, fixture):
         other.close()
 
 
+
+def _assert_redelivery_in_fresh_process(engine, tmp_path, origin, stories_dir, images_dir,
+                                        body, selection, story_id, expected_pdf, old_generation):
+    """Cold process with a new connection pool and cookie jar, using only fixture storage."""
+    import hashlib
+    import json
+    import os
+    from pathlib import Path
+    import re
+    import subprocess
+    import sys
+    from sqlalchemy import text
+
+    url = engine.url
+    options = {}
+    if url.drivername == "sqlite":
+        assert Path(url.database).resolve() == (tmp_path / "checkout.db").resolve()
+    else:
+        assert url.drivername == "postgresql+psycopg"
+        assert url.host in ("localhost", "127.0.0.1")
+        assert url.username == url.database == "legendkids_test" and not url.query
+        with engine.connect() as conn:
+            schema = conn.scalar(text("SELECT current_schema()"))
+        assert re.fullmatch(r"lk_checkout_[a-f0-9]{32}", schema)
+        options = {"options": f"-csearch_path={schema} -cstatement_timeout=15000"}
+
+    script = """
+import hashlib
+import http.client
+import json
+import os
+import secrets
+import sys
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, func, select
+from sqlalchemy.orm import Session
+from backend.app.config import get_settings
+from backend.app.db import get_db
+from backend.app.models import Child, Order, Story, User
+from backend.app.routers.web_parent_session import COOKIE, FORM_GENERATION_HEADER, make_parent_router
+from backend.app.services import story_service
+
+p = json.load(sys.stdin)
+assert os.getpid() != p["pid"]
+def forbidden(*args, **kwargs):
+    raise AssertionError("Unexpected provider or generation call")
+http.client.HTTPSConnection = forbidden
+for name in ("generate_story_payload", "generate_images", "generate_pdf",
+             "dispatch_verified_web_order"):
+    setattr(story_service, name, forbidden)
+cfg = get_settings()
+cfg.backend_internal_token = secrets.token_hex(32)
+cfg.web_session_issuer_token = secrets.token_hex(32)
+cfg.web_yookassa_test_creation_enabled = False
+cfg.web_yookassa_test_readback_enabled = False
+cfg.public_base_url = p["origin"]
+cfg.stories_dir = p["stories_dir"]
+cfg.images_dir = p["images_dir"]
+engine = create_engine(p["url"], connect_args=p["options"])
+app = FastAPI()
+app.include_router(make_parent_router(p["origin"]))
+def dependency():
+    with Session(engine) as db:
+        yield db
+app.dependency_overrides[get_db] = dependency
+def counts():
+    with Session(engine) as db:
+        return [db.scalar(select(func.count()).select_from(model))
+                for model in (User, Child, Order, Story)]
+headers = {"Origin": p["origin"]}
+issuer = {"X-Legend-Web-Issuer-Key": cfg.web_session_issuer_token}
+download = "/api/web/download-book"
+library = "/api/web/books"
+try:
+    before = counts()
+    with TestClient(app, base_url=p["origin"]) as owner, TestClient(app, base_url=p["origin"]) as other:
+        assert not owner.cookies.get(COOKIE)
+        assert owner.post(download, headers=headers, json=p["body"]).status_code == 401
+        for client, subject in ((owner, "1"*32), (other, "2"*32)):
+            client.post("/api/internal/web/parent-session", headers=issuer,
+                        json={"parent_subject": subject}).raise_for_status()
+            status = client.post("/api/web/session-status", headers=headers, json={})
+            status.raise_for_status()
+            client.headers[FORM_GENERATION_HEADER] = status.headers[FORM_GENERATION_HEADER]
+        assert owner.headers[FORM_GENERATION_HEADER] != p["old_generation"]
+        stale = owner.post(library, headers={**headers, FORM_GENERATION_HEADER: p["old_generation"]},
+                           json=p["selection"])
+        assert stale.status_code == 401
+        response = owner.post(library, headers=headers, json=p["selection"])
+        response.raise_for_status()
+        assert response.json() == {"books": [{"story_id": p["story_id"], "order_id": p["body"]["order_id"],
+            "title": "Синтетическая проверка", "episode_number": 1, "can_continue": True}],
+            "next_after_story_id": None}
+        assert response.headers["cache-control"] == "private, no-store"
+        for _ in range(2):
+            pdf = owner.post(download, headers=headers, json=p["body"])
+            pdf.raise_for_status()
+            assert pdf.headers["content-type"] == "application/pdf"
+            assert pdf.headers["cache-control"] == "private, no-store"
+            assert len(pdf.content) == p["pdf_size"]
+            assert hashlib.sha256(pdf.content).hexdigest() == p["pdf_digest"]
+        assert other.post(download, headers=headers, json=p["body"]).status_code == 404
+        assert other.post(library, headers=headers, json=p["selection"]).json() == {
+            "books": [], "next_after_story_id": None}
+        owner.post("/api/web/logout", headers=headers).raise_for_status()
+        assert owner.post(download, headers=headers, json=p["body"]).status_code == 401
+    assert counts() == before
+finally:
+    engine.dispose()
+"""
+    payload = dict(pid=os.getpid(), url=url.render_as_string(hide_password=False),
+                   options=options, origin=origin, stories_dir=str(stories_dir),
+                   images_dir=str(images_dir), body=body, selection=selection,
+                   story_id=story_id, pdf_size=len(expected_pdf),
+                   pdf_digest=hashlib.sha256(expected_pdf).hexdigest(),
+                   old_generation=old_generation)
+    # No inherited production credentials or repository .env in the child.
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path),
+           "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+           "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8"}
+    result = subprocess.run([sys.executable, "-c", script], input=json.dumps(payload),
+                            text=True, encoding="utf-8", capture_output=True, timeout=60,
+                            cwd=tmp_path, env=env)
+    assert result.returncode == 0, result.stderr[-4000:]
+
+
+
+
 @pytest.mark.parametrize("fixture", ["checkout_engine", "checkout_postgres"])
 @pytest.mark.parametrize("auto_dispatch", [False, True])
 def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeypatch, fixture, tmp_path, auto_dispatch):
@@ -520,6 +649,9 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
             ready = db.get(Story, saved_id)
             assert book_release.require_complete_pdf(ready.pdf_url) == hashlib.sha256(first.content).hexdigest()
         assert client.post(download, headers=headers, json=body).content == first.content
+        _assert_redelivery_in_fresh_process(engine, tmp_path, origin, stories_dir, images_dir,
+            body, {"child_id": profile.json()["child_id"]}, saved_id, first.content,
+            client.headers[FORM_GENERATION_HEADER])
         # The family library must use the same verified receipt and file gate
         # as download, not only the legacy paid/status markers.
         library = "/api/web/books"
