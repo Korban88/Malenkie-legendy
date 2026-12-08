@@ -87,8 +87,13 @@ def test_parent_session_prepares_owned_order(request, monkeypatch, fixture, corr
         recovered = client.post(status_path, headers=headers, json=lookup)
         assert recovered.status_code == 200 and recovered.headers["cache-control"] == "no-store"
         assert status.json() == recovered.json()
+        digest = recovered.json()["checkout_digest"]
+        assert len(digest) == 64 and all(c in "0123456789abcdef" for c in digest)
+        assert response.headers["cache-control"] == "private, no-store"
+        for key in ("checkout_status", "checkout_questionnaire", "checkout_choice", "checkout_digest"):
+            assert original[key] == recovered.json()[key]
         assert recovered.json() == {"status": "authenticated", "order_id": original["order_id"],
-            "money": original["money"], "checkout_status": "created",
+            "money": original["money"], "checkout_status": "created", "checkout_digest": digest,
             "checkout_choice": {"child_id": child, "story_mode": "new", "source_story_id": None},
             "checkout_questionnaire": {"child_name": profile["name"], "age": profile["age"],
                 "gender": profile["gender"], "purpose": "bedtime", "style": "adventure",
@@ -103,6 +108,7 @@ def test_parent_session_prepares_owned_order(request, monkeypatch, fixture, corr
             meta = dict(order.meta)
             assert meta["questionnaire_v1"]["purpose"] == "bedtime"
             assert meta["questionnaire_v1"]["photo_enabled"] is False
+            assert digest == meta["prepared_input_v1"]
             assert meta["prepared_input_v1"] == prepared_input_digest(
                 meta, order_id=order.id, owner_id=order.user_id, child_id=order.child_id,
                 tariff=order.tariff, amount_rub=order.amount_rub, provider=order.provider)
@@ -324,6 +330,11 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
             assert order.status == "created" and order.provider_payment_id == PAYMENT
             args = dict(order_id=order.id, owner_id=order.user_id, account_id="12345",
                         payment_id=PAYMENT, quote_digest=order.meta["prepared_input_v1"])
+        # A bound invoice is recovered without a fresh checkout proof.
+        for lookup in (body, {"client_request_id": "a"*32}):
+            readback = client.post("/api/web/session-status", headers=headers, json=lookup)
+            assert readback.status_code == 200
+            assert "checkout_digest" not in readback.json()
         saved.update(status="succeeded", paid=True)
         assert client.post(path, headers=headers, json=body).json() == {
             **body, "status": "verification_required"}

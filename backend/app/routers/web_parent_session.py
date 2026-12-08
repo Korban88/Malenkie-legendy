@@ -223,6 +223,8 @@ def _owned_order_status(payload: BrowserSessionStatus, subject: str, db: Session
                 fields = ('child_name', 'age', 'gender', 'purpose', 'style', 'image_style',
                           'favorite_animal', 'favorite_color', 'hobby', 'favorite_place', 'parent_note')
                 result['checkout_questionnaire'] = {key: snapshot.get(key) for key in fields}
+                if not bound:
+                    result['checkout_digest'] = actual
             # The browser must compare the committed choice with its pending
             # session-bound digest before accepting a recovered quote.
             from ..services.story_lineage import saved_series
@@ -502,7 +504,16 @@ def make_parent_router(origin: str, *, test_generate=None) -> APIRouter:
         subject = _subject(request, db, bind_form=True)
         result = prepare_web_order(WebPrepareRequest(external_user_id='web:' + subject,
                                     **payload.model_dump(exclude_unset=True)), db)
-        response.headers['Cache-Control'] = 'no-store'
+        # Return the same integrity-checked, owned snapshot on a normal prepare
+        # as on recovery. Keep the internal prepare API and its status intact.
+        if result['status'] == 'created':
+            snapshot = _owned_order_status(BrowserSessionStatus(order_id=result['order_id']), subject, db)
+            if 'checkout_digest' in snapshot:
+                if 'checkout_choice' not in snapshot:
+                    raise HTTPException(409, 'Order unavailable', headers={'Cache-Control': 'no-store'})
+                result.update({key: snapshot[key] for key in (
+                    'checkout_status', 'checkout_questionnaire', 'checkout_choice', 'checkout_digest')})
+        response.headers['Cache-Control'] = 'private, no-store'
         return result
 
     @router.post('/api/web/open-test-invoice', dependencies=[Depends(same_origin)])
