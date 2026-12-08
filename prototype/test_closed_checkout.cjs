@@ -460,6 +460,24 @@ async function click(e,id){await e[id].onclick();}
  await click(x,'accept-recovery');assert(!x.order.hidden);assert(x.recovery.hidden);assert.equal(x['recovery-summary'].textContent,'');
  assert.deepEqual(Object.keys(JSON.parse(storage.get(key))).sort(),['minor_units','order_id','request_id']);
 
+ // A successful initial prepare must review the persisted snapshot, not bypass it.
+ const acceptedKnown=storage.get(key);
+ for(const wrong of [undefined,{...choice,source_story_id:202},choice]){
+  x=await laterHero();
+  const proof=wrong===choice?'invalid':'f'.repeat(64);
+  reply('prepare',{...recoveredQuote,status:'created',checkout_choice:wrong,checkout_digest:proof});
+  await submit(x);assert(x.order.hidden);assert(x.recovery.hidden);
+ }
+ x=await laterHero();
+ reply('prepare',{...recoveredQuote,status:'created',checkout_choice:choice,checkout_digest:'f'.repeat(64)});
+ await submit(x);assert(x.order.hidden);assert(!x.recovery.hidden);
+ assert.match(x['recovery-summary'].textContent,/Synthetic saved answers/);
+ assert(!storage.get(key).includes('Synthetic saved answers'));
+ assert(!storage.get(key).includes('f'.repeat(64)));
+ n=calls.length;await click(x,'open');assert.equal(calls.length,n);
+ await click(x,'accept-recovery');assert(!x.order.hidden);assert(x.recovery.hidden);
+ storage.set(key,acceptedKnown);
+
  // Reload with a known order ID before an invoice exists: require the same review.
  const knownReadback=storage.get(key);
  reply('session-status',{...recoveredQuote,checkout_choice:choice});
