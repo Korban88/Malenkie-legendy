@@ -977,3 +977,191 @@ def test_invoice_reservation_holds_session_lock_until_commit(request, monkeypatc
         assert order.meta["web_checkout_confirmation_v1"]["quote_digest"] == digest
         assert db.get(ParentSession, session_key).revoked_at is not None
         assert order.provider_payment_id is None
+
+
+@pytest.mark.parametrize("fixture", ["checkout_engine", "checkout_postgres"])
+def test_browser_paid_exact_continuation_and_new_series(request, monkeypatch, fixture, tmp_path):
+    """Four synthetic web orders: two roots, exact earlier sequel, independent new root."""
+    from copy import deepcopy
+    from io import BytesIO
+    import hashlib
+    import uuid
+    from pypdf import PdfReader
+    from backend.app import book_release
+    from backend.app.models import Story
+    from backend.app.services import pdf_service, story_service
+    from backend.app.services import yookassa_test_transport as transport
+    from e2e_pdf_smoke import CHAPTERS, _synthetic_image
+    from test_web_test_invoice import _mock_invoice_readback
+
+    engine = request.getfixturevalue(fixture)
+    cfg = get_settings()
+    origin = "https://closed.example.invalid"
+    images_dir, stories_dir = tmp_path / "series-images", tmp_path / "series-books"
+    images_dir.mkdir()
+    stories_dir.mkdir()
+    for key, value in {
+        "backend_internal_token": secrets.token_hex(32),
+        "web_session_issuer_token": secrets.token_hex(32),
+        "web_yookassa_test_creation_enabled": True,
+        "web_yookassa_test_readback_enabled": True,
+        "web_yookassa_test_account_id": "12345",
+        "web_yookassa_test_secret": "test_synthetic",
+        "public_base_url": origin,
+        "images_dir": str(images_dir),
+        "stories_dir": str(stories_dir),
+    }.items():
+        monkeypatch.setattr(cfg, key, value)
+    monkeypatch.setattr(pdf_service, "settings", cfg)
+    monkeypatch.setattr(book_release, "get_settings", lambda: cfg)
+
+    generations, image_calls, posts = [], [], []
+    def forbidden(*args, **kwargs):
+        pytest.fail("Unexpected external provider call")
+    monkeypatch.setattr(transport.http.client, "HTTPSConnection", forbidden)
+    def synthetic_text(payload):
+        generations.append(deepcopy(payload))
+        n = len(generations)
+        return {"title": f"Синтетическая книга {n}", "story_text": "\n\n".join(
+                    heading + "\n\n" + paragraph for heading, paragraph in CHAPTERS),
+                "image_prompts": ["test"] * 5, "recap": [f"Событие {n}"],
+                "memory": {"landmark": f"Метка {n}"},
+                "next_hook": f"Кто оставил фонарь номер {n}?"}
+    def synthetic_images(**kwargs):
+        image_calls.append(kwargs["count"])
+        assert kwargs["count"] == 5
+        urls = []
+        for slot in range(5):
+            name = uuid.uuid4().hex + ".png"
+            _synthetic_image(images_dir / name, slot)
+            urls.append(origin + "/files/images/" + name)
+        return urls, None
+    def post(self, *, account_id, idempotency_key, request):
+        assert account_id == "12345"
+        assert request["confirmation"]["return_url"] == origin + "/"
+        payment_id = str(uuid.UUID(int=len(posts) + 1))
+        posts.append((idempotency_key, payment_id))
+        return dict(id=payment_id, test=True, amount=request["amount"],
+                    recipient={"account_id": account_id}, metadata=request["metadata"],
+                    status="pending", paid=False,
+                    confirmation={"type": "redirect", "confirmation_url": "https://yoomoney.ru/test"})
+    monkeypatch.setattr(transport.TestShopTransport, "post_test_payment", post)
+    monkeypatch.setattr(transport.TestShopTransport, "get_test_payment", forbidden)
+    monkeypatch.setattr(story_service, "generate_story_payload", synthetic_text)
+    monkeypatch.setattr(story_service, "generate_images", synthetic_images)
+    monkeypatch.setattr(story_service, "generate_pdf", pdf_service.generate_pdf)
+
+    app = FastAPI()
+    app.include_router(make_parent_router(origin, test_generate=story_service.generate_story))
+    def dependency():
+        with Session(engine) as db:
+            yield db
+    app.dependency_overrides[get_db] = dependency
+    headers = {"Origin": origin}
+    issuer = {"X-Legend-Web-Issuer-Key": cfg.web_session_issuer_token}
+    with TestClient(app, base_url=origin) as owner, TestClient(app, base_url=origin) as other:
+        for c, subject in ((owner, "1"*32), (other, "2"*32)):
+            c.post("/api/internal/web/parent-session", headers=issuer,
+                   json={"parent_subject": subject}).raise_for_status()
+            bind_form(c, headers)
+        profile = {"name": "Synthetic namesake", "age": 6, "gender": "neutral"}
+        child = owner.post("/api/web/first-profile", headers=headers, json=profile)
+        child.raise_for_status()
+        child_id = child.json()["child_id"]
+        namesake = other.post("/api/web/first-profile", headers=headers, json=profile)
+        namesake.raise_for_status()
+        assert namesake.json()["child_id"] != child_id
+        selection = {"child_id": child_id}
+        library = "/api/web/books"
+        prepare = "/api/web/prepare"
+        open_invoice = "/api/web/open-test-invoice"
+        confirm = "/api/web/confirm-test-payment"
+        download = "/api/web/download-book"
+
+        def purchase(n, *, source=None):
+            data = {**selection, "tariff": "story",
+                    "story_mode": "continue" if source is not None else "new",
+                    "client_request_id": str(n)*32,
+                    "questionnaire": {"purpose": "bedtime", "style": "adventure",
+                                      "image_style": "watercolor"}}
+            if source is not None:
+                data["source_story_id"] = source
+            prepared = owner.post(prepare, headers=headers, json=data)
+            prepared.raise_for_status()
+            body = {"order_id": prepared.json()["order_id"]}
+            assert owner.post(prepare, headers=headers, json=data).json()["order_id"] == body["order_id"]
+            assert other.post(open_invoice, headers=headers, json=body).status_code == 404
+            assert owner.post(open_invoice, headers=headers, json=body).status_code == 409
+            opened = owner.post(open_invoice, headers=headers, json={
+                **body, "checkout_digest": prepared.json()["checkout_digest"]})
+            opened.raise_for_status()
+            assert opened.json()["status"] == "payment_required"
+            assert len(posts) == n
+            with Session(engine) as db:
+                order = db.get(Order, body["order_id"])
+                assert order.provider_payment_id == posts[-1][1] and order.status == "created"
+                args = dict(order_id=order.id, owner_id=order.user_id, account_id="12345",
+                            payment_id=order.provider_payment_id,
+                            quote_digest=order.meta["prepared_input_v1"])
+            assert owner.post(download, headers=headers, json=body).status_code == 404
+            with monkeypatch.context() as patch:
+                _mock_invoice_readback(patch, args)
+                assert other.post(confirm, headers=headers, json=body).status_code == 404
+                paid = owner.post(confirm, headers=headers, json=body)
+                assert paid.status_code == 200, paid.text
+                assert paid.json() == {**body, "status": "paid"}
+                assert owner.post(confirm, headers=headers, json=body).json() == paid.json()
+            assert len(generations) == n and len(image_calls) == n
+            pdf = owner.post(download, headers=headers, json=body)
+            pdf.raise_for_status()
+            assert pdf.headers["cache-control"] == "private, no-store"
+            assert owner.post(download, headers=headers, json=body).content == pdf.content
+            assert other.post(download, headers=headers, json=body).status_code == 404
+            reader = PdfReader(BytesIO(pdf.content))
+            assert len(reader.pages) == 9
+            assert sum(len(page.images) for page in reader.pages) >= 5
+            notice = "Продолжение — в следующей сказке."
+            texts = [page.extract_text() or "" for page in reader.pages]
+            assert notice in texts[-1] and sum(t.count(notice) for t in texts) == 1
+            with Session(engine) as db:
+                order = db.get(Order, body["order_id"])
+                book = db.scalar(select(Story).where(Story.order_id == order.id))
+                assert order.status == "paid" and order.child_id == book.child_id == child_id
+                assert book.status == "ready" and book.episode_number == (2 if source else 1)
+                assert book_release.require_complete_pdf(book.pdf_url) == hashlib.sha256(pdf.content).hexdigest()
+                return {"story_id": book.id, "order_id": order.id,
+                        "episode_number": book.episode_number,
+                        "series": deepcopy(order.meta["series_v1"]),
+                        "previous_story": {"title": book.title, "story_text": book.story_text,
+                                           "next_hook": book.next_hook},
+                        "recap": deepcopy(book.recap), "memory": deepcopy(book.memory),
+                        "digest": hashlib.sha256(pdf.content).hexdigest()}
+
+        earlier = purchase(1)
+        later = purchase(2)
+        assert earlier["story_id"] < later["story_id"]
+        assert earlier["series"]["root_order_id"] != later["series"]["root_order_id"]
+        assert earlier["previous_story"]["next_hook"] != later["previous_story"]["next_hook"]
+        continued = purchase(3, source=earlier["story_id"])
+        assert continued["series"]["parent_story_id"] == earlier["story_id"]
+        assert continued["series"]["root_order_id"] == earlier["series"]["root_order_id"]
+        assert generations[2]["previous_story"] == earlier["previous_story"]
+        assert generations[2]["previous_memory"] == earlier["memory"]
+        assert generations[2]["previous_recap"] == earlier["recap"]
+        fresh = purchase(4)
+        assert fresh["series"]["parent_story_id"] is None
+        assert fresh["series"]["root_order_id"] == fresh["order_id"]
+        for index in (0, 1, 3):
+            assert generations[index]["previous_story"] is None
+            assert not generations[index]["previous_memory"] and not generations[index]["previous_recap"]
+            assert not generations[index]["series_notes"]
+        assert len({b["digest"] for b in (earlier, later, continued, fresh)}) == 4
+        books = owner.post(library, headers=headers, json=selection).json()["books"]
+        assert [b["story_id"] for b in books] == [b["story_id"] for b in (earlier, later, continued, fresh)]
+        assert [b["episode_number"] for b in books] == [1, 1, 2, 1]
+        assert other.post(library, headers=headers, json=selection).json()["books"] == []
+        with Session(engine) as db:
+            assert db.scalar(select(func.count()).select_from(Order)) == 4
+            assert db.scalar(select(func.count()).select_from(Story)) == 4
+        assert len({key for key, _ in posts}) == 4
+        assert image_calls == [5, 5, 5, 5]
