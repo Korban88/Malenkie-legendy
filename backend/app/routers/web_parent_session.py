@@ -249,6 +249,10 @@ class BrowserConfirmation(BaseModel):
     order_id: int = Field(gt=0, le=2147483647)
 
 
+class BrowserInvoiceOpen(BrowserConfirmation):
+    checkout_digest: str | None = Field(default=None, pattern=r'^[a-f0-9]{64}$')
+
+
 def _confirm_owned_test_payment(payload: BrowserConfirmation, subject: str,
                                 db: Session, settings, *, test_generate=None) -> dict:
     """Browser may request readback, never supply provider identity or price."""
@@ -296,8 +300,9 @@ def _confirm_owned_test_payment(payload: BrowserConfirmation, subject: str,
     return {'order_id': payload.order_id, 'status': 'paid'}
 
 
-def _open_owned_test_invoice(payload: BrowserConfirmation, subject: str,
-                             db: Session, settings, origin: str) -> dict:
+def _open_owned_test_invoice(payload: BrowserInvoiceOpen, subject: str,
+                             db: Session, settings, origin: str, *,
+                             confirmation_generation: str) -> dict:
     """Open or recover a test invoice using only trusted server parameters."""
     from ..models import Child, Order, User
     from ..services.yookassa_test_creation import (
@@ -339,8 +344,14 @@ def _open_owned_test_invoice(payload: BrowserConfirmation, subject: str,
             invoice = resume_bound_test_invoice(db, **args,
                 get_test_payment=transport.get_test_payment)
         else:
+            # The digest must come from the parent's confirmed snapshot.
+            # Reservation rechecks both digests under its writer lock.
+            if payload.checkout_digest is None:
+                raise ValueError('Explicit checkout confirmation required')
             invoice = create_reserved_test_invoice(db, **args,
-                return_url=origin + '/', post_test_payment=transport.post_test_payment)
+                return_url=origin + '/', post_test_payment=transport.post_test_payment,
+                confirmed_quote_digest=payload.checkout_digest,
+                confirmation_generation=confirmation_generation)
     except ValueError:
         raise HTTPException(409, 'Test invoice requires reconciliation') from None
     result = {'order_id': payload.order_id, 'status': 'verification_required'}
@@ -520,10 +531,11 @@ def make_parent_router(origin: str, *, test_generate=None) -> APIRouter:
         return result
 
     @router.post('/api/web/open-test-invoice', dependencies=[Depends(same_origin)])
-    def open_invoice(payload: BrowserConfirmation, request: Request, response: Response,
+    def open_invoice(payload: BrowserInvoiceOpen, request: Request, response: Response,
                      db: Session = Depends(get_db)):
-        subject = _subject(request, db)
-        result = _open_owned_test_invoice(payload, subject, db, get_settings(), origin)
+        subject = _subject(request, db, bind_form=True)
+        result = _open_owned_test_invoice(payload, subject, db, get_settings(), origin,
+            confirmation_generation=_form_generation(_session_key(request)))
         response.headers['Cache-Control'] = 'no-store'
         return result
 

@@ -312,13 +312,28 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
         assert other.post(path, headers=headers, json=body).status_code == 404
         assert client.post(path, headers=headers, json={**body, "amount": 1}).status_code == 422
         assert not posts and not reads
+        proof = {**body, "checkout_digest": prepared.json()["checkout_digest"]}
         assert client.post(path, headers=headers, json=body).status_code == 409
+        assert client.post(path, headers=headers, json={**body, "checkout_digest": "0"*64}).status_code == 409
+        assert client.post(path, headers={**headers, FORM_GENERATION_HEADER: "0"*64}, json=proof).status_code == 401
+        assert not posts and not reads
+        with Session(engine) as db:
+            order = db.get(Order, body["order_id"])
+            assert "yookassa_test_creation_v1" not in order.meta
+            assert "web_checkout_confirmation_v1" not in order.meta
+        assert client.post(path, headers=headers, json=proof).status_code == 409
         with Session(engine) as db:
             order = db.get(Order, body["order_id"])
             assert order.status == "created" and order.provider_payment_id is None
             assert order.meta["yookassa_test_creation_v1"]["idempotency_key"] == posts[0][0]
-        for _ in range(2):
-            opened = client.post(path, headers=headers, json=body)
+            assert order.meta["web_checkout_confirmation_v1"] == {
+                "version": 1, "order_id": order.id, "owner_id": order.user_id,
+                "quote_digest": proof["checkout_digest"],
+                "session_generation": client.headers[FORM_GENERATION_HEADER]}
+        assert client.post(path, headers=headers, json=body).status_code == 409
+        assert len(posts) == 1
+        for request_body in (proof, body):
+            opened = client.post(path, headers=headers, json=request_body)
             assert opened.status_code == 200, opened.text
             assert opened.json() == {**body, "status": "payment_required",
                                      "payment_url": "https://yoomoney.ru/test"}

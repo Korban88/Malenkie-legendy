@@ -430,7 +430,7 @@ async function click(e,id){await e[id].onclick();}
  x=await laterHero();queue.push({path:'prepare',fail:true});await submit(x);
  const pendingReadback=storage.get(key);
  const recoveryQuestionnaire={child_name:'Synthetic',age:7,gender:'neutral',purpose:'bedtime',style:'magic',image_style:'watercolor',favorite_animal:null,favorite_color:null,hobby:null,favorite_place:null,parent_note:'Synthetic saved answers'};
- const recoveredQuote={status:'authenticated',checkout_status:'created',checkout_questionnaire:recoveryQuestionnaire,order_id:80,money:{version:1,currency:'RUB',minor_units:35000}};
+ const recoveredQuote={status:'authenticated',checkout_status:'created',checkout_digest:'f'.repeat(64),checkout_questionnaire:recoveryQuestionnaire,order_id:80,money:{version:1,currency:'RUB',minor_units:35000}};
  const choice={child_id:21,story_mode:'continue',source_story_id:101};
  // A lost prepare response may recover an invoice bound by another tab.
  // It still checks lineage, but must not ask to review the questionnaire again.
@@ -476,6 +476,14 @@ async function click(e,id){await e[id].onclick();}
  assert(!storage.get(key).includes('f'.repeat(64)));
  n=calls.length;await click(x,'open');assert.equal(calls.length,n);
  await click(x,'accept-recovery');assert(!x.order.hidden);assert(x.recovery.hidden);
+ assert(!storage.get(key).includes('f'.repeat(64)));
+ reply('open-test-invoice',{},409);await click(x,'open');
+ assert.equal(calls.at(-1).body.checkout_digest,'f'.repeat(64));
+ assert.equal(calls.at(-1).headers['X-Legend-Session-Generation'],'a'.repeat(64));
+ reply('open-test-invoice',{order_id:80,status:'payment_required',payment_url:'https://yoomoney.ru/test-only'});await click(x,'open');
+ assert.equal(calls.at(-1).body.checkout_digest,'f'.repeat(64));
+ reply('open-test-invoice',{order_id:80,status:'verification_required'});await click(x,'open');
+ assert.deepEqual(calls.at(-1).body,{order_id:80});
  storage.set(key,acceptedKnown);
 
  // Reload with a known order ID before an invoice exists: require the same review.
