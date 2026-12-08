@@ -432,6 +432,15 @@ async function click(e,id){await e[id].onclick();}
  const recoveryQuestionnaire={child_name:'Synthetic',age:7,gender:'neutral',purpose:'bedtime',style:'magic',image_style:'watercolor',favorite_animal:null,favorite_color:null,hobby:null,favorite_place:null,parent_note:'Synthetic saved answers'};
  const recoveredQuote={status:'authenticated',checkout_status:'created',checkout_questionnaire:recoveryQuestionnaire,order_id:80,money:{version:1,currency:'RUB',minor_units:35000}};
  const choice={child_id:21,story_mode:'continue',source_story_id:101};
+ // A lost prepare response may recover an invoice bound by another tab.
+ // It still checks lineage, but must not ask to review the questionnaire again.
+ const boundQuote={status:'authenticated',checkout_status:'created',checkout_invoice_bound:true,order_id:80,money:recoveredQuote.money};
+ reply('session-status',{...boundQuote,checkout_choice:{...choice,source_story_id:202}});
+ x=load();await tick();await tick();assert(x.order.hidden);assert(x.recovery.hidden);assert.equal(storage.get(key),pendingReadback);
+ reply('session-status',{...boundQuote,checkout_choice:choice});
+ x=load();await tick();await tick();assert(!x.order.hidden);assert(x.recovery.hidden);assert.equal(x['recovery-summary'].textContent,'');
+ assert.deepEqual(Object.keys(JSON.parse(storage.get(key))).sort(),['minor_units','order_id','request_id']);
+ storage.set(key,pendingReadback);
  for(const wrong of [undefined,{...choice,source_story_id:202},{...choice,child_id:22},{...choice,story_mode:'new',source_story_id:null}]){
   reply('session-status',{...recoveredQuote,checkout_choice:wrong});
   x=load();await tick();await tick();assert(x.order.hidden);assert(x.entry.hidden);

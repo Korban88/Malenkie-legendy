@@ -215,7 +215,7 @@ def _owned_order_status(payload: BrowserSessionStatus, subject: str, db: Session
         result = {**result, 'order_id': order.id, 'money': money}
         if recover_checkout:
             result['checkout_status'] = order.status
-            if order.status == 'created':
+            if order.status == 'created' and not bound:
                 # Only the owned, integrity-checked production snapshot.
                 snapshot = order.meta.get('questionnaire_v1')
                 if not isinstance(snapshot, dict) or snapshot.get('version') != 1:
@@ -223,8 +223,11 @@ def _owned_order_status(payload: BrowserSessionStatus, subject: str, db: Session
                 fields = ('child_name', 'age', 'gender', 'purpose', 'style', 'image_style',
                           'favorite_animal', 'favorite_color', 'hobby', 'favorite_place', 'parent_note')
                 result['checkout_questionnaire'] = {key: snapshot.get(key) for key in fields}
-                if not bound:
-                    result['checkout_digest'] = actual
+                result['checkout_digest'] = actual
+            elif order.status == 'created' and bound:
+                # Request-ID recovery still needs the original choice, but an
+                # already bound invoice needs no fresh questionnaire confirmation.
+                result['checkout_invoice_bound'] = True
             # The browser must compare the committed choice with its pending
             # session-bound digest before accepting a recovered quote.
             from ..services.story_lineage import saved_series

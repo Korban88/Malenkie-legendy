@@ -110,11 +110,11 @@ async function checkSession(){
    const matches=await recoveredChoiceMatches(r.checkout_choice,r.formGeneration,pending);
    if(epoch!==sessionEpoch||signedOut||state!==pending)return;
    if(!matches){lock();report('Сохранённый заказ не совпадает с исходным выбором или его сессией. Не создавайте другой заказ и не оплачивайте его.');return;}
-   if(r.checkout_status==='created'){
+   if(r.checkout_status==='created'&&r.checkout_invoice_bound!==true){
     formGeneration=r.formGeneration;lastGeneration=r.formGeneration;authenticated=true;suspendedView=null;
     showRecovery(r,pending);return;
    }
-   if(!['paid','refunded'].includes(r.checkout_status))throw Error('checkout status');
+   if(!['paid','refunded'].includes(r.checkout_status)&&!(r.checkout_status==='created'&&r.checkout_invoice_bound===true))throw Error('checkout status');
    save({request_id:pending.request_id,order_id:r.order_id,minor_units:r.money.minor_units});
   }
   const previous=suspendedView;suspendedView=null;

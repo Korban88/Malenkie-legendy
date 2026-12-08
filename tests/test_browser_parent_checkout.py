@@ -335,6 +335,13 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
             readback = client.post("/api/web/session-status", headers=headers, json=lookup)
             assert readback.status_code == 200
             assert "checkout_digest" not in readback.json()
+            assert "checkout_questionnaire" not in readback.json()
+            if "client_request_id" in lookup:
+                assert readback.json()["checkout_status"] == "created"
+                assert readback.json()["checkout_invoice_bound"] is True
+                assert readback.json()["checkout_choice"] == {
+                    "child_id": profile.json()["child_id"], "story_mode": "new",
+                    "source_story_id": None}
         saved.update(status="succeeded", paid=True)
         assert client.post(path, headers=headers, json=body).json() == {
             **body, "status": "verification_required"}
