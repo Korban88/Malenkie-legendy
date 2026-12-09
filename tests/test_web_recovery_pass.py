@@ -1,0 +1,90 @@
+"""Bounded recovery page on the real invoice and claim interfaces."""
+from types import SimpleNamespace
+
+import pytest
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, sessionmaker
+
+from backend.app.models import User, Order, Story
+from backend.app.services import yookassa_test_readback
+from backend.app.services.web_recovery_pass import RecoveryPage, run_isolated_web_recovery_page
+from backend.app.services.web_test_invoice import bind_test_invoice, mark_rub_production_started
+from test_web_test_invoice import prepared, OTHER_PAYMENT, _mock_invoice_readback, _confirm_reserved
+
+
+@pytest.mark.parametrize('mode', ['one_page', 'two_pages', 'executor_error', 'external_origin'])
+def test_recovery_page(prepared, monkeypatch, mode):
+    engine, (first, second) = prepared
+    second = {**second, 'payment_id': OTHER_PAYMENT}
+    assert first['order_id'] < second['order_id']
+    with Session(engine) as db:
+        for i, args in enumerate((first, second)):
+            db.get(User, args['owner_id']).external_id = f'web:page-probe-{i}'
+        db.commit()
+    for args in (first, second):
+        with Session(engine) as db:
+            bind_test_invoice(db, **args)
+        reads = _mock_invoice_readback(monkeypatch, args)
+        _confirm_reserved(engine, args)
+        assert len(reads) == 1
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('Unexpected provider read during isolated recovery')
+
+    monkeypatch.setattr(yookassa_test_readback, 'read_verified_test_payment', forbidden)
+    with Session(engine) as db:
+        bad = db.get(Order, first['order_id'])
+        bad.meta = {**bad.meta, 'yookassa_test_receipt_v1': {'corrupt': True}}
+        db.commit()
+    cfg = SimpleNamespace(web_checkout_origin='https://closed.example.invalid',
+        web_session_issuer_token='1'*32, backend_internal_token='2'*32,
+        web_yookassa_test_creation_enabled=True, web_yookassa_test_readback_enabled=True)
+    calls = []
+
+    def claim_only(db, payload):
+        assert not db.in_transaction()
+        order = db.get(Order, payload['order_id'])
+        assert order.user_id == second['owner_id']
+        assert order.child_id == payload['child_id']
+        calls.append(order.id)
+        if mode == 'executor_error':
+            # Identical message from an executor must not be mistaken for
+            # rejected evidence before handoff.
+            raise ValueError('Verified RUB test receipt required')
+        mark_rub_production_started(db, order)
+        db.commit()
+
+    sessions = sessionmaker(bind=engine)
+
+    def run(after, limit):
+        return run_isolated_web_recovery_page(cfg, sessions, after_order_id=after,
+            limit=limit, test_generate=claim_only)
+
+    a, b = first['order_id'], second['order_id']
+    if mode == 'external_origin':
+        cfg.web_checkout_origin = 'https://example.com'
+        with pytest.raises(ValueError, match='isolated test checkout'):
+            run(0, 2)
+        assert calls == []
+    elif mode == 'executor_error':
+        with pytest.raises(ValueError, match='Verified RUB test receipt required'):
+            run(0, 2)
+        assert calls == [b]
+    else:
+        if mode == 'two_pages':
+            assert run(0, 1) == RecoveryPage(a, 1, 0, 0, 1)
+            assert run(a, 1) == RecoveryPage(b, 1, 1, 0, 0)
+        else:
+            assert run(0, 2) == RecoveryPage(b, 2, 1, 0, 1)
+        assert run(b, 2) == RecoveryPage(b, 0, 0, 0, 0)
+        assert run(0, 2) == RecoveryPage(a, 1, 0, 0, 1)
+        assert calls == [b]
+    with Session(engine) as db:
+        bad = db.get(Order, a)
+        good = db.get(Order, b)
+        assert bad.meta['rub_production_v1'] == 'unstarted'
+        assert bad.meta['yookassa_test_receipt_v1'] == {'corrupt': True}
+        assert good.meta['rub_production_v1'] == (
+            'started' if mode in ('one_page', 'two_pages') else 'unstarted')
+        assert bad.status == good.status == 'paid'
+        assert db.scalar(select(func.count()).select_from(Story)) == 0

@@ -1,0 +1,55 @@
+"""One explicitly bounded synthetic web recovery page; never registered at startup."""
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class RecoveryPage:
+    next_after_order_id: int
+    examined: int
+    handed_off: int
+    no_longer_eligible: int
+    rejected_receipt: int
+
+
+def run_isolated_web_recovery_page(settings, session_factory, *, after_order_id: int,
+                                   limit: int, test_generate) -> RecoveryPage:
+    """Advance across rejected receipts without calling a real provider.
+
+    This is a manual test seam, not a scheduler or spend authorization. A
+    handoff is not a completed book. Unexpected errors, including any error
+    after invoking the executor, abort the page instead of being swallowed.
+    """
+    from ..routers.web_parent_session import (
+        _require_isolated_test_executor, _require_separate_parent_issuer,
+        recover_isolated_web_order,
+    )
+    from .web_recovery_candidates import find_unstarted_web_candidates
+
+    _require_separate_parent_issuer(settings)
+    _require_isolated_test_executor(settings, test_generate)
+    with session_factory() as db:
+        candidates = find_unstarted_web_candidates(db, after_order_id=after_order_id, limit=limit)
+    cursor = after_order_id
+    handed_off = ineligible = rejected = 0
+    for order_id, owner_id in candidates:
+        invoked = False
+
+        def tracked_generate(db, payload):
+            nonlocal invoked
+            invoked = True
+            return test_generate(db, payload)
+
+        try:
+            dispatched = recover_isolated_web_order(settings, session_factory,
+                order_id=order_id, owner_id=owner_id, test_generate=tracked_generate)
+        except ValueError as exc:
+            if invoked or str(exc) != 'Verified RUB test receipt required':
+                raise
+            rejected += 1
+        else:
+            if dispatched:
+                handed_off += 1
+            else:
+                ineligible += 1
+        cursor = order_id
+    return RecoveryPage(cursor, len(candidates), handed_off, ineligible, rejected)
