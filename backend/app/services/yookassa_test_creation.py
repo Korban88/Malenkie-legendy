@@ -44,6 +44,13 @@ def validate_creation_response(data, reservation):
     if data.get('status') == 'succeeded' and data.get('paid') is True:
         # A retry may find a completed payment. A separate readback is mandatory.
         return CreatedTestInvoice(payment_id, None)
+    # Preserve the ID of an exact terminal cancellation for a separate GET.
+    # The POST is not a receipt and does not authorize another payment.
+    if (data.get('status') == 'canceled' and data.get('paid') is False
+            and data.get('refundable') is False
+            and ('refunded_amount' not in data or
+                 data['refunded_amount'] == {'value': '0.00', 'currency': 'RUB'})):
+        return CreatedTestInvoice(payment_id, None)
     confirmation = data.get('confirmation')
     if (data.get('status') != 'pending' or data.get('paid') is not False
             or not isinstance(confirmation, dict) or confirmation.get('type') != 'redirect'):

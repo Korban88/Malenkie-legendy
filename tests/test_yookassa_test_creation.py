@@ -79,3 +79,49 @@ def test_bind_failure_never_returns_redirect(monkeypatch):
     monkeypatch.setattr(service, 'bind_test_invoice', bind)
     with pytest.raises(ValueError, match='binding conflict'):
         service.create_reserved_test_invoice(object(), **ARGS, post_test_payment=lambda **k: response())
+
+
+@pytest.mark.parametrize('with_refund_field', [True, False])
+def test_canceled_creation_preserves_id_for_readback_only(monkeypatch, with_refund_field):
+    calls = []
+    data = response()
+    data.update(status='canceled', paid=False, refundable=False)
+    # Even a supplied redirect must not be used for a canceled payment.
+    data['confirmation'] = {'type': 'redirect', 'confirmation_url': 'https://evil.invalid/'}
+    if with_refund_field:
+        data['refunded_amount'] = {'value': '0.00', 'currency': 'RUB'}
+    def reserve(*a, **k):
+        calls.append('reserve')
+        return deepcopy(RESERVATION)
+    def post(**k):
+        calls.append('post')
+        assert k['idempotency_key'] == RESERVATION['idempotency_key']
+        return data
+    def bind(*a, **k):
+        calls.append('bind')
+        assert k['payment_id'] == PAYMENT
+        assert k['creation_reservation'] == RESERVATION
+    monkeypatch.setattr(service, 'reserve_test_invoice_creation', reserve)
+    monkeypatch.setattr(service, 'bind_test_invoice', bind)
+    assert service.create_reserved_test_invoice(
+        object(), **ARGS, post_test_payment=post) == service.CreatedTestInvoice(PAYMENT, None)
+    assert calls == ['reserve', 'post', 'bind']
+
+
+@pytest.mark.parametrize('change', [
+    {'paid': True}, {'paid': 0}, {'refundable': True}, {'refundable': 0},
+    {'refundable': None}, {'refunded_amount': {'value': '1.00', 'currency': 'RUB'}},
+    {'test': False}, {'id': 'wrong'}, {'recipient': {'account_id': '100501'}},
+    {'amount': {'value': '101.00', 'currency': 'RUB'}},
+    {'metadata': {'order_id': '9'}}, {'status': 'waiting_for_capture'},
+])
+def test_ambiguous_cancellation_never_binds(monkeypatch, change):
+    data = response()
+    data.update(status='canceled', paid=False, refundable=False)
+    data.update(change)
+    monkeypatch.setattr(service, 'reserve_test_invoice_creation',
+                        lambda *a, **k: deepcopy(RESERVATION))
+    monkeypatch.setattr(service, 'bind_test_invoice',
+                        lambda *a, **k: pytest.fail('must not bind'))
+    with pytest.raises(ValueError):
+        service.create_reserved_test_invoice(object(), **ARGS, post_test_payment=lambda **k: data)
