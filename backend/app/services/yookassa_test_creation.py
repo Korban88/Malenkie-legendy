@@ -79,7 +79,7 @@ def create_reserved_test_invoice(db, *, order_id, owner_id, account_id, quote_di
 def _resume_snapshot(db, *, order_id, owner_id, account_id, quote_digest, lock):
     from copy import deepcopy
     from .web_test_invoice import (
-        CREATION_KEY, _saved_invoice, _require_creation_reservation, _record,
+        CREATION_KEY, CANCELLATION_KEY, _saved_invoice, _require_creation_reservation, _record,
     )
     order, binding = _saved_invoice(db, order_id=order_id, owner_id=owner_id,
                                    account_id=account_id, lock=lock)
@@ -89,7 +89,8 @@ def _resume_snapshot(db, *, order_id, owner_id, account_id, quote_digest, lock):
     if (binding.quote_digest != quote_digest
             or not isinstance(saved, dict)
             or any(type(saved.get(k)) is not type(v) for k, v in expected.items())
-            or 'yookassa_test_full_refund_v1' in order.meta):
+            or 'yookassa_test_full_refund_v1' in order.meta
+            or CANCELLATION_KEY in order.meta):
         raise ValueError('Bound invoice requires reconciliation')
     _require_creation_reservation(reservation, reservation, binding, already_bound=True)
     return binding, deepcopy(reservation), order.status

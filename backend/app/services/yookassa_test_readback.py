@@ -39,6 +39,24 @@ class VerifiedFullTestRefund(ReadbackRejected):
         self.payment = payment
 
 
+@dataclass(frozen=True)
+class CanceledTestPayment:
+    """Identity of a terminal cancellation; never a payment receipt."""
+    payment_id: str
+    account_id: str
+    order_id: int
+    amount_minor: int
+    quote_digest: str
+
+
+class VerifiedTestCancellation(ReadbackRejected):
+    """Read-only evidence; does not itself authorize a retry or a state write."""
+
+    def __init__(self, cancellation: CanceledTestPayment):
+        super().__init__('Test payment canceled')
+        self.cancellation = cancellation
+
+
 def _object(pairs):
     result = {}
     for key, value in pairs:
@@ -77,14 +95,23 @@ def read_verified_test_payment(*, account_id: str, secret: str, payment_id: str,
         connection.close()
     expected_value = f'{amount_minor // 100}.{amount_minor % 100:02d}'
     if (not isinstance(data, dict) or data.get('id') != payment_id
-            or data.get('test') is not True or data.get('paid') is not True
-            or data.get('status') != 'succeeded'
+            or data.get('test') is not True
             or data.get('amount') != {'value': expected_value, 'currency': 'RUB'}
             or not isinstance(data.get('recipient'), dict)
             or data['recipient'].get('account_id') != account_id
             or not isinstance(data.get('metadata'), dict)
             or data['metadata'].get('order_id') != str(order_id)
             or data['metadata'].get('prepared_input_sha256') != quote_digest):
+        raise ReadbackRejected('Payment does not match test invoice')
+    # A documented canceled object can omit refunded_amount. Contradictory
+    # or partial-payment evidence must not authorize cancellation.
+    if (data.get('status') == 'canceled' and data.get('paid') is False
+            and data.get('refundable') is False
+            and ('refunded_amount' not in data or
+                 data['refunded_amount'] == {'value': '0.00', 'currency': 'RUB'})):
+        raise VerifiedTestCancellation(CanceledTestPayment(
+            payment_id, account_id, order_id, amount_minor, quote_digest))
+    if data.get('status') != 'succeeded' or data.get('paid') is not True:
         raise ReadbackRejected('Payment does not match test invoice')
     verified = VerifiedTestPayment(payment_id, account_id, order_id, amount_minor, quote_digest)
     refunded = data.get('refunded_amount')

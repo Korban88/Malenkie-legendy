@@ -892,3 +892,103 @@ def test_checkout_confirmation_upgrades_existing_reservation(prepared):
     with Session(engine) as db:
         assert db.get(Order, first['order_id']).meta[service.CREATION_KEY] == record
         assert service.CHECKOUT_CONFIRMATION_KEY in db.get(Order, first['order_id']).meta
+
+
+def test_terminal_cancellation_persists_without_unlocking(prepared, monkeypatch):
+    from backend.app.services.web_test_invoice import (
+        CANCELLATION_KEY, reserve_test_invoice_creation, require_verified_test_invoice,
+    )
+    from backend.app.services.yookassa_test_readback import VerifiedTestCancellation
+    engine, (first, _) = prepared
+    with Session(engine) as db:
+        bind_test_invoice(db, **first)
+    with Session(engine) as db:
+        before = dict(db.get(Order, first['order_id']).meta)
+    calls = _mock_invoice_readback(monkeypatch, first, change={
+        'status': 'canceled', 'paid': False, 'refundable': False})
+    for _ in range(2):
+        with pytest.raises(VerifiedTestCancellation):
+            _confirm_reserved(engine, first)
+        with Session(engine) as db:
+            order = db.get(Order, first['order_id'])
+            assert order.status == 'created' and order.provider_payment_id == PAYMENT
+            assert order.meta == {**before, CANCELLATION_KEY: before['yookassa_test_invoice_v1']}
+            with pytest.raises(ValueError):
+                require_verified_test_invoice(db, order)
+    assert calls == [('GET', '/v3/payments/' + PAYMENT)] * 2
+    _mock_invoice_readback(monkeypatch, first)
+    with pytest.raises(ValueError):
+        _confirm_reserved(engine, first)
+    with Session(engine) as db, pytest.raises(ValueError):
+        bind_test_invoice(db, **{**first, 'payment_id': OTHER_PAYMENT})
+    with Session(engine) as db, pytest.raises(ValueError):
+        reserve_test_invoice_creation(db, **{k: first[k] for k in (
+            'order_id', 'owner_id', 'account_id', 'quote_digest')},
+            return_url='https://checkout.invalid/')
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        assert order.status == 'created'
+        assert order.meta == {**before, CANCELLATION_KEY: before['yookassa_test_invoice_v1']}
+
+
+@pytest.mark.parametrize('marker', ['yookassa_test_receipt_v1', 'rub_production_v1',
+                                    'yookassa_test_full_refund_v1', 'yookassa_test_cancellation_v1'])
+def test_cancel_refuses_conflicting_evidence(prepared, monkeypatch, marker):
+    engine, (first, _) = prepared
+    with Session(engine) as db:
+        bind_test_invoice(db, **first)
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        order.meta = {**order.meta, marker: None}
+        before = dict(order.meta)
+        db.commit()
+    _mock_invoice_readback(monkeypatch, first, change={
+        'status': 'canceled', 'paid': False, 'refundable': False})
+    with pytest.raises(ValueError):
+        _confirm_reserved(engine, first)
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        assert order.status == 'created' and order.meta == before
+
+
+def test_cancellation_cannot_override_concurrent_paid_confirmation(prepared, monkeypatch):
+    from backend.app.services.web_test_invoice import CANCELLATION_KEY
+    engine, (first, _) = prepared
+    with Session(engine) as db:
+        bind_test_invoice(db, **first)
+
+    def pay():
+        _mock_invoice_readback(monkeypatch, first)
+        _confirm_reserved(engine, first)
+
+    _mock_invoice_readback(monkeypatch, first, callback=pay, change={
+        'status': 'canceled', 'paid': False, 'refundable': False})
+    with pytest.raises(ValueError):
+        _confirm_reserved(engine, first)
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        assert order.status == 'paid' and CANCELLATION_KEY not in order.meta
+        assert order.meta['yookassa_test_receipt_v1'] == order.meta['yookassa_test_invoice_v1']
+
+
+def test_stale_success_cannot_override_concurrent_cancellation(prepared, monkeypatch):
+    from backend.app.services.web_test_invoice import CANCELLATION_KEY
+    from backend.app.services.yookassa_test_readback import VerifiedTestCancellation
+    engine, (first, _) = prepared
+    with Session(engine) as db:
+        bind_test_invoice(db, **first)
+
+    def cancel():
+        _mock_invoice_readback(monkeypatch, first, change={
+            'status': 'canceled', 'paid': False, 'refundable': False})
+        with pytest.raises(VerifiedTestCancellation):
+            _confirm_reserved(engine, first)
+
+    _mock_invoice_readback(monkeypatch, first, callback=cancel)
+    with pytest.raises(ValueError):
+        _confirm_reserved(engine, first)
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        assert order.status == 'created'
+        assert order.meta[CANCELLATION_KEY] == order.meta['yookassa_test_invoice_v1']
+        assert 'yookassa_test_receipt_v1' not in order.meta

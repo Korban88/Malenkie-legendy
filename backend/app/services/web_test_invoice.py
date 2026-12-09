@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 
 
 RUB_PRODUCTION_KEY = 'rub_production_v1'
+CANCELLATION_KEY = 'yookassa_test_cancellation_v1'
 
 
 class InvalidTestPaymentEvidence(ValueError):
@@ -135,6 +136,8 @@ def bind_test_invoice(db: Session, *, order_id: int, owner_id: int, account_id: 
             raise ValueError('Unsupported invoice storage')
         order, binding = _binding(db, order_id=order_id, owner_id=owner_id,
             account_id=account_id, payment_id=payment_id, quote_digest=quote_digest, lock=True)
+        if CANCELLATION_KEY in order.meta:
+            raise ValueError('Canceled invoice requires reconciliation')
         saved = order.meta.get('yookassa_test_invoice_v1')
         if CREATION_KEY in order.meta or creation_reservation is not None:
             _require_creation_reservation(order.meta.get(CREATION_KEY), creation_reservation,
@@ -186,7 +189,8 @@ def require_verified_test_invoice(db: Session, order: Order) -> None:
     locked, binding = _saved_invoice(db, order_id=order.id, owner_id=order.user_id,
                                     account_id=saved.get('account_id'), lock=True)
     expected = _record(binding)
-    if locked.status != 'paid' or 'yookassa_test_full_refund_v1' in locked.meta:
+    if (locked.status != 'paid' or 'yookassa_test_full_refund_v1' in locked.meta
+            or CANCELLATION_KEY in locked.meta):
         raise InvalidTestPaymentEvidence('Verified RUB test invoice required')
     for key in ('yookassa_test_invoice_v1', 'yookassa_test_receipt_v1'):
         record = locked.meta.get(key)
@@ -221,6 +225,7 @@ def confirm_test_invoice(db: Session, *, order_id: int, owner_id: int,
     """
     from .yookassa_test_readback import (
         read_verified_test_payment, VerifiedTestPayment, VerifiedFullTestRefund,
+        CanceledTestPayment, VerifiedTestCancellation,
     )
 
     if db.in_transaction():
@@ -233,6 +238,7 @@ def confirm_test_invoice(db: Session, *, order_id: int, owner_id: int,
                                     account_id=account_id, lock=False)
         db.rollback()  # No database lock or transaction during provider I/O.
         full_refund = None
+        cancellation = None
         try:
             verified = read_verified_test_payment(account_id=expected.account_id, secret=secret,
                 payment_id=expected.payment_id, order_id=expected.order_id,
@@ -240,7 +246,11 @@ def confirm_test_invoice(db: Session, *, order_id: int, owner_id: int,
         except VerifiedFullTestRefund as exc:
             full_refund = exc
             verified = exc.payment
-        if verified != VerifiedTestPayment(expected.payment_id, expected.account_id,
+        except VerifiedTestCancellation as exc:
+            cancellation = exc
+            verified = exc.cancellation
+        evidence_type = CanceledTestPayment if cancellation is not None else VerifiedTestPayment
+        if verified != evidence_type(expected.payment_id, expected.account_id,
                 expected.order_id, expected.amount_minor, expected.quote_digest):
             raise ValueError('Verified payment mismatch')
         if dialect == 'sqlite':
@@ -251,7 +261,21 @@ def confirm_test_invoice(db: Session, *, order_id: int, owner_id: int,
             raise ValueError('Invoice changed during provider readback')
         receipt = _record(binding)
         old = order.meta.get('yookassa_test_receipt_v1')
-        if full_refund is not None:
+        if CANCELLATION_KEY in order.meta:
+            saved = order.meta[CANCELLATION_KEY]
+            if (not isinstance(saved, dict) or saved != receipt
+                    or any(type(saved[k]) is not type(v) for k, v in receipt.items())
+                    or cancellation is None):
+                raise ValueError('Canceled invoice requires reconciliation')
+        if cancellation is not None:
+            if (order.status != 'created' or any(key in order.meta for key in (
+                    'yookassa_test_receipt_v1', RUB_PRODUCTION_KEY,
+                    'yookassa_test_full_refund_v1'))):
+                raise ValueError('Cancellation conflicts with order evidence')
+            # Keep the original binding and reservation. This marker is not a
+            # receipt and does not permit a new payment or a production claim.
+            order.meta = {**order.meta, CANCELLATION_KEY: receipt}
+        elif full_refund is not None:
             # Keep the original receipt and payment ID for audit, but make the
             # order terminal. A stale successful readback cannot reopen it.
             order.meta = {**order.meta, 'yookassa_test_full_refund_v1': receipt}
@@ -271,6 +295,8 @@ def confirm_test_invoice(db: Session, *, order_id: int, owner_id: int,
     except Exception:
         db.rollback()
         raise
+    if cancellation is not None:
+        raise cancellation  # Persist terminal evidence before reporting refusal.
     if full_refund is not None:
         raise full_refund  # Persist refund before reporting failed confirmation.
     return binding
@@ -322,7 +348,8 @@ def reserve_test_invoice_creation(db, *, order_id: int, owner_id: int,
             account_id=account_id, quote_digest=quote_digest, lock=True)
         if (order.status != 'created' or order.provider_payment_id is not None
                 or 'yookassa_test_invoice_v1' in order.meta
-                or 'yookassa_test_receipt_v1' in order.meta):
+                or 'yookassa_test_receipt_v1' in order.meta
+                or CANCELLATION_KEY in order.meta):
             raise ValueError('Order cannot receive an invoice creation attempt')
         # Order first, then session; logout only locks the session. SQLite already
         # holds BEGIN IMMEDIATE. No session lock survives the reservation commit.

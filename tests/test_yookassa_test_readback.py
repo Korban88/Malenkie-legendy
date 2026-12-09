@@ -103,3 +103,37 @@ def test_connection_failure_is_closed(monkeypatch):
     with pytest.raises(adapter.ReadbackRejected):
         adapter.read_verified_test_payment(**BINDING)
     assert calls[-1] == ('close',)
+
+
+@pytest.mark.parametrize('with_refund_field', [True, False])
+def test_exact_terminal_cancellation_is_not_receipt(monkeypatch, with_refund_field):
+    data = payment()
+    data.update(status='canceled', paid=False, refundable=False)
+    if not with_refund_field:
+        del data['refunded_amount']
+    calls = mock_readback(monkeypatch, data)
+    with pytest.raises(adapter.VerifiedTestCancellation) as caught:
+        adapter.read_verified_test_payment(**BINDING)
+    assert caught.value.cancellation == adapter.CanceledTestPayment(ID, '123', 7, 35000, DIGEST)
+    assert not hasattr(caught.value, 'payment')
+    assert calls[1][:2] == ('GET', '/v3/payments/' + ID)
+    assert calls[-1] == ('close',)
+
+
+@pytest.mark.parametrize('change', [
+    {'paid': True}, {'paid': 0}, {'refundable': True}, {'refundable': 0},
+    {'refundable': None}, {'test': False}, {'id': 'wrong'},
+    {'recipient': {'account_id': '999'}},
+    {'amount': {'value': '349.99', 'currency': 'RUB'}},
+    {'metadata': {'order_id': '8', 'prepared_input_sha256': DIGEST}},
+    {'refunded_amount': {'value': '0.01', 'currency': 'RUB'}},
+    {'refunded_amount': None}, {'status': 'pending'},
+])
+def test_ambiguous_cancellation_remains_rejected(monkeypatch, change):
+    data = payment()
+    data.update(status='canceled', paid=False, refundable=False)
+    data.update(change)
+    mock_readback(monkeypatch, data)
+    with pytest.raises(adapter.ReadbackRejected) as caught:
+        adapter.read_verified_test_payment(**BINDING)
+    assert type(caught.value) is adapter.ReadbackRejected
