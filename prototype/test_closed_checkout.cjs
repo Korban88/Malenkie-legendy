@@ -427,8 +427,10 @@ async function click(e,id){await e[id].onclick();}
  assert(!JSON.stringify(pending).includes('Synthetic private note'));
  reply('session-status',{status:'authenticated'});x=load();await tick();
  reply('profiles',laterPage);await click(x,'profiles-open');x['profile-choice'].value='21';x['profile-choice'].change();
- n=calls.length;await submit(x);assert.equal(calls.length,n);assert.match(x.status.textContent,/исходный выбор/);
- reply('books',longBooks);await click(x,'books-open');x['book-choice'].value='202';x['book-choice'].change();
+ n=calls.length;await submit(x);assert.equal(calls.length,n);assert.match(x.status.textContent,/выберите: начать новую/);assert.deepEqual(JSON.parse(storage.get(key)),pending);
+ reply('books',longBooks);await click(x,'books-open');x['book-choice'].value='new';x['book-choice'].change();
+ n=calls.length;await submit(x);assert.equal(calls.length,n);assert.match(x.status.textContent,/исходный выбор/);assert.deepEqual(JSON.parse(storage.get(key)),pending);
+ x['book-choice'].value='202';x['book-choice'].change();
  n=calls.length;await submit(x);assert.equal(calls.length,n);
  // Same choice in a different generation must also fail closed.
  queue.push({path:'session-status',data:{status:'authenticated'},generation:'b'.repeat(64)});x=load();await tick();
