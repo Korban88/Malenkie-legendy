@@ -6,14 +6,15 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.app.models import User, Order, Story
-from backend.app.services import yookassa_test_readback
+from backend.app.services import story_service, yookassa_test_readback
 from backend.app.services.web_recovery_pass import RecoveryPage, run_isolated_web_recovery_page
-from backend.app.services.web_test_invoice import bind_test_invoice, mark_rub_production_started
+from backend.app.services.web_test_invoice import InvalidTestPaymentEvidence, bind_test_invoice, mark_rub_production_started
 from test_telegram_checkout import checkout_engine, checkout_postgres
 from test_web_test_invoice import prepared, OTHER_PAYMENT, _mock_invoice_readback, _confirm_reserved
 
 
-@pytest.mark.parametrize('mode', ['one_page', 'two_pages', 'executor_error', 'external_origin'])
+@pytest.mark.parametrize('mode', ['one_page', 'two_pages', 'executor_error', 'external_origin',
+    'quote', 'binding', 'payment_id', 'account', 'invoice_shape', 'infra', 'plain_error'])
 def test_recovery_page(prepared, monkeypatch, mode):
     engine, (first, second) = prepared
     second = {**second, 'payment_id': OTHER_PAYMENT}
@@ -35,8 +36,27 @@ def test_recovery_page(prepared, monkeypatch, mode):
     monkeypatch.setattr(yookassa_test_readback, 'read_verified_test_payment', forbidden)
     with Session(engine) as db:
         bad = db.get(Order, first['order_id'])
-        bad.meta = {**bad.meta, 'yookassa_test_receipt_v1': {'corrupt': True}}
+        meta = dict(bad.meta)
+        if mode == 'quote':
+            meta['questionnaire_v1'] = {'purpose': 'fear'}
+        elif mode == 'binding':
+            meta['yookassa_test_invoice_v1'] = {**meta['yookassa_test_invoice_v1'], 'amount_minor': 1}
+        elif mode == 'payment_id':
+            meta['yookassa_test_invoice_v1'] = {**meta['yookassa_test_invoice_v1'], 'payment_id': 'invalid'}
+        elif mode == 'account':
+            meta['yookassa_test_invoice_v1'] = {**meta['yookassa_test_invoice_v1'], 'account_id': 'invalid'}
+        elif mode == 'invoice_shape':
+            meta['yookassa_test_invoice_v1'] = 'corrupt'
+        else:
+            meta['yookassa_test_receipt_v1'] = {'corrupt': True}
+        bad.meta = meta
         db.commit()
+    if mode in ('infra', 'plain_error'):
+        def fail_evidence(db, order):
+            if mode == 'infra':
+                raise RuntimeError('Synthetic storage interruption')
+            raise ValueError('Verified RUB test receipt required')
+        monkeypatch.setattr(story_service, 'require_verified_test_invoice', fail_evidence)
     cfg = SimpleNamespace(web_checkout_origin='https://closed.example.invalid',
         web_session_issuer_token='1'*32, backend_internal_token='2'*32,
         web_yookassa_test_creation_enabled=True, web_yookassa_test_readback_enabled=True)
@@ -51,7 +71,7 @@ def test_recovery_page(prepared, monkeypatch, mode):
         if mode == 'executor_error':
             # Identical message from an executor must not be mistaken for
             # rejected evidence before handoff.
-            raise ValueError('Verified RUB test receipt required')
+            raise InvalidTestPaymentEvidence('Verified RUB test receipt required')
         mark_rub_production_started(db, order)
         db.commit()
 
@@ -65,6 +85,10 @@ def test_recovery_page(prepared, monkeypatch, mode):
     if mode == 'external_origin':
         cfg.web_checkout_origin = 'https://example.com'
         with pytest.raises(ValueError, match='isolated test checkout'):
+            run(0, 2)
+        assert calls == []
+    elif mode in ('infra', 'plain_error'):
+        with pytest.raises(RuntimeError if mode == 'infra' else ValueError):
             run(0, 2)
         assert calls == []
     elif mode == 'executor_error':
@@ -84,8 +108,8 @@ def test_recovery_page(prepared, monkeypatch, mode):
         bad = db.get(Order, a)
         good = db.get(Order, b)
         assert bad.meta['rub_production_v1'] == 'unstarted'
-        assert bad.meta['yookassa_test_receipt_v1'] == {'corrupt': True}
+        assert bad.meta == meta
         assert good.meta['rub_production_v1'] == (
-            'started' if mode in ('one_page', 'two_pages') else 'unstarted')
+            'unstarted' if mode in ('external_origin', 'executor_error', 'infra', 'plain_error') else 'started')
         assert bad.status == good.status == 'paid'
         assert db.scalar(select(func.count()).select_from(Story)) == 0

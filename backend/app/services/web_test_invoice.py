@@ -19,6 +19,10 @@ from urllib.parse import urlsplit
 RUB_PRODUCTION_KEY = 'rub_production_v1'
 
 
+class InvalidTestPaymentEvidence(ValueError):
+    """Stored test payment evidence cannot authorize production."""
+
+
 @dataclass(frozen=True)
 class TestInvoiceBinding:
     payment_id: str
@@ -34,7 +38,7 @@ def _prepared_quote(db: Session, *, order_id: int, owner_id: int, account_id: st
             or type(owner_id) is not int or owner_id <= 0
             or not isinstance(account_id, str) or not re.fullmatch(r'[0-9]{1,32}', account_id)
             or not isinstance(quote_digest, str) or not DIGEST.fullmatch(quote_digest)):
-        raise ValueError('Invalid test invoice binding')
+        raise InvalidTestPaymentEvidence('Invalid test invoice binding')
     query = select(Order).join(User, Order.user_id == User.id).join(
         Child, Order.child_id == Child.id).where(
         Order.id == order_id, Order.user_id == owner_id, Child.user_id == owner_id,
@@ -44,7 +48,7 @@ def _prepared_quote(db: Session, *, order_id: int, owner_id: int, account_id: st
         query = query.with_for_update(of=Order)
     order = db.scalar(query.execution_options(populate_existing=True))
     if order is None or not isinstance(order.meta, dict):
-        raise ValueError('Prepared order unavailable')
+        raise InvalidTestPaymentEvidence('Prepared order unavailable')
     money = Money.from_rubles(order.amount_rub)
     meta = order.meta
     if (not isinstance(meta.get('web_checkout_v1'), dict)
@@ -54,14 +58,14 @@ def _prepared_quote(db: Session, *, order_id: int, owner_id: int, account_id: st
             or prepared_input_digest(meta, order_id=order.id, owner_id=order.user_id,
                 child_id=order.child_id, tariff=order.tariff, amount_rub=order.amount_rub,
                 provider=order.provider) != quote_digest):
-        raise ValueError('Prepared checkout integrity mismatch')
+        raise InvalidTestPaymentEvidence('Prepared checkout integrity mismatch')
     return order, money
 
 
 def _binding(db: Session, *, order_id: int, owner_id: int, account_id: str,
              payment_id: str, quote_digest: str, lock: bool):
     if not isinstance(payment_id, str) or not PAYMENT_ID.fullmatch(payment_id):
-        raise ValueError('Invalid test invoice binding')
+        raise InvalidTestPaymentEvidence('Invalid test invoice binding')
     order, money = _prepared_quote(db, order_id=order_id, owner_id=owner_id,
         account_id=account_id, quote_digest=quote_digest, lock=lock)
     return order, TestInvoiceBinding(payment_id, account_id, order_id, money.minor_units, quote_digest)
@@ -152,16 +156,16 @@ def _saved_invoice(db: Session, *, order_id: int, owner_id: int,
     row = db.scalar(select(Order).where(Order.id == order_id, Order.user_id == owner_id)
                     .execution_options(populate_existing=True))
     if row is None or not isinstance(row.meta, dict):
-        raise ValueError('Reserved invoice unavailable')
+        raise InvalidTestPaymentEvidence('Reserved invoice unavailable')
     saved = row.meta.get('yookassa_test_invoice_v1')
     if not isinstance(saved, dict):
-        raise ValueError('Reserved invoice unavailable')
+        raise InvalidTestPaymentEvidence('Reserved invoice unavailable')
     order, binding = _binding(db, order_id=order_id, owner_id=owner_id,
         account_id=account_id, payment_id=saved.get('payment_id'),
         quote_digest=saved.get('quote_digest'), lock=lock)
     if (order.meta.get('yookassa_test_invoice_v1') != _record(binding)
             or order.provider_payment_id != binding.payment_id):
-        raise ValueError('Reserved invoice mismatch')
+        raise InvalidTestPaymentEvidence('Reserved invoice mismatch')
     return order, binding
 
 
@@ -170,17 +174,17 @@ def require_verified_test_invoice(db: Session, order: Order) -> None:
     meta = order.meta
     saved = meta.get('yookassa_test_invoice_v1') if isinstance(meta, dict) else None
     if order.status != 'paid' or not isinstance(saved, dict):
-        raise ValueError('Verified RUB test invoice required')
+        raise InvalidTestPaymentEvidence('Verified RUB test invoice required')
     locked, binding = _saved_invoice(db, order_id=order.id, owner_id=order.user_id,
                                     account_id=saved.get('account_id'), lock=True)
     expected = _record(binding)
     if locked.status != 'paid' or 'yookassa_test_full_refund_v1' in locked.meta:
-        raise ValueError('Verified RUB test invoice required')
+        raise InvalidTestPaymentEvidence('Verified RUB test invoice required')
     for key in ('yookassa_test_invoice_v1', 'yookassa_test_receipt_v1'):
         record = locked.meta.get(key)
         if (not isinstance(record, dict) or record != expected
                 or any(type(record[k]) is not type(v) for k, v in expected.items())):
-            raise ValueError('Verified RUB test receipt required')
+            raise InvalidTestPaymentEvidence('Verified RUB test receipt required')
 
 
 def mark_rub_production_started(db: Session, order: Order) -> None:

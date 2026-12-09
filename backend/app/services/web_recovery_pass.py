@@ -24,6 +24,7 @@ def run_isolated_web_recovery_page(settings, session_factory, *, after_order_id:
         recover_isolated_web_order,
     )
     from .web_recovery_candidates import find_unstarted_web_candidates
+    from .web_test_invoice import InvalidTestPaymentEvidence
 
     _require_separate_parent_issuer(settings)
     _require_isolated_test_executor(settings, test_generate)
@@ -42,8 +43,8 @@ def run_isolated_web_recovery_page(settings, session_factory, *, after_order_id:
         try:
             dispatched = recover_isolated_web_order(settings, session_factory,
                 order_id=order_id, owner_id=owner_id, test_generate=tracked_generate)
-        except ValueError as exc:
-            if invoked or str(exc) != 'Verified RUB test receipt required':
+        except InvalidTestPaymentEvidence:
+            if invoked:
                 raise
             rejected += 1
         else:
