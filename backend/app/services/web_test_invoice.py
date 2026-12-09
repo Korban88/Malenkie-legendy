@@ -49,15 +49,23 @@ def _prepared_quote(db: Session, *, order_id: int, owner_id: int, account_id: st
     order = db.scalar(query.execution_options(populate_existing=True))
     if order is None or not isinstance(order.meta, dict):
         raise InvalidTestPaymentEvidence('Prepared order unavailable')
-    money = Money.from_rubles(order.amount_rub)
+    try:
+        money = Money.from_rubles(order.amount_rub)
+    except (TypeError, ValueError):
+        raise InvalidTestPaymentEvidence('Prepared checkout integrity mismatch') from None
     meta = order.meta
     if (not isinstance(meta.get('web_checkout_v1'), dict)
             or not isinstance(meta.get('questionnaire_v1'), dict)
             or meta.get('money_v1') != money.to_metadata()
-            or meta.get('prepared_input_v1') != quote_digest
-            or prepared_input_digest(meta, order_id=order.id, owner_id=order.user_id,
-                child_id=order.child_id, tariff=order.tariff, amount_rub=order.amount_rub,
-                provider=order.provider) != quote_digest):
+            or meta.get('prepared_input_v1') != quote_digest):
+        raise InvalidTestPaymentEvidence('Prepared checkout integrity mismatch')
+    try:
+        actual_digest = prepared_input_digest(meta, order_id=order.id, owner_id=order.user_id,
+            child_id=order.child_id, tariff=order.tariff, amount_rub=order.amount_rub,
+            provider=order.provider)
+    except (TypeError, ValueError):
+        raise InvalidTestPaymentEvidence('Prepared checkout integrity mismatch') from None
+    if actual_digest != quote_digest:
         raise InvalidTestPaymentEvidence('Prepared checkout integrity mismatch')
     return order, money
 
