@@ -373,7 +373,7 @@ finally:
 
 @pytest.mark.parametrize("auto_dispatch,fixture", [
     (mode, fixture)
-    for mode in (False, True, "isolated_recovery")
+    for mode in (False, True, "isolated_recovery", "isolated_page")
     for fixture in ("checkout_engine", "checkout_postgres")
 ] + [pytest.param("isolated_race", "checkout_postgres", id="isolated_race-postgresql")])
 def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeypatch, fixture, tmp_path, auto_dispatch):
@@ -585,7 +585,7 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
             assert not story_service.recover_next_paid_pdf(sessionmaker(bind=engine), allow_web=True)
             assert other.post(confirm_path, headers=headers, json=body).status_code == 404
             assert len(dispatch_attempts) == 1 and calls == []
-            if auto_dispatch in ("isolated_recovery", "isolated_race"):
+            if auto_dispatch in ("isolated_recovery", "isolated_race", "isolated_page"):
                 from backend.app.routers.web_parent_session import recover_isolated_web_order
                 from backend.app.services import yookassa_test_readback as readback_service
                 monkeypatch.setattr(cfg, "web_checkout_origin", origin)
@@ -656,6 +656,22 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
                             assert order.meta["yookassa_test_receipt_v1"] == receipt_before
                             assert db.scalar(select(func.count()).select_from(Story).where(
                                 Story.order_id == order.id)) == 1
+                    elif auto_dispatch == "isolated_page":
+                        from backend.app.services.web_recovery_pass import (
+                            RecoveryPage, run_isolated_web_recovery_page,
+                        )
+                        from backend.app.services.web_recovery_candidates import (
+                            find_unstarted_web_candidates,
+                        )
+                        with sessions() as db:
+                            assert find_unstarted_web_candidates(db, after_order_id=0, limit=1) == [
+                                (body["order_id"], args["owner_id"])]
+                        with pytest.raises(FileNotFoundError, match="Synthetic storage interruption"):
+                            run_isolated_web_recovery_page(cfg, sessions, after_order_id=0,
+                                limit=1, test_generate=isolated_executor)
+                        # A restarted page must not dispatch the already staged book again.
+                        assert run_isolated_web_recovery_page(cfg, sessions, after_order_id=0,
+                            limit=1, test_generate=forbidden) == RecoveryPage(0, 0, 0, 0, 0)
                     else:
                         with pytest.raises(FileNotFoundError):
                             recover_isolated_web_order(cfg, sessions, **recovery)
@@ -666,7 +682,7 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
             client.post("/api/internal/web/parent-session", headers=issuer,
                         json={"parent_subject": "1"*32}).raise_for_status()
             bind_form(client, headers)
-            if auto_dispatch not in ("isolated_recovery", "isolated_race"):
+            if auto_dispatch not in ("isolated_recovery", "isolated_race", "isolated_page"):
                 failed = client.post(confirm_path, headers=headers, json=body)
                 assert failed.status_code == 503, failed.text
                 assert failed.headers["cache-control"] == "no-store"
