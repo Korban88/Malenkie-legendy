@@ -11,7 +11,7 @@
 </style>
 </head>
 <body><main>
-<header>Маленькие легенды</header><h1>Первая сказка</h1>
+<header>Маленькие легенды</header><h1 id="page-heading">Первая сказка</h1>
 <p class="hint">Закрытый тест. Только тестовые данные и тестовая оплата. Не вводите сведения реального ребёнка. Для заказа нужна доверенная сессия родителя, выданная закрытым входом.</p>
 <section id="entry" hidden><h2>О вашем герое</h2><button class="secondary" type="button" id="profiles-open">Выбрать существующего героя</button><div id="profile-picker" hidden><label for="profile-choice">Ваши герои</label><select id="profile-choice" aria-describedby="profile-choice-detail"></select><p class="selection-detail" id="profile-choice-detail" aria-live="polite" hidden></p><button class="secondary" type="button" id="profiles-more" hidden>Следующие профили</button><button class="secondary" type="button" id="profiles-back">Вернуться к первой анкете</button><button class="secondary" type="button" id="books-open">Показать приобретённые сказки</button><div id="book-picker" hidden><label for="book-choice">Какую сказку вы хотите заказать?</label><select id="book-choice" aria-describedby="book-choice-detail"></select><p class="selection-detail" id="book-choice-detail" aria-live="polite" hidden></p><button class="secondary" type="button" id="books-more" hidden>Следующие книги</button><div id="library-download" hidden><label for="download-choice">Повторное получение книги</label><select id="download-choice" aria-describedby="download-choice-detail"></select><p class="selection-detail" id="download-choice-detail" aria-live="polite" hidden></p><button class="secondary" type="button" id="download-library">Получить выбранный PDF</button></div></div></div><form id="form" autocomplete="off"><fieldset id="first-fields" style="border:0;padding:0;margin:0;min-width:0">
 <label for="name">Имя</label><input id="name" required maxlength="120" autocomplete="off">
@@ -137,6 +137,7 @@ function syncSelectionDetail(id){
 function clearProfiles(){
  clearBooks();
  profileRows=[];profileCursor=null;profileMode=false;
+ $('page-heading').textContent='Первая сказка';
  $('profile-choice').replaceChildren();$('profile-choice').value='';syncSelectionDetail('profile-choice');
  $('profile-picker').hidden=true;$('profiles-more').hidden=true;
  $('first-fields').hidden=false;$('first-fields').disabled=false;
@@ -158,6 +159,7 @@ function renderProfiles(previous=$('profile-choice').value){
  }
  $('profile-picker').hidden=false;$('first-fields').hidden=true;$('first-fields').disabled=true;
  $('profiles-more').hidden=profileCursor===null;profileMode=true;
+ $('page-heading').textContent='Семейная библиотека';
 }
 async function loadProfiles(more=false){
  if(more&&(!profileMode||profileCursor===null))return;
@@ -285,7 +287,8 @@ $('return-library').onclick=()=>run(async()=>{
  if(r.status!=='authenticated'||r.formGeneration!==generation||r.order_id!==orderId||!validQuote(r)){const e=Error('session');e.status=401;throw e;}
  sessionStorage.removeItem(KEY);state={};lock();
  formGeneration=r.formGeneration;lastGeneration=r.formGeneration;authenticated=true;
- $('entry').hidden=false;report('Выберите героя и приобретённую книгу или начните новую сказку.');
+ $('entry').hidden=false;renderProfiles();
+ report('Загружаем семейную библиотеку.');await loadProfiles();
 });
 // Bound the entire revoke exchange, including a stalled response body. Abort is not proof of revocation.
 async function boundedLogout(){

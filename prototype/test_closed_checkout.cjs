@@ -234,9 +234,14 @@ async function click(e,id){await e[id].onclick();}
  const beforeReturn=calls.length;await click(e,'return-library');assert.equal(calls.length,beforeReturn);assert(e['return-library'].hidden);
  queue.push({path:'download-book',pdf:true,data:'bad'});await click(e,'download');assert(e['return-library'].hidden);
  queue.push({path:'download-book',pdf:true,data:'%PDF-test'});await click(e,'download');assert(!e['return-library'].hidden);
- reply('session-status',verifiedQuote);await click(e,'return-library');assert(!e.entry.hidden);assert(e.order.hidden);assert.equal(e.quote.textContent,'');assert(!storage.has(key));
+ reply('session-status',verifiedQuote);
+ reply('profiles',{profiles:[{child_id:9,name:'Тест',age:7},{child_id:12,name:'Тест',age:7}],next_after_child_id:null});
+ await click(e,'return-library');assert(!e.entry.hidden);assert(e.order.hidden);assert.equal(e.quote.textContent,'');assert(!storage.has(key));
+ assert.equal(e['page-heading'].textContent,'Семейная библиотека');assert(!e['profile-picker'].hidden);assert(e['first-fields'].hidden&&e['first-fields'].disabled);
+ assert.equal(e['profile-choice'].value,'');assert.equal(e['profile-choice'].children.length,3);
+ assert.equal(calls.at(-1).path,'/api/web/profiles');assert.equal(calls.at(-1).headers['X-Legend-Session-Generation'],'a'.repeat(64));
+ const beforeChoose=calls.length;await submit(e);assert.equal(calls.length,beforeChoose);assert(!storage.has(key));
  // The library permits redelivery even when continuation is unavailable.
- reply('profiles',{profiles:[{child_id:9,name:'Тест',age:7}],next_after_child_id:null});await click(e,'profiles-open');
  e['profile-choice'].value='9';e['profile-choice'].change();
  reply('books',{books:[{story_id:18,order_id:28,title:'Без текста',episode_number:1,can_continue:false}],next_after_story_id:null});await click(e,'books-open');
  assert(e['book-choice'].children.at(-1).disabled);assert(!e['library-download'].hidden);assert(!e['download-choice'].children.at(-1).disabled);
@@ -248,6 +253,16 @@ async function click(e,id){await e[id].onclick();}
  reply('session-status',verifiedQuote);e=load();await tick();queue.push({path:'download-book',pdf:true,data:'%PDF-test'});await click(e,'download');
  queue.push({path:'session-status',data:verifiedQuote,generation:'b'.repeat(64)});await click(e,'return-library');
  assert(e.entry.hidden);assert(e.order.hidden);assert.equal(JSON.parse(storage.get(key)).order_id,31);
+ // If the list is unavailable, no new profile is created implicitly. An empty list requires an explicit new-profile choice.
+ storage.set(key,JSON.stringify({request_id:'f'.repeat(32),order_id:31,minor_units:35000}));
+ reply('session-status',verifiedQuote);e=load();await tick();
+ queue.push({path:'download-book',pdf:true,data:'%PDF-test'});await click(e,'download');
+ reply('session-status',verifiedQuote);queue.push({path:'profiles',fail:true});await click(e,'return-library');
+ assert(!e.entry.hidden);assert(!e['profile-picker'].hidden);assert(e['first-fields'].disabled);assert(!storage.has(key));
+ const beforeRetry=calls.length;await submit(e);assert.equal(calls.length,beforeRetry);
+ reply('profiles',{profiles:[],next_after_child_id:null});await click(e,'profiles-open');
+ assert.match(e.status.textContent,/нет сохранённых героев/);assert(e['first-fields'].disabled);
+ await click(e,'profiles-back');assert(!e['first-fields'].disabled);assert.equal(e['page-heading'].textContent,'Первая сказка');
 
  // A hidden draft is restored only after the same trusted generation is verified.
  storage.clear();reply('session-status',{status:'authenticated'});e=load();await tick();
