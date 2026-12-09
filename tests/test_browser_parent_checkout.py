@@ -748,6 +748,28 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
             order.meta = {**original_meta, "yookassa_test_receipt_v1": {}}
             db.commit()
         assert not story_service.recover_next_paid_pdf(sessions)
+        # Unexpected validator errors are not evidence of a damaged receipt.
+        # The worker must propagate them and preserve the staged row unchanged.
+        from sqlalchemy.exc import OperationalError
+        with Session(engine) as db:
+            before = db.get(Story, saved_id)
+            before_state = (before.status, before.error_message, before.updated_at)
+        for failure in (ValueError("Synthetic validator invariant"),
+                        OperationalError("synthetic", {}, RuntimeError("storage unavailable"))):
+            def fail_validation(*args, **kwargs):
+                raise failure
+            with monkeypatch.context() as isolated:
+                isolated.setattr(story_service, "require_verified_test_invoice", fail_validation)
+                with pytest.raises(type(failure)) as caught:
+                    story_service.recover_next_paid_pdf(sessions, allow_web=True)
+                assert caught.value is failure
+            with Session(engine) as db:
+                unchanged = db.get(Story, saved_id)
+                assert (unchanged.status, unchanged.error_message, unchanged.updated_at) == before_state
+                order = db.get(Order, body["order_id"])
+                assert order.status == "paid"
+                assert order.meta["yookassa_test_receipt_v1"] == {}
+            assert calls == ["text", "images"]
         assert story_service.recover_next_paid_pdf(sessions, allow_web=True)
         with Session(engine) as db:
             staged = db.get(Story, saved_id)

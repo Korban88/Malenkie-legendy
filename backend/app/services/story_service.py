@@ -15,7 +15,9 @@ from .image_service import generate_images
 from .pdf_service import generate_pdf
 from .story_lineage import bind_series, family_books, legacy_source, prepare_choice, resolved_parent, saved_series
 from .text_service import choose_style, generate_story_payload
-from .web_test_invoice import mark_rub_production_started, require_verified_test_invoice
+from .web_test_invoice import (
+    InvalidTestPaymentEvidence, mark_rub_production_started, require_verified_test_invoice,
+)
 
 
 PDF_PENDING_STATES = ('pdf_pending', 'pdf_retry')
@@ -247,7 +249,7 @@ def recover_next_paid_pdf(session_factory: Callable[[], Session], *, allow_web: 
             if order.provider == 'link':
                 try:
                     require_verified_test_invoice(db, order)
-                except ValueError:
+                except InvalidTestPaymentEvidence:
                     # No assembly without matching durable evidence. Defer this
                     # candidate so a damaged receipt cannot starve the queue.
                     story.error_message = 'Verified test receipt unavailable'
