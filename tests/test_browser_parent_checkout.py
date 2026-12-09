@@ -779,7 +779,38 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
             staged.updated_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=2)
             order = db.get(Order, body["order_id"])
             order.meta = original_meta
+            target_locator = staged.images_urls[0]
             db.commit()
+        # The image existed during require_complete_images, then storage lost it
+        # while the real renderer was resolving the path. Do not spend a PDF
+        # assembly retry or save an incomplete PDF for a transient storage loss.
+        target_path = images_dir / target_locator.rsplit("/", 1)[-1]
+        offline_path = target_path.with_suffix(".offline")
+        original_lookup = pdf_service._url_to_local_path
+        def disappear_during_lookup(locator):
+            if locator != target_locator:
+                return original_lookup(locator)
+            target_path.rename(offline_path)
+            try:
+                return original_lookup(locator)
+            finally:
+                offline_path.rename(target_path)
+        before_files = set(stories_dir.glob("*.pdf"))
+        with monkeypatch.context() as isolated:
+            isolated.setattr(pdf_service, "_url_to_local_path", disappear_during_lookup)
+            assert story_service.recover_next_paid_pdf(sessions, allow_web=True)
+        assert set(stories_dir.glob("*.pdf")) == before_files
+        with Session(engine) as db:
+            staged = db.get(Story, saved_id)
+            assert staged.status == "pdf_pending"
+            assert staged.error_message == "PDF storage temporarily unavailable"
+            assert staged.pdf_url is None
+            order = db.get(Order, body["order_id"])
+            assert order.status == "paid"
+            assert order.meta == original_meta
+            staged.updated_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=2)
+            db.commit()
+        assert calls == ["text", "images"]
         assert story_service.recover_next_paid_pdf(sessions, allow_web=True)
         assert not story_service.recover_next_paid_pdf(sessions, allow_web=True)
         with Session(engine) as db:

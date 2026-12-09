@@ -1,5 +1,7 @@
+import errno
 import logging
 import random
+import stat
 import struct
 import uuid
 from pathlib import Path
@@ -124,12 +126,16 @@ def _get_img_display_h(path: Path, display_w: float) -> float:
 
 
 def _url_to_local_path(url: str) -> Path | None:
-    try:
-        filename = url.rstrip('/').split('/')[-1]
-        path = Path(settings.images_dir) / filename
-        return path if path.exists() else None
-    except Exception:
+    if not url:
         return None
+    filename = url.rstrip('/').split('/')[-1]
+    path = Path(settings.images_dir) / filename
+    # A paid book's images have already been validated. If storage changes
+    # between validation and rendering, preserve the filesystem exception so
+    # recovery does not consume an assembly attempt on a missing image.
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise FileNotFoundError(errno.ENOENT, 'Illustration unavailable')
+    return path
 
 
 def _without_closing_notice(text: str) -> str:
