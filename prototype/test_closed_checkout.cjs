@@ -354,6 +354,21 @@ async function click(e,id){await e[id].onclick();}
   reply('books',{books:[{story_id:101,order_id:201,title:'Earlier',episode_number:1,can_continue:true}],next_after_story_id:null});await click(x,'books-open');
   x['book-choice'].value='101';x['download-choice'].value='101';return x;
  }
+ // Keep the submitted snapshot visible and immutable until the request finishes.
+ for(const fail of [false,true]){
+  const frozen=await laterHero();
+  const ids=['name','age','gender','purpose','genre','art','animal','color','hobby','place','note','profile-choice','book-choice','download-choice','prepare'];
+  frozen.note.disabled=true;
+  let release;const delay=new Promise(r=>release=r);
+  queue.push({path:'prepare',wait:delay,fail,data:{order_id:79,money:{version:1,currency:'RUB',minor_units:35000}}});
+  await submit(frozen);
+  assert(ids.every(id=>frozen[id].disabled));assert(!frozen.logout.disabled);
+  const count=calls.length;await submit(frozen);assert.equal(calls.length,count);
+  assert.equal(calls.at(-1).body.child_id,21);assert.equal(calls.at(-1).body.source_story_id,101);
+  release();await tick();await tick();
+  assert(ids.every(id=>frozen[id].disabled===(id==='note')));assert(!frozen.logout.disabled);
+  assert.equal(frozen.order.hidden,fail);
+ }
  const firstPage={profiles:[{child_id:1,name:'Test',age:7}],next_after_child_id:1};
  const laterPage={profiles:[{child_id:21,name:'Test',age:7}],next_after_child_id:null};
  const earlierBook={books:[{story_id:101,order_id:201,title:'Earlier',episode_number:1,can_continue:true}],next_after_story_id:null};
