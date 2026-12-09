@@ -201,7 +201,9 @@ async function click(e,id){await e[id].onclick();}
  reply('profiles',{profiles:[{child_id:12,name:'Тест',age:7}],next_after_child_id:null});await click(e,'profiles-more');
  assert.deepEqual(calls.at(-1).body,{after_child_id:9});assert(e['profiles-more'].hidden);assert.equal(e['profile-choice'].children.length,3);
  const beforeChoice=calls.length;await submit(e);assert.equal(calls.length,beforeChoice);
- e['profile-choice'].value='9';reply('prepare',{order_id:63,money:{version:1,currency:'RUB',minor_units:35000}});await submit(e);
+ e['profile-choice'].value='9';e['profile-choice'].change();await submit(e);assert.equal(calls.length,beforeChoice);assert(!storage.has(key));
+ reply('books',{books:[],next_after_story_id:null});await click(e,'books-open');const beforeMode=calls.length;await submit(e);assert.equal(calls.length,beforeMode);assert(!storage.has(key));
+ e['book-choice'].value='new';reply('prepare',{order_id:63,money:{version:1,currency:'RUB',minor_units:35000}});await submit(e);
  assert.equal(calls.at(-1).path,'/api/web/prepare');assert.equal(calls.at(-1).body.child_id,9);assert.equal(calls.at(-1).body.story_mode,'new');assert(!('source_story_id' in calls.at(-1).body));assert.equal(e['profile-choice'].children.length,0);
  storage.clear();reply('session-status',{status:'authenticated'});e=load();await tick();
  let releaseProfiles;queue.push({path:'profiles',data:{profiles:[{child_id:9,name:'Тест',age:7}],next_after_child_id:null},wait:new Promise(r=>releaseProfiles=r)});
@@ -226,7 +228,7 @@ async function click(e,id){await e[id].onclick();}
  const oldBooks=click(e,'books-open');await tick();e['profile-choice'].value='12';e['profile-choice'].change();releaseBooks();await oldBooks;
  assert(e['book-picker'].hidden);assert.equal(e['book-choice'].children.length,0);
  reply('books',{books:[],next_after_story_id:null});await click(e,'books-open');
- assert.deepEqual(calls.at(-1).body,{child_id:12});reply('prepare',{order_id:65,money:{version:1,currency:'RUB',minor_units:35000}});await submit(e);
+ assert.deepEqual(calls.at(-1).body,{child_id:12});e['book-choice'].value='new';reply('prepare',{order_id:65,money:{version:1,currency:'RUB',minor_units:35000}});await submit(e);
  assert.equal(calls.at(-1).body.story_mode,'new');assert.equal(calls.at(-1).body.child_id,12);assert(!('source_story_id' in calls.at(-1).body));
  // Completed order can leave the tab only after a valid PDF and fresh owner/session readback.
  storage.set(key,JSON.stringify({request_id:'f'.repeat(32),order_id:31,minor_units:35000}));
@@ -331,13 +333,14 @@ async function click(e,id){await e[id].onclick();}
  e=await selectedFamily();
  reply('books',{books:[{story_id:11,order_id:21,title:'First',episode_number:1,can_continue:false}],next_after_story_id:null});await click(e,'books-open');
  assert.equal(e['book-choice'].value,'11');blocked=calls.length;await submit(e);assert.equal(calls.length,blocked);
- e['book-choice'].value='';reply('prepare',{order_id:74,money:{version:1,currency:'RUB',minor_units:35000}});await submit(e);
+ e['book-choice'].value='new';reply('prepare',{order_id:74,money:{version:1,currency:'RUB',minor_units:35000}});await submit(e);
  assert.equal(calls.at(-1).body.story_mode,'new');assert(!('source_story_id' in calls.at(-1).body));
  // Changing to another profile clears the old intent, including a missing continuation.
  e=await selectedFamily();
  reply('books',{books:[],next_after_story_id:null});await click(e,'books-open');
  reply('profiles',{profiles:[{child_id:12,name:'Test',age:7}],next_after_child_id:null});await click(e,'profiles-more');
  e['profile-choice'].value='12';e['profile-choice'].change();assert.equal(e['book-choice'].value,'');assert(e['book-picker'].hidden);
+ blocked=calls.length;await submit(e);assert.equal(calls.length,blocked);reply('books',{books:[],next_after_story_id:null});await click(e,'books-open');e['book-choice'].value='new';
  reply('prepare',{order_id:75,money:{version:1,currency:'RUB',minor_units:35000}});await submit(e);
  assert.equal(calls.at(-1).body.child_id,12);assert.equal(calls.at(-1).body.story_mode,'new');assert(!('source_story_id' in calls.at(-1).body));
 
@@ -373,11 +376,12 @@ async function click(e,id){await e[id].onclick();}
  assert.equal(calls.at(-1).body.child_id,21);assert.equal(calls.at(-1).body.story_mode,'continue');assert.equal(calls.at(-1).body.source_story_id,101);
  // An explicit choice of a new story for the recovered hero is still valid.
  x=await laterHero();reply('profiles',firstPage);await click(x,'profiles-open');reply('profiles',laterPage);await click(x,'profiles-more');
- x['book-choice'].value='';reply('prepare',{order_id:77,money:{version:1,currency:'RUB',minor_units:35000}});await submit(x);
+ x['book-choice'].value='new';reply('prepare',{order_id:77,money:{version:1,currency:'RUB',minor_units:35000}});await submit(x);
  assert.equal(calls.at(-1).body.child_id,21);assert.equal(calls.at(-1).body.story_mode,'new');assert(!('source_story_id' in calls.at(-1).body));
  // Explicitly choosing a different hero removes the prior intent.
  x=await laterHero();reply('profiles',firstPage);await click(x,'profiles-open');x['profile-choice'].value='1';x['profile-choice'].change();
  assert.equal(x['book-choice'].value,'');assert(x['book-picker'].hidden);
+ n=calls.length;await submit(x);assert.equal(calls.length,n);reply('books',{books:[],next_after_story_id:null});await click(x,'books-open');x['book-choice'].value='new';
  reply('prepare',{order_id:78,money:{version:1,currency:'RUB',minor_units:35000}});await submit(x);
  assert.equal(calls.at(-1).body.child_id,1);assert.equal(calls.at(-1).body.story_mode,'new');assert(!('source_story_id' in calls.at(-1).body));
  // A different session generation must discard the entire suspended intent.
