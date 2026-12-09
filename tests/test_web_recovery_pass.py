@@ -9,6 +9,7 @@ from backend.app.models import User, Order, Story
 from backend.app.services import yookassa_test_readback
 from backend.app.services.web_recovery_pass import RecoveryPage, run_isolated_web_recovery_page
 from backend.app.services.web_test_invoice import bind_test_invoice, mark_rub_production_started
+from test_telegram_checkout import checkout_engine, checkout_postgres
 from test_web_test_invoice import prepared, OTHER_PAYMENT, _mock_invoice_readback, _confirm_reserved
 
 
