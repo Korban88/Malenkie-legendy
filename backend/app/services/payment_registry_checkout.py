@@ -7,6 +7,7 @@ from sqlalchemy import Column, Integer, MetaData, String, Table, and_, inspect, 
 
 from ..config import get_settings
 from ..models import Order
+from .payment_identity_migration import validate_payment_identity_registry_schema
 
 
 def _registry_table():
@@ -31,6 +32,7 @@ def require_migrated_registry(engine):
             or_(registry.c.order_id.is_(None), registry.c.order_id != orders.c.id)).limit(1)
         if conn.execute(missing).first() is not None:
             raise ValueError('Payment identity registry backfill incomplete')
+        validate_payment_identity_registry_schema(conn)
 
 
 def checkout_registry(db):
