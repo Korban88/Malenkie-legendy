@@ -105,3 +105,43 @@ def test_sqlite_fresh_ddl_rolls_back_on_legacy_conflict(tmp_path):
             assert conn.exec_driver_sql('SELECT count(*) FROM orders').scalar_one() == 2
     finally:
         e.dispose()
+
+
+@pytest.mark.parametrize(('provider_type', 'payment_type', 'order_type', 'actions'), [
+    ('VARCHAR(64)', 'VARCHAR(128)', 'INTEGER', 'ON DELETE CASCADE'),
+    ('VARCHAR(64)', 'VARCHAR(128)', 'INTEGER', 'ON UPDATE CASCADE'),
+    ('VARCHAR(64)', 'INTEGER', 'INTEGER', ''),
+    ('VARCHAR(64)', 'VARCHAR(32)', 'INTEGER', ''),
+    ('VARCHAR(32)', 'VARCHAR(128)', 'INTEGER', ''),
+    ('VARCHAR(64)', 'VARCHAR(128)', 'BIGINT', ''),
+])
+def test_migration_rejects_wrong_identity_types_or_cascade(
+        migration_setup, provider_type, payment_type, order_type, actions):
+    e, o, _ = migration_setup
+    with e.begin() as conn:
+        before = conn.execute(select(o).order_by(o.c.id)).all()
+        conn.exec_driver_sql(
+            f'CREATE TABLE payment_identity_registry (provider {provider_type} NOT NULL, '
+            f'payment_id {payment_type} NOT NULL, order_id {order_type} NOT NULL, '
+            'PRIMARY KEY (provider,payment_id), '
+            f'FOREIGN KEY (order_id) REFERENCES orders(id) {actions})')
+    with pytest.raises(ValueError, match='Unexpected payment identity registry schema'):
+        migrate(e)
+    r = Table('payment_identity_registry', MetaData(), autoload_with=e)
+    assert identities(e, r) == set()
+    with e.connect() as conn:
+        assert conn.execute(select(o).order_by(o.c.id)).all() == before
+
+
+def test_migration_accepts_explicit_non_cascading_foreign_key(migration_setup):
+    e, o, (a, _, c) = migration_setup
+    with e.begin() as conn:
+        conn.exec_driver_sql(
+            'CREATE TABLE payment_identity_registry (provider VARCHAR(64) NOT NULL, '
+            'payment_id VARCHAR(128) NOT NULL, order_id INTEGER NOT NULL, '
+            'PRIMARY KEY (provider,payment_id), FOREIGN KEY (order_id) REFERENCES orders(id) '
+            'ON DELETE RESTRICT ON UPDATE NO ACTION)')
+    migrate(e)
+    migrate(e)
+    r = Table('payment_identity_registry', MetaData(), autoload_with=e)
+    assert identities(e, r) == {('link', 'old', a), ('telegram_stars', 'old', c)}

@@ -1,5 +1,5 @@
 """Offline preparation only. Never invoke this from a live checkout writer."""
-from sqlalchemy import MetaData, Table, inspect
+from sqlalchemy import Integer, MetaData, String, Table, inspect
 
 from .payment_id_registry import backfill_payment_identities, registry_table
 
@@ -34,9 +34,17 @@ def initialize_payment_identity_registry(engine):
             if (set(columns) != {'provider', 'payment_id', 'order_id'}
                     or set(primary or ()) != {'provider', 'payment_id'}
                     or any(columns[name]['nullable'] for name in columns)
-                    or not any(f['constrained_columns'] == ['order_id']
-                               and f['referred_table'] == 'orders'
-                               and f['referred_columns'] == ['id'] for f in foreign)):
+                    or type(columns['provider']['type'].as_generic()) is not String
+                    or columns['provider']['type'].length != 64
+                    or type(columns['payment_id']['type'].as_generic()) is not String
+                    or columns['payment_id']['type'].length != 128
+                    or type(columns['order_id']['type'].as_generic()) is not Integer
+                    or len(foreign) != 1
+                    or foreign[0]['constrained_columns'] != ['order_id']
+                    or foreign[0]['referred_table'] != 'orders'
+                    or foreign[0]['referred_columns'] != ['id']
+                    or any(foreign[0].get('options', {}).get(action, 'NO ACTION').upper()
+                           not in ('NO ACTION', 'RESTRICT') for action in ('ondelete', 'onupdate'))):
                 raise ValueError('Unexpected payment identity registry schema')
             backfill_payment_identities(conn, orders, registry)
             conn.commit()
