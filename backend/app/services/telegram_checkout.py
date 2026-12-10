@@ -23,6 +23,8 @@ from ..telegram_checkout_schemas import (
     TelegramReceiptCreate,
 )
 from .story_lineage import bind_series, legacy_source, prepare_choice, resolved_parent, saved_series
+from .payment_id_registry import claim_payment_identity
+from .payment_registry_checkout import checkout_registry
 from .story_service import (
     PDF_PENDING_STATES,
     _paid_questionnaire,
@@ -195,6 +197,7 @@ def check_telegram_invoice(db: Session, payload: dict) -> dict:
 def accept_telegram_receipt(db: Session, payload: dict) -> dict:
     request = TelegramReceiptCreate.model_validate(payload)
     data = request.model_dump()
+    active = checkout_registry(db)
     # Charge lock also serializes attempts to bind one charge to two invoices,
     # including invoices of different buyers. The lock ordering matches generate.
     _serialize_paid_generation(db, data)
@@ -216,6 +219,22 @@ def accept_telegram_receipt(db: Session, payload: dict) -> dict:
         ))
         if other is not None:
             raise ValueError('Payment is bound to a different invoice')
+    if active is not None:
+        conn, registry = active
+        try:
+            with db.begin_nested():
+                # Session savepoints are lazy; enlist the connection before Core DML.
+                conn = db.connection()
+                claim_payment_identity(conn, Order.__table__, registry, order_id=order.id,
+                                       provider=order.provider, payment_id=charge)
+                if not replayed:
+                    order.provider_payment_id = charge
+                    order.status = 'paid'
+                    db.flush()
+        except IntegrityError as exc:
+            db.rollback()
+            raise ValueError('Payment is bound to a different invoice') from exc
+    elif not replayed:
         order.provider_payment_id = charge
         order.status = 'paid'
 

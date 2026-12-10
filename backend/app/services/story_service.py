@@ -1,6 +1,7 @@
 import errno
 import logging
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import desc, func, or_, select, text
@@ -13,6 +14,8 @@ from ..money import Money
 from .. import series_memory
 from .image_service import generate_images
 from .pdf_service import generate_pdf
+from .payment_id_registry import claim_payment_identity
+from .payment_registry_checkout import checkout_registry
 from .story_lineage import bind_series, family_books, legacy_source, prepare_choice, resolved_parent, saved_series
 from .text_service import choose_style, generate_story_payload
 from .web_test_invoice import (
@@ -377,6 +380,9 @@ def generate_story(db: Session, payload: dict) -> Story:
         raise ValueError('Automatic production recovery requires an explicit paid Telegram order')
     if payload.get('resume_pdf_only') and not payload.get('order_id'):
         raise ValueError('A saved paid order is required for PDF recovery')
+    # Only the legacy charge-only generation path can insert a new receipt.
+    active = (checkout_registry(db) if not payload.get('order_id')
+              and payload.get('telegram_payment_charge_id') else None)
     _serialize_paid_generation(db, payload)
     user = get_or_create_user(db, payload['external_user_id'], payload.get('channel', 'telegram'))
 
@@ -411,18 +417,29 @@ def generate_story(db: Session, payload: dict) -> Story:
         child = get_or_create_child(db, payload, user.id)
         photo_enabled = payload.get('photo_enabled', False)
         money = Money(currency='XTR', minor_units=200 if photo_enabled else 150)
-        paid_order = Order(
-            user_id=user.id, child_id=child.id,
-            tariff='story_with_photo' if photo_enabled else 'story',
-            amount_rub=money.minor_units,  # Legacy XTR column.
-            provider='telegram_stars', status='paid', provider_payment_id=charge_id,
-            meta={'currency': 'XTR', 'money_v1': money.to_metadata()},
-        )
-        db.add(paid_order)
-        db.flush()
-        order_id = paid_order.id
-        if payload.get('story_mode'):
-            bind_series(paid_order, source, source.Story.episode_number + 1 if source else 1)
+        # In migrated mode the new order, claim and assignment are one savepoint.
+        # A conflicting historical ID must not leave a paid order without a receipt.
+        with (db.begin_nested() if active is not None else nullcontext()):
+            paid_order = Order(
+                user_id=user.id, child_id=child.id,
+                tariff='story_with_photo' if photo_enabled else 'story',
+                amount_rub=money.minor_units,  # Legacy XTR column.
+                provider='telegram_stars', status='paid',
+                provider_payment_id=charge_id if active is None else None,
+                meta={'currency': 'XTR', 'money_v1': money.to_metadata()},
+            )
+            db.add(paid_order)
+            db.flush()
+            if active is not None:
+                _, registry = active
+                conn = db.connection()
+                claim_payment_identity(conn, Order.__table__, registry, order_id=paid_order.id,
+                                       provider=paid_order.provider, payment_id=charge_id)
+                paid_order.provider_payment_id = charge_id
+                db.flush()
+            order_id = paid_order.id
+            if payload.get('story_mode'):
+                bind_series(paid_order, source, source.Story.episode_number + 1 if source else 1)
 
     # Do not let a recovery-only request backfill a legacy questionnaire.
     if recovery_only and not production_recovery_eligible(db, paid_order, payload):

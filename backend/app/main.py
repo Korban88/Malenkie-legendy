@@ -26,6 +26,9 @@ web_parent_router = None
 if settings.web_checkout_origin:
     from .routers.web_parent_session import make_configured_parent_router
     web_parent_router = make_configured_parent_router(settings)
+if settings.payment_identity_registry_required:
+    from .services.payment_registry_checkout import require_migrated_registry
+    require_migrated_registry(engine)
 Base.metadata.create_all(bind=engine)
 
 # ── Startup cost-safety model validation ──────────────────────────────────────

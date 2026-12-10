@@ -8,6 +8,8 @@ from sqlalchemy.orm import Session
 from ..models import Child, Order, User
 from ..money import Money
 from .payment_service import prepared_input_digest
+from .payment_id_registry import claim_payment_identity
+from .payment_registry_checkout import checkout_registry
 from .yookassa_test_readback import DIGEST, PAYMENT_ID
 import json
 import re
@@ -148,6 +150,12 @@ def bind_test_invoice(db: Session, *, order_id: int, owner_id: int, account_id: 
         else:
             if order.status != 'created' or order.provider_payment_id is not None:
                 raise ValueError('Order cannot receive an invoice binding')
+        active = checkout_registry(db)
+        if active is not None:
+            conn, registry = active
+            claim_payment_identity(conn, Order.__table__, registry, order_id=order.id,
+                                   provider=order.provider, payment_id=payment_id)
+        if saved is None:
             order.provider_payment_id = payment_id
             order.meta = {**order.meta, 'yookassa_test_invoice_v1': _record(binding)}
         db.commit()

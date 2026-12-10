@@ -50,6 +50,10 @@ class Settings(BaseSettings):
     web_yookassa_test_account_id: str = ''
     web_yookassa_test_secret: str = ''
 
+    # Enable only after offline registry migration and stopping all old writers.
+    # This does not enable payment rotation or initiate any provider request.
+    payment_identity_registry_required: bool = False
+
     keep_uploaded_photo: bool = False
 
     # TESTING: set to True to always generate episode 1 (disables series continuation).

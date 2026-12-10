@@ -7,6 +7,8 @@ from sqlalchemy.orm import Session
 from ..models import Child, Order, User
 from ..money import Money
 from .story_lineage import bind_series, story_source, prepare_choice
+from .payment_id_registry import claim_and_mark_legacy_paid
+from .payment_registry_checkout import checkout_registry
 
 
 CLIP_SOURCE_CODES = frozenset(f"clip_0{i}{variant}" for i in range(1, 4) for variant in "ab")
@@ -184,6 +186,20 @@ def confirm_order(db: Session, order_id: int, provider_payment_id: str | None = 
             or len(provider_payment_id) > 128
             or any(ord(char) < 32 or ord(char) == 127 for char in provider_payment_id)):
         raise ValueError('Invalid payment identifier')
+    active = checkout_registry(db)
+    if active is not None:
+        conn, registry = active
+        orders = Order.__table__
+        provider = conn.execute(select(orders.c.provider).where(
+            orders.c.id == order_id)).scalar_one_or_none()
+        if provider is None:
+            raise ValueError('Order not found')
+        claim_and_mark_legacy_paid(conn, orders, registry, order_id=order_id,
+                                   provider=provider, payment_id=provider_payment_id)
+        db.commit()
+        order = db.get(Order, order_id)
+        db.refresh(order)
+        return order
     # The predicate is part of the write: a cached Order or concurrent refund
     # must not allow a terminal state to be overwritten or release an already
     # bound payment identifier for reuse by another order.
