@@ -95,3 +95,32 @@ def claim_payment_identity(conn, orders, registry, *, order_id, provider, paymen
         # Even the same order cannot reuse a historical payment ID.
         raise ValueError('Payment identifier already reserved')
     return True
+
+
+def claim_and_mark_legacy_paid(conn, orders, registry, *, order_id, provider, payment_id):
+    """Prepare atomic registry binding for the legacy confirmation writer.
+
+    This is storage only, not payment evidence or a public confirmation route.
+    Caller owns authorization and the outer transaction. SQLite callers must
+    acquire BEGIN IMMEDIATE before reads; a SQLAlchemy logical transaction
+    alone is insufficient. The savepoint rolls back a new claim even if the
+    caller catches a rejected conditional write and commits other work.
+    """
+    if not conn.in_transaction():
+        raise ValueError('Payment confirmation requires a transaction')
+    if conn.dialect.name == 'sqlite' and not conn.connection.driver_connection.in_transaction:
+        raise ValueError('Payment confirmation requires an active SQLite transaction')
+    with conn.begin_nested():
+        claim_payment_identity(conn, orders, registry, order_id=order_id,
+                               provider=provider, payment_id=payment_id)
+        meta = orders.c['metadata']
+        statement = orders.update().where(
+            orders.c.id == order_id, orders.c.provider == provider,
+            orders.c.status.in_(('created', 'paid')),
+            meta['yookassa_test_invoice_v1'].as_string().is_(None),
+            meta['yookassa_test_creation_v1'].as_string().is_(None),
+            or_(orders.c.provider_payment_id.is_(None),
+                orders.c.provider_payment_id == payment_id),
+        ).values(status='paid', provider_payment_id=payment_id).returning(orders.c.id)
+        if conn.execute(statement).scalar_one_or_none() != order_id:
+            raise ValueError('Order is no longer available for confirmation')
