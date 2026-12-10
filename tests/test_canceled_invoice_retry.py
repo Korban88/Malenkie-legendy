@@ -188,3 +188,47 @@ def test_late_provider_readback_after_real_retry(prepared, monkeypatch, reply, b
     assert current['yookassa_test_receipt_v1']['payment_id'] == OTHER_PAYMENT
     assert current[invoice.CANCELLATION_HISTORY_KEY] == meta[invoice.CANCELLATION_HISTORY_KEY]
     assert history == {('link', PAYMENT, first['order_id']), ('link', OTHER_PAYMENT, first['order_id'])}
+
+
+def test_retry_creation_recovers_lost_post_without_rotating_twice(prepared, monkeypatch):
+    from backend.app.services import yookassa_test_creation as creation
+    engine, (first, _) = prepared
+    activate(engine, monkeypatch)
+    with Session(engine) as db:
+        old = invoice.reserve_test_invoice_creation(db, **args(first))
+    cancel(engine, first, monkeypatch, old)
+    before = snapshot(engine, first)
+    requests = []
+
+    def post(**kwargs):
+        status, payment_id, meta, history = snapshot(engine, first)
+        assert status == 'created' and payment_id is None and history == before[3]
+        reservation = meta[invoice.CREATION_KEY]
+        assert kwargs['idempotency_key'] == reservation['idempotency_key']
+        assert kwargs['idempotency_key'] != old['idempotency_key']
+        assert kwargs['request'] == reservation['request']
+        assert meta[invoice.CANCELLATION_HISTORY_KEY][0]['creation'] == old
+        requests.append(kwargs)
+        if len(requests) == 1:
+            raise TimeoutError('synthetic lost POST response')
+        return {'id': OTHER_PAYMENT, 'test': True, 'status': 'pending', 'paid': False,
+                'amount': kwargs['request']['amount'], 'metadata': kwargs['request']['metadata'],
+                'recipient': {'account_id': kwargs['account_id']},
+                'confirmation': {'type': 'redirect', 'confirmation_url': 'https://yoomoney.ru/test'}}
+
+    retry = dict(args(first), retry_canceled_payment_id=PAYMENT, post_test_payment=post)
+    with Session(engine) as db, pytest.raises(TimeoutError):
+        creation.create_reserved_test_invoice(db, **retry)
+    rotated = snapshot(engine, first)
+    with Session(engine) as db, pytest.raises(ValueError):
+        creation.create_reserved_test_invoice(db, **retry)
+    assert len(requests) == 1 and snapshot(engine, first) == rotated
+    with Session(engine) as db:
+        created = creation.create_reserved_test_invoice(db, **args(first), post_test_payment=post)
+    assert requests[0] == requests[1]
+    assert created == creation.CreatedTestInvoice(OTHER_PAYMENT, 'https://yoomoney.ru/test')
+    status, payment_id, meta, history = snapshot(engine, first)
+    assert status == 'created' and payment_id == OTHER_PAYMENT
+    assert meta[invoice.CANCELLATION_HISTORY_KEY] == rotated[2][invoice.CANCELLATION_HISTORY_KEY]
+    assert history == {('link', PAYMENT, first['order_id']), ('link', OTHER_PAYMENT, first['order_id'])}
+    assert 'yookassa_test_receipt_v1' not in meta

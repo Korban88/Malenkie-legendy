@@ -125,3 +125,46 @@ def test_ambiguous_cancellation_never_binds(monkeypatch, change):
                         lambda *a, **k: pytest.fail('must not bind'))
     with pytest.raises(ValueError):
         service.create_reserved_test_invoice(object(), **ARGS, post_test_payment=lambda **k: data)
+
+
+@pytest.mark.parametrize('retry_id', [None, '23d93cac-000f-5000-8000-126628f15142'])
+def test_creation_forwards_exact_retry_and_session_proof(monkeypatch, retry_id):
+    calls = []
+    db = object()
+    guard = lambda active_db: None
+    fresh = {**RESERVATION, 'idempotency_key': 'c' * 32}
+    def reserve(active_db, **kwargs):
+        assert active_db is db
+        assert kwargs == {**ARGS, 'confirmed_quote_digest': ARGS['quote_digest'],
+            'confirmation_generation': 'd' * 64, 'require_active_session': guard,
+            'retry_canceled_payment_id': retry_id}
+        calls.append('reserve')
+        return fresh
+    def post(**kwargs):
+        assert kwargs == {'account_id': ARGS['account_id'],
+            'idempotency_key': fresh['idempotency_key'], 'request': fresh['request']}
+        assert kwargs['request'] is not fresh['request']
+        calls.append('post')
+        return response()
+    def bind(active_db, **kwargs):
+        assert active_db is db
+        assert kwargs['creation_reservation'] is fresh
+        assert kwargs['payment_id'] == PAYMENT
+        calls.append('bind')
+    monkeypatch.setattr(service, 'reserve_test_invoice_creation', reserve)
+    monkeypatch.setattr(service, 'bind_test_invoice', bind)
+    assert service.create_reserved_test_invoice(db, **ARGS, post_test_payment=post,
+        confirmed_quote_digest=ARGS['quote_digest'], confirmation_generation='d' * 64,
+        require_active_session=guard, retry_canceled_payment_id=retry_id) == service.CreatedTestInvoice(PAYMENT, URL)
+    assert calls == ['reserve', 'post', 'bind']
+
+
+def test_creation_rejected_retry_never_calls_provider(monkeypatch):
+    def reject(*args, **kwargs):
+        assert kwargs['retry_canceled_payment_id'] == PAYMENT
+        raise ValueError('stale cancellation')
+    monkeypatch.setattr(service, 'reserve_test_invoice_creation', reject)
+    monkeypatch.setattr(service, 'bind_test_invoice', lambda *a, **k: pytest.fail('must not bind'))
+    with pytest.raises(ValueError, match='stale cancellation'):
+        service.create_reserved_test_invoice(object(), **ARGS,
+            post_test_payment=lambda **k: pytest.fail('must not POST'), retry_canceled_payment_id=PAYMENT)
