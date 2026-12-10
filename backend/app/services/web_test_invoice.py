@@ -333,10 +333,79 @@ def _checkout_confirmation(order, quote_digest, confirmed_quote_digest, confirma
             'quote_digest': quote_digest, 'session_generation': confirmation_generation}
 
 
+CANCELLATION_HISTORY_KEY = 'yookassa_test_cancellation_history_v1'
+
+
+def _archive_canceled_invoice(db, order, *, account_id, quote_digest, retry_payment_id):
+    """Under the prepared-order lock, retire one verified canceled binding.
+
+    This is storage only. The caller must atomically install a new reservation
+    before commit, after explicit session-bound confirmation. No provider I/O.
+    """
+    if (not isinstance(retry_payment_id, str) or not PAYMENT_ID.fullmatch(retry_payment_id)
+            or order.status != 'created' or order.provider_payment_id != retry_payment_id
+            or any(key in order.meta for key in ('yookassa_test_receipt_v1',
+                RUB_PRODUCTION_KEY, 'yookassa_test_full_refund_v1'))):
+        raise ValueError('Canceled invoice requires reconciliation')
+    binding = TestInvoiceBinding(retry_payment_id, account_id, order.id,
+                                 Money.from_rubles(order.amount_rub).minor_units, quote_digest)
+    expected = _record(binding)
+    for key in ('yookassa_test_invoice_v1', CANCELLATION_KEY):
+        record = order.meta.get(key)
+        if (not isinstance(record, dict) or record != expected
+                or any(type(record[k]) is not type(v) for k, v in expected.items())):
+            raise ValueError('Canceled invoice requires reconciliation')
+    old_creation = order.meta.get(CREATION_KEY)
+    _require_creation_reservation(old_creation, old_creation, binding, already_bound=True)
+    active = checkout_registry(db)
+    if active is None:
+        raise ValueError('Payment identity registry required for retry')
+    conn, registry = active
+    claim_payment_identity(conn, Order.__table__, registry, order_id=order.id,
+                           provider=order.provider, payment_id=retry_payment_id)
+    history = order.meta.get(CANCELLATION_HISTORY_KEY, [])
+    if not isinstance(history, list):
+        raise ValueError('Canceled invoice history requires reconciliation')
+    seen_ids, seen_keys = {retry_payment_id}, {old_creation['idempotency_key']}
+    for item in history:
+        if not isinstance(item, dict) or not isinstance(item.get('invoice'), dict) or not isinstance(item.get('creation'), dict):
+            raise ValueError('Canceled invoice history requires reconciliation')
+        prior_id = item['invoice'].get('payment_id')
+        prior_key = item['creation'].get('idempotency_key')
+        if (not isinstance(prior_id, str) or not PAYMENT_ID.fullmatch(prior_id)
+                or not isinstance(prior_key, str) or not re.fullmatch(r'[0-9a-f]{32}', prior_key)
+                or prior_id in seen_ids or prior_key in seen_keys):
+            raise ValueError('Canceled invoice history requires reconciliation')
+        prior_binding = TestInvoiceBinding(prior_id, account_id, order.id,
+                                            binding.amount_minor, quote_digest)
+        prior_expected = _record(prior_binding)
+        for prior in (item['invoice'], item.get('cancellation')):
+            if (not isinstance(prior, dict) or prior != prior_expected
+                    or any(type(prior[k]) is not type(v) for k, v in prior_expected.items())):
+                raise ValueError('Canceled invoice history requires reconciliation')
+        _require_creation_reservation(item['creation'], item['creation'], prior_binding, already_bound=True)
+        owner = conn.execute(select(registry.c.order_id).where(
+            registry.c.provider == order.provider, registry.c.payment_id == prior_id)).scalar_one_or_none()
+        if owner != order.id:
+            raise ValueError('Canceled invoice history requires reconciliation')
+        seen_ids.add(prior_id)
+        seen_keys.add(prior_key)
+    meta = dict(order.meta)
+    entry = {'invoice': meta.pop('yookassa_test_invoice_v1'),
+             'cancellation': meta.pop(CANCELLATION_KEY),
+             'creation': meta.pop(CREATION_KEY),
+             'confirmation': meta.pop(CHECKOUT_CONFIRMATION_KEY, None)}
+    meta[CANCELLATION_HISTORY_KEY] = [*history, entry]
+    order.meta = meta
+    order.provider_payment_id = None
+    return seen_keys
+
+
 def reserve_test_invoice_creation(db, *, order_id: int, owner_id: int,
                                   account_id: str, quote_digest: str,
                                   return_url: str, confirmed_quote_digest=None,
-                                  confirmation_generation=None, require_active_session=None) -> dict:
+                                  confirmation_generation=None, require_active_session=None,
+                                  retry_canceled_payment_id=None) -> dict:
     """Persist one creation request before provider I/O; no network or payment here."""
     if db.in_transaction():
         raise ValueError('Invoice creation requires a fresh session')
@@ -354,17 +423,24 @@ def reserve_test_invoice_creation(db, *, order_id: int, owner_id: int,
             raise ValueError('Unsupported invoice storage')
         order, money = _prepared_quote(db, order_id=order_id, owner_id=owner_id,
             account_id=account_id, quote_digest=quote_digest, lock=True)
-        if (order.status != 'created' or order.provider_payment_id is not None
-                or 'yookassa_test_invoice_v1' in order.meta
-                or 'yookassa_test_receipt_v1' in order.meta
-                or CANCELLATION_KEY in order.meta):
-            raise ValueError('Order cannot receive an invoice creation attempt')
+        if retry_canceled_payment_id is None:
+            if (order.status != 'created' or order.provider_payment_id is not None
+                    or 'yookassa_test_invoice_v1' in order.meta
+                    or 'yookassa_test_receipt_v1' in order.meta
+                    or CANCELLATION_KEY in order.meta):
+                raise ValueError('Order cannot receive an invoice creation attempt')
+        elif require_active_session is None or confirmed_quote_digest is None or confirmation_generation is None:
+            raise ValueError('Explicit session-bound confirmation required for retry')
         # Order first, then session; logout only locks the session. SQLite already
         # holds BEGIN IMMEDIATE. No session lock survives the reservation commit.
         if require_active_session is not None:
             require_active_session(db)
         confirmation = _checkout_confirmation(order, quote_digest,
             confirmed_quote_digest, confirmation_generation)
+        retired_keys = set()
+        if retry_canceled_payment_id is not None:
+            retired_keys = _archive_canceled_invoice(db, order, account_id=account_id,
+                quote_digest=quote_digest, retry_payment_id=retry_canceled_payment_id)
         now = int(time.time())
         amount = money.minor_units
         expected = {'version': 1, 'account_id': account_id, 'order_id': order_id,
@@ -389,7 +465,10 @@ def reserve_test_invoice_creation(db, *, order_id: int, owner_id: int,
                     or type(record.get('amount_minor')) is not int):
                 raise ValueError('Invoice creation requires reconciliation')
         else:
-            record = {**expected, 'idempotency_key': uuid4().hex, 'reserved_at': now}
+            key = uuid4().hex
+            if key in retired_keys:
+                raise ValueError('Invoice creation requires a new idempotency key')
+            record = {**expected, 'idempotency_key': key, 'reserved_at': now}
             order.meta = {**order.meta, CREATION_KEY: record}
         if confirmation is not None:
             order.meta = {**order.meta, CHECKOUT_CONFIRMATION_KEY: confirmation}
