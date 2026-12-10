@@ -263,7 +263,7 @@ def _confirm_owned_test_payment(payload: BrowserConfirmation, subject: str,
     """Browser may request readback, never supply provider identity or price."""
     from ..models import Child, Order, User
     from ..services.web_test_invoice import confirm_test_invoice
-    from ..services.yookassa_test_readback import VerifiedFullTestRefund
+    from ..services.yookassa_test_readback import VerifiedFullTestRefund, VerifiedTestCancellation
 
     if (not settings.web_yookassa_test_readback_enabled
             or not re.fullmatch(r'[0-9]{1,32}', settings.web_yookassa_test_account_id)
@@ -287,6 +287,13 @@ def _confirm_owned_test_payment(payload: BrowserConfirmation, subject: str,
             secret=settings.web_yookassa_test_secret)
     except VerifiedFullTestRefund:
         return {'order_id': payload.order_id, 'status': 'refunded'}
+    except VerifiedTestCancellation as exc:
+        # The service commits verified cancellation before raising this evidence.
+        # This is not a receipt or permission to create another payment.
+        evidence = exc.cancellation
+        return {'order_id': payload.order_id, 'status': 'canceled',
+                'canceled_payment_id': evidence.payment_id,
+                'checkout_digest': evidence.quote_digest}
     except ValueError:
         raise HTTPException(409, 'Test payment not verified') from None
     # Only an explicitly injected isolated executor may run here. The normal

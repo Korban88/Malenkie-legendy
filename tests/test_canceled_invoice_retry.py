@@ -315,6 +315,23 @@ def test_browser_explicit_retry_requires_owned_session_and_recovers_lost_respons
             client.post('/api/internal/web/parent-session', headers=issuer,
                         json={'parent_subject': subject}).raise_for_status()
             bind_form(client, headers)
+        # A fresh verified GET exposes only the exact cancellation to its owner.
+        # It never creates or rotates a payment or dispatches production.
+        confirm = '/api/web/confirm-test-payment'
+        with monkeypatch.context() as patch:
+            cancellation_reads = _mock_invoice_readback(patch, first, change={
+                'status': 'canceled', 'paid': False, 'refundable': False})
+            assert other.post(confirm, headers=headers,
+                              json={'order_id': first['order_id']}).status_code == 404
+            assert not cancellation_reads
+            verified = owner.post(confirm, headers=headers,
+                                  json={'order_id': first['order_id']})
+            assert verified.status_code == 200, verified.text
+            assert verified.headers['cache-control'] == 'no-store'
+            assert verified.json() == {**proof, 'status': 'canceled'}
+            assert len(cancellation_reads) == 1 and cancellation_reads[0][0] == 'GET'
+        assert not posts and not reads and snapshot(engine, first) == before
+
         assert owner.post(retry, json=proof).status_code == 403
         assert other.post(retry, headers=headers, json=proof).status_code == 404
         assert owner.post(retry, headers=headers, json=body).status_code == 422
