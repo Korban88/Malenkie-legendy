@@ -82,10 +82,16 @@ def claim_payment_identity(conn, orders, registry, *, order_id, provider, paymen
         if owner != order_id:
             raise ValueError('Current payment identity registry mismatch')
         return False
-    result = conn.execute(insert(registry).values(
-        provider=provider, payment_id=payment_id, order_id=order_id)
-        .on_conflict_do_nothing(index_elements=['provider', 'payment_id']))
-    if result.rowcount != 1:
+    statement = insert(registry).values(
+        provider=provider, payment_id=payment_id, order_id=order_id
+    ).on_conflict_do_nothing(index_elements=['provider', 'payment_id'])
+    if conn.dialect.name == 'postgresql':
+        # A driver rowcount for INSERT is not a reliable claim receipt.
+        # RETURNING emits a row only when this transaction inserted the ID.
+        claimed = conn.execute(statement.returning(registry.c.order_id)).scalar_one_or_none() == order_id
+    else:
+        claimed = conn.execute(statement).rowcount == 1
+    if not claimed:
         # Even the same order cannot reuse a historical payment ID.
         raise ValueError('Payment identifier already reserved')
     return True
