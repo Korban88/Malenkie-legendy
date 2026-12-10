@@ -12,7 +12,7 @@ const storage = new Map(), calls = [], queue = [];
 let downloaded = [], navigated = [];
 function load(){
   const elements = Object.fromEntries([...html.matchAll(/\bid="([^"]+)"/g)].map(m=>[m[1],{value:'',hidden:false,disabled:false,textContent:'',children:[],replaceChildren(){this.children=[]},append(x){this.children.push(x)},removeAttribute(k){delete this[k]},addEventListener(k,f){this[k]=f}}]));
-  elements.entry.hidden=true; elements.order.hidden=true; elements.recovery.hidden=true; elements.pay.hidden=true; elements['return-library'].hidden=true; elements['library-download'].hidden=true;
+  elements.entry.hidden=true; elements.order.hidden=true; elements.recovery.hidden=true; elements.pay.hidden=true; elements['retry-payment'].hidden=true; elements['return-library'].hidden=true; elements['library-download'].hidden=true;
   Object.assign(elements.form,{reset(){for(const id of ['name','age','note','animal','color','hobby','place'])elements[id].value='';for(const [id,value] of Object.entries({gender:'neutral',purpose:'bedtime',genre:'magic',art:'watercolor'}))elements[id].value=value;}});
   elements.gender.value='neutral'; elements.purpose.value='bedtime'; elements.genre.value='magic'; elements.art.value='watercolor';
   const docEvents={},windowEvents={}, timers=new Map();let nextTimer=0;
@@ -20,7 +20,7 @@ function load(){
   const clearTimer=id=>timers.delete(id);
   elements.expireLogout=()=>{assert.equal(timers.size,1);const [id,fn]=timers.entries().next().value;timers.delete(id);fn();};
   elements.pendingTimers=()=>timers.size;
-  const document={hidden:false,addEventListener(k,f){docEvents[k]=f},getElementById:id=>elements[id],querySelectorAll:()=>['prepare','accept-recovery','open','pay','confirm','download','logout','profiles-open','profiles-more','profiles-back','books-open','books-more','download-library','return-library'].map(id=>elements[id]),body:{append(){}},createElement(){return {click(){downloaded.push({href:this.href,name:this.download})},remove(){}}}};
+  const document={hidden:false,addEventListener(k,f){docEvents[k]=f},getElementById:id=>elements[id],querySelectorAll:()=>['prepare','accept-recovery','open','pay','confirm','retry-payment','download','logout','profiles-open','profiles-more','profiles-back','books-open','books-more','download-library','return-library'].map(id=>elements[id]),body:{append(){}},createElement(){return {click(){downloaded.push({href:this.href,name:this.download})},remove(){}}}};
   const window={addEventListener(k,f){windowEvents[k]=f},location:{assign(url){navigated.push(url)}}};
   elements.lifecycle={document,docEvents,windowEvents};
   const sessionStorage={getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)};
@@ -534,5 +534,35 @@ async function click(e,id){await e[id].onclick();}
  // The server rejects a corrupted saved snapshot instead of offering payment.
  reply('session-status',{},409);x=load();await tick();assert(x.order.hidden);assert(x.recovery.hidden);
  n=calls.length;await click(x,'open');assert.equal(calls.length,n);
+ // Verified cancellation is evidence, not an automatic retry or a persisted payment ID.
+ storage.clear();storage.set(key,JSON.stringify({request_id:'a'.repeat(32),order_id:31,minor_units:35000}));
+ reply('session-status',verifiedQuote);x=load();await tick();
+ const cancellation={order_id:31,status:'canceled',checkout_digest:'f'.repeat(64),canceled_payment_id:'12345678-1234-1234-1234-123456789abc'};
+ assert(x['retry-payment'].hidden);
+ for(const invalid of [{...cancellation,order_id:32},{...cancellation,checkout_digest:'bad'},{...cancellation,canceled_payment_id:'bad'}]){
+  reply('confirm-test-payment',invalid);await click(x,'confirm');assert(x['retry-payment'].hidden);
+ }
+ n=calls.length;reply('confirm-test-payment',cancellation);await click(x,'confirm');
+ assert.equal(calls.length,n+1);assert(!x['retry-payment'].hidden);assert(x.pay.hidden);
+ assert(!storage.get(key).includes(cancellation.canceled_payment_id));assert(!storage.get(key).includes(cancellation.checkout_digest));
+ reply('retry-test-invoice',{order_id:31,status:'payment_required',payment_url:'https://yoomoney.ru/test-only'});
+ await click(x,'retry-payment');assert(x['retry-payment'].hidden);assert(!x.pay.hidden);
+ assert.deepEqual(calls.at(-1).body,{order_id:31,checkout_digest:cancellation.checkout_digest,canceled_payment_id:cancellation.canceled_payment_id});
+ assert.equal(calls.at(-1).headers['X-Legend-Session-Generation'],'a'.repeat(64));
+ n=calls.length;await click(x,'retry-payment');assert.equal(calls.length,n);
+ // Loss of the retry response cannot trigger a second rotation. Ordinary open resumes the reservation.
+ reply('confirm-test-payment',cancellation);await click(x,'confirm');
+ queue.push({path:'retry-test-invoice',fail:true});await click(x,'retry-payment');assert(x['retry-payment'].hidden);
+ n=calls.length;await click(x,'retry-payment');assert.equal(calls.length,n);
+ reply('open-test-invoice',{order_id:31,status:'verification_required'});await click(x,'open');
+ assert.deepEqual(calls.at(-1).body,{order_id:31,checkout_digest:cancellation.checkout_digest});
+ reply('confirm-test-payment',cancellation);await click(x,'confirm');
+ reply('session-status',verifiedQuote);await x.lifecycle.windowEvents.focus();assert(x['retry-payment'].hidden);
+ n=calls.length;await click(x,'retry-payment');assert.equal(calls.length,n);
+ reply('confirm-test-payment',cancellation);await click(x,'confirm');
+ queue.push({path:'session-status',data:verifiedQuote,generation:'b'.repeat(64)});await x.lifecycle.windowEvents.focus();
+ assert(x['retry-payment'].hidden);n=calls.length;await click(x,'retry-payment');assert.equal(calls.length,n);
+ reply('confirm-test-payment',cancellation);await click(x,'confirm');
+ reply('confirm-test-payment',{order_id:31,status:'refunded'});await click(x,'confirm');assert(x['retry-payment'].hidden);
  assert.equal(queue.length,0);console.log('PASS: existing checkout contracts plus foreground/BFCache revalidation, current invoice before navigation, refund/foreign payment denied, late invoice/PDF discarded, logout remains closed. Node VM, mock DOM/HTTP.');
 })().catch(e=>{console.error(e);process.exitCode=1});
