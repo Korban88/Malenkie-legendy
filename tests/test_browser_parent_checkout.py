@@ -244,7 +244,8 @@ def test_browser_confirm_reserved_test_payment(request, monkeypatch, fixture):
 
 
 def _assert_redelivery_in_fresh_process(engine, tmp_path, origin, stories_dir, images_dir,
-                                        body, selection, story_id, expected_pdf, old_generation):
+                                        body, selection, story_id, expected_pdf, old_generation,
+                                        registry_required=False):
     """Cold process with a new connection pool and cookie jar, using only fixture storage."""
     import hashlib
     import json
@@ -298,6 +299,7 @@ cfg.backend_internal_token = secrets.token_hex(32)
 cfg.web_session_issuer_token = secrets.token_hex(32)
 cfg.web_yookassa_test_creation_enabled = False
 cfg.web_yookassa_test_readback_enabled = False
+cfg.payment_identity_registry_required = p["registry_required"]
 cfg.public_base_url = p["origin"]
 cfg.stories_dir = p["stories_dir"]
 cfg.images_dir = p["images_dir"]
@@ -358,7 +360,7 @@ finally:
                    images_dir=str(images_dir), body=body, selection=selection,
                    story_id=story_id, pdf_size=len(expected_pdf),
                    pdf_digest=hashlib.sha256(expected_pdf).hexdigest(),
-                   old_generation=old_generation)
+                   old_generation=old_generation, registry_required=registry_required)
     # No inherited production credentials or repository .env in the child.
     env = {"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path),
            "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
@@ -373,14 +375,18 @@ finally:
 
 @pytest.mark.parametrize("auto_dispatch,fixture", [
     (mode, fixture)
-    for mode in (False, True, "isolated_recovery", "isolated_page")
+    for mode in (False, True, "isolated_recovery", "isolated_page", "isolated_retry")
     for fixture in ("checkout_engine", "checkout_postgres")
 ] + [pytest.param("isolated_race", "checkout_postgres", id="isolated_race-postgresql")])
 def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeypatch, fixture, tmp_path, auto_dispatch):
     from backend.app.services import yookassa_test_transport as transport
-    from test_web_test_invoice import _mock_invoice_readback, PAYMENT
+    from test_web_test_invoice import _mock_invoice_readback, PAYMENT, OTHER_PAYMENT
 
     engine = request.getfixturevalue(fixture)
+    retry_mode = auto_dispatch == "isolated_retry"
+    if retry_mode:
+        from test_payment_registry_writers import activate, rows
+        activate(engine, monkeypatch)
     cfg = get_settings()
     monkeypatch.setattr(cfg, "backend_internal_token", secrets.token_hex(32))
     monkeypatch.setattr(cfg, "web_session_issuer_token", secrets.token_hex(32))
@@ -414,11 +420,12 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
         assert account_id == "12345"
         posts.append((idempotency_key, request))
         assert request["confirmation"]["return_url"] == origin + "/"
-        saved.update(id=PAYMENT, test=True, amount=request["amount"],
+        payment_id = OTHER_PAYMENT if retry_mode and idempotency_key != posts[0][0] else PAYMENT
+        saved.update(id=payment_id, test=True, amount=request["amount"],
                      recipient={"account_id": account_id}, metadata=request["metadata"],
                      status="pending", paid=False,
                      confirmation={"type": "redirect", "confirmation_url": "https://yoomoney.ru/test"})
-        if len(posts) == 1:
+        if len(posts) == 1 or (retry_mode and len(posts) == 3):
             raise transport.TestTransportRejected("Synthetic lost response")
         return dict(saved)
     def get(self, *, account_id, payment_id):
@@ -521,6 +528,51 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
                 assert readback.json()["checkout_choice"] == {
                     "child_id": profile.json()["child_id"], "story_mode": "new",
                     "source_story_id": None}
+        if retry_mode:
+            from backend.app.services import web_test_invoice as invoice
+            from backend.app.models import Story
+            retry = "/api/web/retry-test-invoice"
+            confirm = "/api/web/confirm-test-payment"
+            download = "/api/web/download-book"
+            assert rows(engine) == {("link", PAYMENT, body["order_id"])}
+            with monkeypatch.context() as patch:
+                cancellation_reads = _mock_invoice_readback(patch, args, change={
+                    "status": "canceled", "paid": False, "refundable": False})
+                assert other.post(confirm, headers=headers, json=body).status_code == 404
+                canceled = client.post(confirm, headers=headers, json=body)
+                assert canceled.status_code == 200, canceled.text
+                assert canceled.json() == {**proof, "status": "canceled",
+                                           "canceled_payment_id": PAYMENT}
+                assert len(cancellation_reads) == 1
+            assert client.post(download, headers=headers, json=body).status_code == 404
+            assert client.post(path, headers=headers, json=proof).status_code == 409
+            assert len(posts) == 2 and not dispatch_attempts
+            retry_proof = {**proof, "canceled_payment_id": PAYMENT}
+            assert other.post(retry, headers=headers, json=retry_proof).status_code == 404
+            assert client.post(retry, headers=headers, json=retry_proof).status_code == 409
+            with Session(engine) as db:
+                order = db.get(Order, body["order_id"])
+                assert order.status == "created" and order.provider_payment_id is None
+                assert db.scalar(select(Story.id).where(Story.order_id == order.id)) is None
+                assert order.meta[invoice.CREATION_KEY]["idempotency_key"] == posts[2][0]
+                history = order.meta[invoice.CANCELLATION_HISTORY_KEY]
+                assert len(history) == 1 and history[0]["invoice"]["payment_id"] == PAYMENT
+            assert posts[0][0] != posts[2][0]
+            assert client.post(retry, headers=headers, json=retry_proof).status_code == 409
+            assert len(posts) == 3 and not dispatch_attempts
+            opened = client.post(path, headers=headers, json=proof)
+            assert opened.status_code == 200, opened.text
+            assert opened.json() == {**body, "status": "payment_required",
+                                     "payment_url": "https://yoomoney.ru/test"}
+            assert posts[2] == posts[3] and len(posts) == 4
+            assert rows(engine) == {("link", PAYMENT, body["order_id"]),
+                                    ("link", OTHER_PAYMENT, body["order_id"])}
+            with Session(engine) as db:
+                order = db.get(Order, body["order_id"])
+                assert order.status == "created" and order.provider_payment_id == OTHER_PAYMENT
+                assert order.meta[invoice.CANCELLATION_HISTORY_KEY] == history
+                assert "yookassa_test_receipt_v1" not in order.meta
+            args["payment_id"] = OTHER_PAYMENT
         saved.update(status="succeeded", paid=True)
         assert client.post(path, headers=headers, json=body).json() == {
             **body, "status": "verification_required"}
@@ -585,7 +637,7 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
             assert not story_service.recover_next_paid_pdf(sessionmaker(bind=engine), allow_web=True)
             assert other.post(confirm_path, headers=headers, json=body).status_code == 404
             assert len(dispatch_attempts) == 1 and calls == []
-            if auto_dispatch in ("isolated_recovery", "isolated_race", "isolated_page"):
+            if auto_dispatch in ("isolated_recovery", "isolated_race", "isolated_page", "isolated_retry"):
                 from backend.app.routers.web_parent_session import recover_isolated_web_order
                 from backend.app.services import yookassa_test_readback as readback_service
                 monkeypatch.setattr(cfg, "web_checkout_origin", origin)
@@ -682,7 +734,7 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
             client.post("/api/internal/web/parent-session", headers=issuer,
                         json={"parent_subject": "1"*32}).raise_for_status()
             bind_form(client, headers)
-            if auto_dispatch not in ("isolated_recovery", "isolated_race", "isolated_page"):
+            if auto_dispatch not in ("isolated_recovery", "isolated_race", "isolated_page", "isolated_retry"):
                 failed = client.post(confirm_path, headers=headers, json=body)
                 assert failed.status_code == 503, failed.text
                 assert failed.headers["cache-control"] == "no-store"
@@ -724,7 +776,7 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
                 story_service.dispatch_verified_web_order(
                     db, order_id=body["order_id"], owner_id=args["owner_id"],
                     generate=story_service.generate_story)
-        assert len(posts) == 2
+        assert len(posts) == (4 if retry_mode else 2)
         with Session(engine) as db:
             assert not story_service.dispatch_verified_web_order(
                 db, order_id=body["order_id"], owner_id=args["owner_id"],
@@ -830,7 +882,14 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
         assert client.post(download, headers=headers, json=body).content == first.content
         _assert_redelivery_in_fresh_process(engine, tmp_path, origin, stories_dir, images_dir,
             body, {"child_id": profile.json()["child_id"]}, saved_id, first.content,
-            client.headers[FORM_GENERATION_HEADER])
+            client.headers[FORM_GENERATION_HEADER], registry_required=retry_mode)
+        if retry_mode:
+            with Session(engine) as db:
+                order = db.get(Order, body["order_id"])
+                assert order.meta[invoice.CANCELLATION_HISTORY_KEY] == history
+                assert order.meta["yookassa_test_receipt_v1"]["payment_id"] == OTHER_PAYMENT
+            assert rows(engine) == {("link", PAYMENT, body["order_id"]),
+                                    ("link", OTHER_PAYMENT, body["order_id"])}
         # The family library must use the same verified receipt and file gate
         # as download, not only the legacy paid/status markers.
         library = "/api/web/books"
