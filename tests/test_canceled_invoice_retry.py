@@ -232,3 +232,140 @@ def test_retry_creation_recovers_lost_post_without_rotating_twice(prepared, monk
     assert meta[invoice.CANCELLATION_HISTORY_KEY] == rotated[2][invoice.CANCELLATION_HISTORY_KEY]
     assert history == {('link', PAYMENT, first['order_id']), ('link', OTHER_PAYMENT, first['order_id'])}
     assert 'yookassa_test_receipt_v1' not in meta
+
+
+def test_browser_explicit_retry_requires_owned_session_and_recovers_lost_response(prepared, monkeypatch):
+    """Use the mounted browser route and real reservation, with synthetic provider I/O."""
+    import secrets
+    import time
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from sqlalchemy import update
+    from backend.app.db import get_db
+    from backend.app.models import User
+    from backend.app.routers.web_parent_session import (
+        COOKIE, FORM_GENERATION_HEADER, ParentSession, _digest, make_parent_router,
+    )
+    from backend.app.services import yookassa_test_creation as creation
+    from backend.app.services import yookassa_test_transport as transport
+    from test_browser_parent_checkout import bind_form
+
+    engine, (first, second) = prepared
+    ParentSession.__table__.create(engine, checkfirst=True)
+    with Session(engine) as db:
+        db.get(User, first['owner_id']).external_id = 'web:' + '1' * 32
+        db.get(User, second['owner_id']).external_id = 'web:' + '2' * 32
+        db.commit()
+    activate(engine, monkeypatch)
+    with Session(engine) as db:
+        old = invoice.reserve_test_invoice_creation(db, **args(first))
+    cancel(engine, first, monkeypatch, old)
+    before = snapshot(engine, first)
+    cfg = get_settings()
+    monkeypatch.setattr(cfg, 'backend_internal_token', secrets.token_hex(32))
+    monkeypatch.setattr(cfg, 'web_session_issuer_token', secrets.token_hex(32))
+    monkeypatch.setattr(cfg, 'web_yookassa_test_creation_enabled', True)
+    monkeypatch.setattr(cfg, 'web_yookassa_test_readback_enabled', True)
+    monkeypatch.setattr(cfg, 'web_yookassa_test_account_id', first['account_id'])
+    monkeypatch.setattr(cfg, 'web_yookassa_test_secret', 'test_' + secrets.token_hex(16))
+    origin = 'https://checkout.invalid'
+    app = FastAPI()
+    app.include_router(make_parent_router(origin))
+
+    def dependency():
+        with Session(engine) as db:
+            yield db
+
+    app.dependency_overrides[get_db] = dependency
+    posts, reads = [], []
+    saved = {}
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('Unexpected external provider call')
+
+    monkeypatch.setattr(transport.http.client, 'HTTPSConnection', forbidden)
+
+    def post(self, *, account_id, idempotency_key, request):
+        assert account_id == first['account_id']
+        assert request['confirmation']['return_url'] == origin + '/'
+        posts.append((idempotency_key, request))
+        saved.update(id=OTHER_PAYMENT, test=True, amount=request['amount'],
+                     recipient={'account_id': account_id}, metadata=request['metadata'],
+                     status='pending', paid=False,
+                     confirmation={'type': 'redirect', 'confirmation_url': 'https://yoomoney.ru/test'})
+        if len(posts) == 1:
+            raise transport.TestTransportRejected('Synthetic lost response')
+        return dict(saved)
+
+    def get(self, *, account_id, payment_id):
+        reads.append((account_id, payment_id))
+        return dict(saved)
+
+    monkeypatch.setattr(transport.TestShopTransport, 'post_test_payment', post)
+    monkeypatch.setattr(transport.TestShopTransport, 'get_test_payment', get)
+    headers = {'Origin': origin}
+    issuer = {'X-Legend-Web-Issuer-Key': cfg.web_session_issuer_token}
+    body = {'order_id': first['order_id'], 'checkout_digest': first['quote_digest']}
+    proof = {**body, 'canceled_payment_id': PAYMENT}
+    retry = '/api/web/retry-test-invoice'
+    ordinary = '/api/web/open-test-invoice'
+    with TestClient(app, base_url=origin) as owner, TestClient(app, base_url=origin) as other:
+        assert owner.post(retry, headers=headers, json=proof).status_code == 401
+        for client, subject in ((owner, '1' * 32), (other, '2' * 32)):
+            client.post('/api/internal/web/parent-session', headers=issuer,
+                        json={'parent_subject': subject}).raise_for_status()
+            bind_form(client, headers)
+        assert owner.post(retry, json=proof).status_code == 403
+        assert other.post(retry, headers=headers, json=proof).status_code == 404
+        assert owner.post(retry, headers=headers, json=body).status_code == 422
+        assert owner.post(retry, headers=headers, json={**proof, 'amount': 1}).status_code == 422
+        assert owner.post(retry, headers=headers, json={**proof, 'canceled_payment_id': OTHER_PAYMENT}).status_code == 409
+        assert owner.post(retry, headers=headers, json={**proof, 'checkout_digest': '0' * 64}).status_code == 409
+        assert owner.post(retry, headers={**headers, FORM_GENERATION_HEADER: '0' * 64}, json=proof).status_code == 401
+        assert owner.post(ordinary, headers=headers, json=proof).status_code == 422
+        assert owner.post(ordinary, headers=headers, json=body).status_code == 409
+        assert not posts and not reads and snapshot(engine, first) == before
+
+        key = _digest(owner.cookies.get(COOKIE))
+        reserve = creation.reserve_test_invoice_creation
+
+        def revoke_before_reserve(db, **kwargs):
+            with Session(engine) as concurrent:
+                concurrent.execute(update(ParentSession).where(ParentSession.digest == key)
+                                   .values(revoked_at=int(time.time())))
+                concurrent.commit()
+            return reserve(db, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(creation, 'reserve_test_invoice_creation', revoke_before_reserve)
+            assert owner.post(retry, headers=headers, json=proof).status_code == 401
+        assert not posts and not reads and snapshot(engine, first) == before
+        owner.post('/api/internal/web/parent-session', headers=issuer,
+                   json={'parent_subject': '1' * 32}).raise_for_status()
+        generation = bind_form(owner, headers)
+
+        # The first network response is lost after the new reservation commits.
+        assert owner.post(retry, headers=headers, json=proof).status_code == 409
+        status, current, meta, registry = snapshot(engine, first)
+        assert status == 'created' and current is None and registry == before[3]
+        assert meta[invoice.CREATION_KEY]['idempotency_key'] != old['idempotency_key']
+        assert meta[invoice.CHECKOUT_CONFIRMATION_KEY]['session_generation'] == generation
+        history = meta[invoice.CANCELLATION_HISTORY_KEY]
+        assert len(history) == 1 and history[0]['invoice']['payment_id'] == PAYMENT
+        assert owner.post(retry, headers=headers, json=proof).status_code == 409
+        assert len(posts) == 1 and not reads
+        opened = owner.post(ordinary, headers=headers, json=body)
+        assert opened.status_code == 200, opened.text
+        assert opened.json() == {'order_id': first['order_id'], 'status': 'payment_required',
+                                 'payment_url': 'https://yoomoney.ru/test'}
+        assert opened.headers['cache-control'] == 'no-store'
+        assert len(posts) == 2 and posts[0] == posts[1] and not reads
+        assert owner.post(retry, headers=headers, json=proof).status_code == 409
+        assert owner.post(ordinary, headers=headers, json=body).status_code == 200
+        assert reads == [(first['account_id'], OTHER_PAYMENT)] and len(posts) == 2
+        status, current, meta, registry = snapshot(engine, first)
+        assert status == 'created' and current == OTHER_PAYMENT
+        assert meta[invoice.CANCELLATION_HISTORY_KEY] == history
+        assert registry == {('link', PAYMENT, first['order_id']),
+                            ('link', OTHER_PAYMENT, first['order_id'])}
+        assert 'yookassa_test_receipt_v1' not in meta

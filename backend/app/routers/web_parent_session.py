@@ -253,6 +253,11 @@ class BrowserInvoiceOpen(BrowserConfirmation):
     checkout_digest: str | None = Field(default=None, pattern=r'^[a-f0-9]{64}$')
 
 
+class BrowserInvoiceRetry(BrowserConfirmation):
+    checkout_digest: str = Field(pattern=r'^[a-f0-9]{64}$')
+    canceled_payment_id: str = Field(pattern=r'^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$')
+
+
 def _confirm_owned_test_payment(payload: BrowserConfirmation, subject: str,
                                 db: Session, settings, *, test_generate=None) -> dict:
     """Browser may request readback, never supply provider identity or price."""
@@ -300,9 +305,10 @@ def _confirm_owned_test_payment(payload: BrowserConfirmation, subject: str,
     return {'order_id': payload.order_id, 'status': 'paid'}
 
 
-def _open_owned_test_invoice(payload: BrowserInvoiceOpen, subject: str,
+def _open_owned_test_invoice(payload: BrowserInvoiceOpen | BrowserInvoiceRetry, subject: str,
                              db: Session, settings, origin: str, *,
-                             confirmation_generation: str, require_active_session) -> dict:
+                             confirmation_generation: str, require_active_session,
+                             retry_canceled_payment_id: str | None = None) -> dict:
     """Open or recover a test invoice using only trusted server parameters."""
     from ..models import Child, Order, User
     from ..services.yookassa_test_creation import (
@@ -333,6 +339,8 @@ def _open_owned_test_invoice(payload: BrowserInvoiceOpen, subject: str,
     bound = (order.provider_payment_id is not None
              or isinstance(meta, dict) and 'yookassa_test_invoice_v1' in meta)
     db.rollback()
+    if retry_canceled_payment_id is not None and (status != 'created' or not bound):
+        raise HTTPException(409, 'Test invoice requires reconciliation')
     if status == 'refunded':
         return {'order_id': payload.order_id, 'status': 'refunded'}
     if status not in ('created', 'paid') or (status == 'paid' and not bound):
@@ -340,7 +348,7 @@ def _open_owned_test_invoice(payload: BrowserInvoiceOpen, subject: str,
     args = dict(order_id=payload.order_id, owner_id=owner_id,
                 account_id=settings.web_yookassa_test_account_id, quote_digest=digest)
     try:
-        if bound:
+        if bound and retry_canceled_payment_id is None:
             invoice = resume_bound_test_invoice(db, **args,
                 get_test_payment=transport.get_test_payment)
         else:
@@ -348,11 +356,13 @@ def _open_owned_test_invoice(payload: BrowserInvoiceOpen, subject: str,
             # Reservation rechecks both digests under its writer lock.
             if payload.checkout_digest is None:
                 raise ValueError('Explicit checkout confirmation required')
+            retry = ({'retry_canceled_payment_id': retry_canceled_payment_id}
+                     if retry_canceled_payment_id is not None else {})
             invoice = create_reserved_test_invoice(db, **args,
                 return_url=origin + '/', post_test_payment=transport.post_test_payment,
                 confirmed_quote_digest=payload.checkout_digest,
                 confirmation_generation=confirmation_generation,
-                require_active_session=require_active_session)
+                require_active_session=require_active_session, **retry)
     except ValueError:
         raise HTTPException(409, 'Test invoice requires reconciliation') from None
     result = {'order_id': payload.order_id, 'status': 'verification_required'}
@@ -550,6 +560,19 @@ def make_parent_router(origin: str, *, test_generate=None) -> APIRouter:
             confirmation_generation=_form_generation(session_key),
             require_active_session=lambda active_db: _require_active_session_for_reservation(
                 active_db, session_key, subject))
+        response.headers['Cache-Control'] = 'no-store'
+        return result
+
+    @router.post('/api/web/retry-test-invoice', dependencies=[Depends(same_origin)])
+    def retry_invoice(payload: BrowserInvoiceRetry, request: Request, response: Response,
+                      db: Session = Depends(get_db)):
+        subject = _subject(request, db, bind_form=True)
+        session_key = _session_key(request)
+        result = _open_owned_test_invoice(payload, subject, db, get_settings(), origin,
+            confirmation_generation=_form_generation(session_key),
+            require_active_session=lambda active_db: _require_active_session_for_reservation(
+                active_db, session_key, subject),
+            retry_canceled_payment_id=payload.canceled_payment_id)
         response.headers['Cache-Control'] = 'no-store'
         return result
 
