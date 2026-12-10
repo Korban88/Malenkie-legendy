@@ -42,3 +42,50 @@ def backfill_payment_identities(conn, orders, registry):
         or_(registry.c.order_id.is_(None), registry.c.order_id != orders.c.id)).limit(1)
     if conn.execute(mismatch).first() is not None:
         raise ValueError('Payment identity ownership conflict')
+
+
+def claim_payment_identity(conn, orders, registry, *, order_id, provider, payment_id):
+    """Reserve a new ID, or validate an exact replay of the current binding.
+
+    Call before assigning provider_payment_id, in the same transaction as the
+    order write. Caller must hold BEGIN IMMEDIATE on SQLite; on PostgreSQL
+    this also locks the order row. Backfill must have completed before use.
+    Caller owns authorization, state/receipt checks, and commit/rollback.
+    Never use a successful claim alone as evidence of payment.
+    """
+    if (type(order_id) is not int or order_id <= 0
+            or not isinstance(provider, str) or not provider or len(provider) > 64
+            or not isinstance(payment_id, str) or not payment_id or len(payment_id) > 128
+            or any(value != value.strip() or any(ord(c) < 32 or ord(c) == 127 for c in value)
+                   for value in (provider, payment_id))):
+        raise ValueError('Invalid payment identity')
+    if not conn.in_transaction():
+        raise ValueError('Payment identity claim requires a transaction')
+    query = select(orders.c.provider_payment_id).where(
+        orders.c.id == order_id, orders.c.provider == provider)
+    if conn.dialect.name == 'postgresql':
+        query = query.with_for_update()
+        insert = pg_insert
+    elif conn.dialect.name == 'sqlite':
+        insert = sqlite_insert
+    else:
+        raise ValueError('Unsupported payment identity storage')
+    order = conn.execute(query).one_or_none()
+    if order is None:
+        raise ValueError('Order unavailable for payment identity claim')
+    current = order[0]
+    if current is not None:
+        if current != payment_id:
+            raise ValueError('Current payment identity cannot change')
+        owner = conn.execute(select(registry.c.order_id).where(
+            registry.c.provider == provider, registry.c.payment_id == payment_id)).scalar_one_or_none()
+        if owner != order_id:
+            raise ValueError('Current payment identity registry mismatch')
+        return False
+    result = conn.execute(insert(registry).values(
+        provider=provider, payment_id=payment_id, order_id=order_id)
+        .on_conflict_do_nothing(index_elements=['provider', 'payment_id']))
+    if result.rowcount != 1:
+        # Even the same order cannot reuse a historical payment ID.
+        raise ValueError('Payment identifier already reserved')
+    return True

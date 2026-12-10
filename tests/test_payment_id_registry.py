@@ -85,3 +85,85 @@ def test_backfill_does_not_commit_caller_transaction(registry_setup):
     e, o, r, _ = registry_setup
     run_backfill(e, o, r, rollback=True)
     assert identities(e, r) == set()
+
+
+def claim_and_bind(engine, orders, registry, order_id, payment_id, *, provider='link', rollback=False):
+    from backend.app.services.payment_id_registry import claim_payment_identity
+    with engine.connect() as conn:
+        if conn.dialect.name == 'sqlite':
+            conn.exec_driver_sql('BEGIN IMMEDIATE')
+        else:
+            conn.begin()
+        try:
+            created = claim_payment_identity(conn, orders, registry,
+                order_id=order_id, provider=provider, payment_id=payment_id)
+            if created:
+                result = conn.execute(orders.update().where(
+                    orders.c.id == order_id, orders.c.provider_payment_id.is_(None)
+                ).values(provider_payment_id=payment_id))
+                assert result.rowcount == 1
+            if rollback:
+                conn.rollback()
+            else:
+                conn.commit()
+            return created
+        except BaseException:
+            conn.rollback()
+            raise
+
+
+def test_claim_new_and_current_replay(registry_setup):
+    e, o, r, (a, b, c) = registry_setup
+    run_backfill(e, o, r)
+    assert claim_and_bind(e, o, r, b, 'new') is True
+    assert claim_and_bind(e, o, r, b, 'new') is False
+    assert identities(e, r) == {('link', 'a', a), ('link', 'new', b), ('stars', 'a', c)}
+
+
+@pytest.mark.parametrize('same_owner', [True, False])
+def test_claim_historical_id_rejected(registry_setup, same_owner):
+    e, o, r, (a, b, c) = registry_setup
+    run_backfill(e, o, r)
+    # Simulate a future rotation only in the synthetic database.
+    with e.begin() as conn:
+        conn.execute(o.update().where(o.c.id == a).values(provider_payment_id=None))
+    with pytest.raises(ValueError, match='already reserved'):
+        claim_and_bind(e, o, r, a if same_owner else b, 'a')
+    assert identities(e, r) == {('link', 'a', a), ('stars', 'a', c)}
+
+
+def test_claim_rolls_back_with_order(registry_setup):
+    e, o, r, (a, b, c) = registry_setup
+    run_backfill(e, o, r)
+    assert claim_and_bind(e, o, r, b, 'new', rollback=True) is True
+    assert identities(e, r) == {('link', 'a', a), ('stars', 'a', c)}
+    assert claim_and_bind(e, o, r, b, 'new') is True
+
+
+@pytest.mark.parametrize('wrong_owner', [True, False])
+def test_claim_current_registry_mismatch(registry_setup, wrong_owner):
+    e, o, r, (a, b, _) = registry_setup
+    if wrong_owner:
+        with e.begin() as conn:
+            conn.execute(r.insert().values(provider='link', payment_id='a', order_id=b))
+    with pytest.raises(ValueError, match='registry mismatch'):
+        claim_and_bind(e, o, r, a, 'a')
+
+
+def test_claim_current_cannot_change(registry_setup):
+    e, o, r, (a, _, c) = registry_setup
+    run_backfill(e, o, r)
+    with pytest.raises(ValueError, match='cannot change'):
+        claim_and_bind(e, o, r, a, 'new')
+    assert identities(e, r) == {('link', 'a', a), ('stars', 'a', c)}
+
+
+def test_claim_provider_namespace(registry_setup):
+    e, o, r, (a, b, c) = registry_setup
+    run_backfill(e, o, r)
+    with e.begin() as conn:
+        conn.execute(o.update().where(o.c.id == c).values(provider_payment_id=None))
+    assert claim_and_bind(e, o, r, b, 'different') is True
+    assert claim_and_bind(e, o, r, c, 'different', provider='stars') is True
+    assert identities(e, r) == {('link', 'a', a), ('stars', 'a', c),
+                               ('link', 'different', b), ('stars', 'different', c)}
