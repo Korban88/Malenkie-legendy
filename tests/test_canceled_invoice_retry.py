@@ -129,3 +129,62 @@ def test_second_cancellation_preserves_first(prepared, monkeypatch):
     assert len({old['idempotency_key'], second['idempotency_key'], third['idempotency_key']}) == 3
     assert [entry['invoice']['payment_id'] for entry in meta[invoice.CANCELLATION_HISTORY_KEY]] == [PAYMENT, OTHER_PAYMENT]
     assert history == {('link', PAYMENT, first['order_id']), ('link', OTHER_PAYMENT, first['order_id'])}
+
+
+@pytest.mark.parametrize('reply', ['success', 'canceled', 'refunded'])
+@pytest.mark.parametrize('bind_replacement', [False, True])
+def test_late_provider_readback_after_real_retry(prepared, monkeypatch, reply, bind_replacement):
+    """The provider reply began on OLD; another session actually retires OLD."""
+    engine, (first, _) = prepared
+    activate(engine, monkeypatch)
+    with Session(engine) as db:
+        old = invoice.reserve_test_invoice_creation(db, **args(first))
+    cancel(engine, first, monkeypatch, old)
+    before = snapshot(engine, first)
+    fresh = {**first, 'payment_id': OTHER_PAYMENT}
+    after_rotation = []
+
+    def rotate():
+        assert not after_rotation
+        with Session(engine) as db:
+            new = invoice.reserve_test_invoice_creation(
+                db, **args(first), retry_canceled_payment_id=PAYMENT)
+        assert new['idempotency_key'] != old['idempotency_key']
+        if bind_replacement:
+            with Session(engine) as db:
+                invoice.bind_test_invoice(db, **fresh, creation_reservation=new)
+        after_rotation.append((new, snapshot(engine, first)))
+
+    changes = {
+        'success': {},
+        'canceled': {'status': 'canceled', 'paid': False, 'refundable': False},
+        'refunded': {'refunded_amount': {'value': '350.00', 'currency': 'RUB'}},
+    }
+    calls = _mock_invoice_readback(monkeypatch, first, change=changes[reply], callback=rotate)
+    with pytest.raises(ValueError, match=(
+            'Invoice changed during provider readback' if bind_replacement
+            else 'Reserved invoice unavailable')):
+        _confirm_reserved(engine, first)
+    assert len(calls) == 1 and calls[0][0] == 'GET' and calls[0][1].endswith(PAYMENT)
+    assert len(after_rotation) == 1
+    new, rotated = after_rotation[0]
+    assert snapshot(engine, first) == rotated
+    status, payment_id, meta, history = rotated
+    assert status == 'created' and payment_id == (OTHER_PAYMENT if bind_replacement else None)
+    assert meta[invoice.CANCELLATION_HISTORY_KEY][0]['invoice'] == before[2]['yookassa_test_invoice_v1']
+    assert history == ({('link', PAYMENT, first['order_id']), ('link', OTHER_PAYMENT, first['order_id'])}
+                       if bind_replacement else before[3])
+    assert not any(key in meta for key in ('yookassa_test_receipt_v1', invoice.CANCELLATION_KEY,
+                                           'yookassa_test_full_refund_v1', invoice.RUB_PRODUCTION_KEY))
+
+    if not bind_replacement:
+        with Session(engine) as db:
+            invoice.bind_test_invoice(db, **fresh, creation_reservation=new)
+    fresh_calls = _mock_invoice_readback(monkeypatch, fresh)
+    _confirm_reserved(engine, fresh)
+    assert len(fresh_calls) == 1 and fresh_calls[0][1].endswith(OTHER_PAYMENT)
+    status, payment_id, current, history = snapshot(engine, first)
+    assert status == 'paid' and payment_id == OTHER_PAYMENT
+    assert current['yookassa_test_receipt_v1']['payment_id'] == OTHER_PAYMENT
+    assert current[invoice.CANCELLATION_HISTORY_KEY] == meta[invoice.CANCELLATION_HISTORY_KEY]
+    assert history == {('link', PAYMENT, first['order_id']), ('link', OTHER_PAYMENT, first['order_id'])}
