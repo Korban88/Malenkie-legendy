@@ -6,6 +6,25 @@ const {webcrypto,createHash} = require('node:crypto');
 // Compute real SHA-256 synchronously inside the mock for deterministic lifecycle scheduling.
 const cryptoMock={randomUUID:()=>webcrypto.randomUUID(),subtle:{digest:async (algorithm,bytes)=>{assert.equal(algorithm,'SHA-256');return Uint8Array.from(createHash('sha256').update(bytes).digest()).buffer;}}};
 const html = fs.readFileSync(require('node:path').join(__dirname,'closed-checkout.html'),'utf8');
+// Static WCAG 2.2 non-text contrast: the empty field must be recognizable on both backgrounds.
+function checkFieldContrast(html){
+ const style=html.match(/<style>([\s\S]*?)<\/style>/)?.[1];
+ if(!style)throw Error('missing stylesheet');
+ const rule=style.match(/(?:^|})\s*input,select,textarea\s*\{([^}]+)\}/)?.[1];
+ const border=rule?.match(/(?:^|;)border:1px solid (#[\da-f]{6})(?:;|$)/i)?.[1];
+ const bg=rule?.match(/(?:^|;)background:(#[\da-f]{3,6})(?:;|$)/i)?.[1];
+ const paper=style.match(/--paper:(#[\da-f]{6})(?:;|})/i)?.[1];
+ if(!border||!bg||!paper)throw Error('missing field or surrounding color');
+ function luminance(hex){
+  let s=hex.slice(1);if(s.length===3)s=s.split('').map(c=>c+c).join('');
+  const channels=s.match(/../g).map(c=>parseInt(c,16)/255).map(c=>c<=0.04045?c/12.92:((c+0.055)/1.055)**2.4);
+  return channels[0]*0.2126+channels[1]*0.7152+channels[2]*0.0722;
+ }
+ const ratios=[bg,paper].map(c=>{const x=luminance(border),y=luminance(c);return (Math.max(x,y)+0.05)/(Math.min(x,y)+0.05)});
+ if(ratios.some(r=>r<3))throw Error('Field border contrast below 3:1: '+ratios.map(r=>r.toFixed(4)).join(', '));
+ return ratios;
+}
+checkFieldContrast(html);
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 const key = 'legendkids.closed.checkout.v1';
 const storage = new Map(), calls = [], queue = [];
