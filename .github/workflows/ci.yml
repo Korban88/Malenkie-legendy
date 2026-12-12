@@ -51,6 +51,10 @@ jobs:
           node-version: "22"
       - name: Closed checkout client logic (mock DOM and HTTP)
         run: node prototype/test_closed_checkout.cjs
+      - name: Real browser, loopback HTTPS and isolated PostgreSQL (no payments)
+        run: |
+          python -m pip install --disable-pip-version-check "playwright==1.57.0"
+          python -m pytest -q tests/browser_https_checkout.py
       - name: Syntax compile
         run: python -m compileall -q backend bot tests
       - name: Unit and service regression tests
