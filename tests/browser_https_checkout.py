@@ -276,9 +276,12 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
     from backend.app.routers.web_parent_session import COOKIE, make_configured_parent_router
     from backend.app.services import pdf_service, story_service
     from e2e_pdf_smoke import CHAPTERS, _synthetic_image
+    from test_payment_registry_writers import activate, rows
 
     assert os.environ.get('LEGENDKIDS_TEST_POSTGRES_DSN'), 'Dedicated CI PostgreSQL is required'
     engine = request.getfixturevalue('checkout_postgres')
+    # Explicit migration and activation are mandatory for cancellation rotation.
+    activate(engine, monkeypatch)
     cfg = get_settings()
     images_dir, stories_dir = tmp_path / 'images', tmp_path / 'books'
     images_dir.mkdir()
@@ -413,13 +416,15 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
             assert canceled.ok and canceled.json()['status'] == 'canceled'
             expect(page.locator('#retry-payment')).to_be_visible()
             retried = click_response(page, 'retry-payment', 'retry-test-invoice')
-            assert retried.ok and retried.json()['status'] == 'payment_required'
+            assert retried.ok, (retried.status, retried.text())
+            assert retried.json()['status'] == 'payment_required'
             expect(page.locator('#pay')).to_be_visible()
             assert len(shop.payments) == 2
             second = next(pid for pid in shop.payments if pid != first)
             shop.payments[second].update(status='succeeded', paid=True, refundable=True)
             paid = click_response(page, 'confirm', 'confirm-test-payment')
-            assert paid.ok and paid.json() == {'order_id': order_id, 'status': 'paid'}
+            assert paid.ok, (paid.status, paid.text())
+            assert paid.json() == {'order_id': order_id, 'status': 'paid'}
             expect(page.locator('#status')).to_contain_text('Оплата подтверждена')
             assert len(generations) == 1 and image_calls == [5]
 
@@ -460,6 +465,7 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
                 assert db.get(Order, order_id).status == 'refunded'
             assert len(generations) == 1 and image_calls == [5]
             assert len(shop.payments) == 2 and shop.closed == len(shop.calls)
+            assert rows(engine) == {('link', first, order_id), ('link', second, order_id)}
             owner.close()
         finally:
             browser.close()
