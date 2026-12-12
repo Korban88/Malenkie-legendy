@@ -282,7 +282,121 @@ class ObserveCheckoutFailure:
         await self.app(scope, receive, observe)
 
 
-@pytest.mark.parametrize('interrupt_dispatch', [False, True], ids=['normal', 'recover-paid'])
+
+def recover_in_fresh_process(engine, cfg, order_id, owner_id):
+    """Start a clean interpreter; only durable DB and media paths cross the boundary."""
+    import sys
+    from sqlalchemy import text
+    with engine.connect() as conn:
+        schema = conn.scalar(text('SELECT current_schema()'))
+    payload = {
+        'schema': schema, 'order_id': order_id, 'owner_id': owner_id,
+        'settings': {key: getattr(cfg, key) for key in (
+            'backend_internal_token', 'web_session_issuer_token',
+            'public_base_url', 'web_checkout_origin', 'images_dir', 'stories_dir',
+        )},
+    }
+    child = subprocess.run(
+        [sys.executable, '-c',
+         'import sys; sys.path.insert(0, sys.argv[1]); '
+         'from browser_https_checkout import fresh_recovery_worker; fresh_recovery_worker()',
+         str(Path(__file__).resolve().parent)],
+        input=json.dumps(payload), text=True, capture_output=True, timeout=30,
+        cwd=Path(__file__).resolve().parents[1],
+    )
+    assert child.returncode == 0, (child.returncode, child.stdout, child.stderr)
+    reports = [line.removeprefix('RECOVERY_RESULT ') for line in child.stdout.splitlines()
+               if line.startswith('RECOVERY_RESULT ')]
+    assert len(reports) == 1
+    result = json.loads(reports[0])
+    assert result['pid'] != os.getpid()
+    print('FRESH_RECOVERY ' + json.dumps(result), flush=True)
+    return result
+
+
+def fresh_recovery_worker():
+    """Only invoked by the isolated test above, never by product startup."""
+    import re
+    import sys
+    import uuid
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.orm import Session
+    from backend.app.config import get_settings
+    from backend.app import book_release
+    from backend.app.routers.web_parent_session import recover_isolated_web_order
+    from backend.app.services import pdf_service, story_service
+    from e2e_pdf_smoke import CHAPTERS, _synthetic_image
+
+    payload = json.load(sys.stdin)
+    url = make_url(os.environ['LEGENDKIDS_TEST_POSTGRES_DSN'])
+    schema = payload['schema']
+    assert (url.drivername == 'postgresql+psycopg'
+            and url.host in ('localhost', '127.0.0.1')
+            and url.username == 'legendkids_test' and url.database == 'legendkids_test'
+            and not url.query and re.fullmatch(r'lk_checkout_[0-9a-f]{32}', schema))
+    engine = create_engine(url, connect_args={
+        'options': f'-csearch_path={schema} -cstatement_timeout=15000',
+    })
+    cfg = get_settings()
+    generations, images, dispatches = [], [], []
+    def forbidden(*args, **kwargs):
+        raise AssertionError('No provider HTTP during fresh recovery')
+    def synthetic_text(payload):
+        generations.append(1)
+        return {'title': 'Синтетическая книга', 'story_text': '\n\n'.join(
+            heading + '\n\n' + paragraph for heading, paragraph in CHAPTERS),
+            'image_prompts': ['test'] * 5, 'recap': ['Событие'],
+            'memory': {'landmark': 'Метка'}, 'next_hook': 'Кто оставил фонарь?'}
+    def synthetic_images(**kwargs):
+        images.append(kwargs['count'])
+        assert kwargs['count'] == 5
+        urls = []
+        for slot in range(5):
+            name = uuid.uuid4().hex + '.png'
+            _synthetic_image(Path(cfg.images_dir) / name, slot)
+            urls.append(cfg.public_base_url + '/files/images/' + name)
+        return urls, None
+    def generate(db, data):
+        dispatches.append(data['order_id'])
+        return story_service.generate_story(db, data)
+    try:
+        with engine.connect() as conn:
+            assert conn.scalar(text('SELECT current_schema()')) == schema
+        with pytest.MonkeyPatch.context() as mp:
+            for key, value in payload['settings'].items():
+                assert key in ('backend_internal_token', 'web_session_issuer_token',
+                               'public_base_url', 'web_checkout_origin', 'images_dir', 'stories_dir')
+                mp.setattr(cfg, key, value)
+            for key, value in {
+                'web_yookassa_test_creation_enabled': True,
+                'web_yookassa_test_readback_enabled': True,
+                'web_yookassa_test_account_id': ACCOUNT,
+                'web_yookassa_test_secret': SECRET,
+                'payment_identity_registry_required': True,
+                'openrouter_api_key': '', 'openai_api_key': '',
+                'together_api_key': '', 'stability_api_key': '',
+            }.items():
+                mp.setattr(cfg, key, value)
+            mp.setattr(http.client, 'HTTPSConnection', forbidden)
+            mp.setattr(pdf_service, 'settings', cfg)
+            mp.setattr(book_release, 'get_settings', lambda: cfg)
+            mp.setattr(story_service, 'generate_story_payload', synthetic_text)
+            mp.setattr(story_service, 'generate_images', synthetic_images)
+            mp.setattr(story_service, 'generate_pdf', pdf_service.generate_pdf)
+            recovered = recover_isolated_web_order(
+                cfg, lambda: Session(engine), order_id=payload['order_id'],
+                owner_id=payload['owner_id'], test_generate=generate)
+        print('RECOVERY_RESULT ' + json.dumps({
+            'pid': os.getpid(), 'recovered': recovered, 'generations': len(generations),
+            'images': images, 'dispatches': dispatches,
+        }), flush=True)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize('interrupt_dispatch', [False, True, 'fresh-process'],
+                         ids=['normal', 'recover-paid', 'recover-fresh-process'])
 def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path, interrupt_dispatch):
     """Actual Chromium, configured product router, PostgreSQL and PDF renderer.
 
@@ -325,6 +439,8 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
     monkeypatch.setattr(http.client, 'HTTPSConnection', shop.connect)
     generations, image_calls = [], []
     dispatch_attempts = []
+    fresh_process = interrupt_dispatch == 'fresh-process'
+    fresh_reports = []
     failure_responses = Queue()
 
     def isolated_generate(db, payload):
@@ -501,12 +617,25 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
                 stage('durable paid snapshot verified')
                 assert direct_status(page, 'download-book', order_id) == 404
                 stage('interrupted download denied; recovery begins')
-                assert recover_isolated_web_order(cfg, lambda: Session(engine),
-                    order_id=order_id, owner_id=owner_id, test_generate=isolated_generate)
-                stage('first recovery returned')
-                assert not recover_isolated_web_order(cfg, lambda: Session(engine),
-                    order_id=order_id, owner_id=owner_id, test_generate=isolated_generate)
-                assert dispatch_attempts == [order_id, order_id]
+                if fresh_process:
+                    first_report = recover_in_fresh_process(engine, cfg, order_id, owner_id)
+                    assert first_report['recovered'] is True
+                    assert first_report['generations'] == 1 and first_report['images'] == [5]
+                    assert first_report['dispatches'] == [order_id]
+                    second_report = recover_in_fresh_process(engine, cfg, order_id, owner_id)
+                    assert second_report['recovered'] is False
+                    assert second_report['generations'] == 0 and second_report['images'] == []
+                    assert second_report['dispatches'] == []
+                    assert first_report['pid'] != second_report['pid']
+                    fresh_reports.extend([first_report, second_report])
+                    assert dispatch_attempts == [order_id]
+                else:
+                    assert recover_isolated_web_order(cfg, lambda: Session(engine),
+                        order_id=order_id, owner_id=owner_id, test_generate=isolated_generate)
+                    stage('first recovery returned')
+                    assert not recover_isolated_web_order(cfg, lambda: Session(engine),
+                        order_id=order_id, owner_id=owner_id, test_generate=isolated_generate)
+                    assert dispatch_attempts == [order_id, order_id]
                 stage('second recovery skipped; reloading saved order')
                 page.reload()
                 expect(page.locator('#order')).to_be_visible()
@@ -516,7 +645,10 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
             assert paid.ok, (paid.status, paid.text())
             assert paid.json() == {'order_id': order_id, 'status': 'paid'}
             expect(page.locator('#status')).to_contain_text('Оплата подтверждена')
-            assert len(generations) == 1 and image_calls == [5]
+            if fresh_process:
+                assert generations == [] and image_calls == [] and len(fresh_reports) == 2
+            else:
+                assert len(generations) == 1 and image_calls == [5]
             stage('confirmed once; reload for delivery')
 
             page.reload()
@@ -556,8 +688,11 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
             assert direct_status(page, 'download-book', order_id) == 404
             with Session(engine) as db:
                 assert db.get(Order, order_id).status == 'refunded'
-            assert len(generations) == 1 and image_calls == [5]
-            assert dispatch_attempts == [order_id] * (2 if interrupt_dispatch else 1)
+            if fresh_process:
+                assert generations == [] and image_calls == [] and len(fresh_reports) == 2
+            else:
+                assert len(generations) == 1 and image_calls == [5]
+            assert dispatch_attempts == [order_id] * (2 if interrupt_dispatch and not fresh_process else 1)
             assert len(shop.payments) == 2 and shop.closed == len(shop.calls)
             assert rows(engine) == {('link', first, order_id), ('link', second, order_id)}
             owner.close()
