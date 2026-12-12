@@ -16,7 +16,7 @@ import uvicorn
 
 
 @contextmanager
-def serve_https(app_factory, tmp_path, *, hostname=None):
+def serve_https(app_factory, tmp_path, *, hostname=None, control=None):
     cert, key = tmp_path / 'cert.pem', tmp_path / 'key.pem'
     subprocess.run([
         'openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
@@ -34,6 +34,15 @@ def serve_https(app_factory, tmp_path, *, hostname=None):
         ))
         worker = threading.Thread(target=server.run, kwargs={'sockets': [sock]}, daemon=True)
         worker.start()
+
+        def stop():
+            server.should_exit = True
+            worker.join(timeout=10)
+            assert not worker.is_alive(), 'Loopback server did not stop'
+            sock.close()
+
+        if control is not None:
+            control['stop'] = stop
         try:
             deadline = time.monotonic() + 10
             while not server.started and worker.is_alive() and time.monotonic() < deadline:
@@ -41,9 +50,7 @@ def serve_https(app_factory, tmp_path, *, hostname=None):
             assert server.started, 'Loopback HTTPS server did not start'
             yield origin, cert
         finally:
-            server.should_exit = True
-            worker.join(timeout=10)
-            assert not worker.is_alive(), 'Loopback server did not stop'
+            stop()
 
 
 def test_real_browser_prepares_owned_order_and_rejects_stale_tab(request, monkeypatch, tmp_path):
@@ -395,8 +402,134 @@ def fresh_recovery_worker():
         engine.dispose()
 
 
-@pytest.mark.parametrize('interrupt_dispatch', [False, True, 'fresh-process'],
-                         ids=['normal', 'recover-paid', 'recover-fresh-process'])
+
+@contextmanager
+def restarted_http_process(engine, cfg, cert, tmp_path):
+    """Serve the existing test database and media in a new interpreter."""
+    import sys
+    from urllib.parse import urlsplit
+    from sqlalchemy import text
+    with engine.connect() as conn:
+        schema = conn.scalar(text('SELECT current_schema()'))
+    origin = urlsplit(cfg.web_checkout_origin)
+    assert origin.scheme == 'https' and origin.hostname == 'closed.example.invalid'
+    payload = {
+        'schema': schema, 'port': origin.port, 'cert': str(cert),
+        'key': str(tmp_path / 'key.pem'),
+        'settings': {key: getattr(cfg, key) for key in (
+            'backend_internal_token', 'web_session_issuer_token',
+            'public_base_url', 'web_checkout_origin', 'images_dir', 'stories_dir',
+        )},
+    }
+    with (tmp_path / 'restarted-http.log').open('w+') as log:
+        proc = subprocess.Popen(
+            [sys.executable, '-c',
+             'import sys; sys.path.insert(0, sys.argv[1]); '
+             'from browser_https_checkout import fresh_http_worker; fresh_http_worker()',
+             str(Path(__file__).resolve().parent)],
+            stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, text=True,
+            cwd=Path(__file__).resolve().parents[1],
+        )
+        try:
+            proc.stdin.write(json.dumps(payload))
+            proc.stdin.close()
+            tls = ssl.create_default_context(cafile=str(cert))
+            deadline = time.monotonic() + 15
+            while True:
+                assert proc.poll() is None, 'Fresh HTTP process exited before readiness'
+                try:
+                    with socket.create_connection(('127.0.0.1', origin.port), timeout=0.5) as raw:
+                        with tls.wrap_socket(raw, server_hostname=origin.hostname):
+                            pass
+                    break
+                except (ConnectionRefusedError, TimeoutError):
+                    assert time.monotonic() < deadline, 'Fresh HTTPS readiness timeout'
+                    time.sleep(0.05)
+            assert proc.pid != os.getpid()
+            yield proc.pid
+            assert proc.poll() is None
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            log.seek(0)
+            print('RESTARTED_HTTP_LOG ' + log.read()[-3000:], flush=True)
+
+
+def fresh_http_worker():
+    """Isolated delivery-only restart; never run from application startup."""
+    import re
+    import sys
+    from fastapi import FastAPI, Request
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.orm import Session
+    from backend.app.config import get_settings
+    from backend.app import book_release
+    from backend.app.db import get_db
+    from backend.app.routers.web_parent_session import make_configured_parent_router
+
+    payload = json.load(sys.stdin)
+    url = make_url(os.environ['LEGENDKIDS_TEST_POSTGRES_DSN'])
+    schema = payload['schema']
+    assert (url.drivername == 'postgresql+psycopg'
+            and url.host in ('localhost', '127.0.0.1')
+            and url.username == 'legendkids_test' and url.database == 'legendkids_test'
+            and not url.query and re.fullmatch(r'lk_checkout_[0-9a-f]{32}', schema))
+    engine = create_engine(url, connect_args={
+        'options': f'-csearch_path={schema} -cstatement_timeout=15000',
+    })
+    cfg = get_settings()
+    def forbidden(*args, **kwargs):
+        raise AssertionError('No provider HTTP or generation during fresh delivery')
+    try:
+        with engine.connect() as conn:
+            assert conn.scalar(text('SELECT current_schema()')) == schema
+        with pytest.MonkeyPatch.context() as mp:
+            for key, value in payload['settings'].items():
+                assert key in ('backend_internal_token', 'web_session_issuer_token',
+                               'public_base_url', 'web_checkout_origin', 'images_dir', 'stories_dir')
+                mp.setattr(cfg, key, value)
+            for key, value in {
+                'web_yookassa_test_creation_enabled': True,
+                'web_yookassa_test_readback_enabled': True,
+                'web_yookassa_test_account_id': ACCOUNT,
+                'web_yookassa_test_secret': SECRET,
+                'payment_identity_registry_required': True,
+                'openrouter_api_key': '', 'openai_api_key': '',
+                'together_api_key': '', 'stability_api_key': '',
+            }.items():
+                mp.setattr(cfg, key, value)
+            mp.setattr(http.client, 'HTTPSConnection', forbidden)
+            mp.setattr(book_release, 'get_settings', lambda: cfg)
+            app = FastAPI()
+            app.include_router(make_configured_parent_router(cfg, test_generate=forbidden))
+
+            def dependency():
+                with Session(engine) as db:
+                    yield db
+            app.dependency_overrides[get_db] = dependency
+
+            @app.middleware('http')
+            async def process_evidence(request: Request, call_next):
+                response = await call_next(request)
+                response.headers['X-Test-Process'] = str(os.getpid())
+                return response
+
+            uvicorn.run(app, host='127.0.0.1', port=payload['port'],
+                        ssl_certfile=payload['cert'], ssl_keyfile=payload['key'],
+                        lifespan='off', access_log=False, log_level='warning',
+                        proxy_headers=False)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize('interrupt_dispatch', [False, True, 'fresh-process', 'restart-http'],
+                         ids=['normal', 'recover-paid', 'recover-fresh-process', 'restart-http'])
 def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path, interrupt_dispatch):
     """Actual Chromium, configured product router, PostgreSQL and PDF renderer.
 
@@ -439,7 +572,9 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
     monkeypatch.setattr(http.client, 'HTTPSConnection', shop.connect)
     generations, image_calls = [], []
     dispatch_attempts = []
-    fresh_process = interrupt_dispatch == 'fresh-process'
+    fresh_process = interrupt_dispatch in ('fresh-process', 'restart-http')
+    restart_http = interrupt_dispatch == 'restart-http'
+    server_control = {}
     fresh_reports = []
     failure_responses = Queue()
 
@@ -500,7 +635,7 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
     assert executable
     hostname = 'closed.example.invalid'
     stage('starting HTTPS and Playwright')
-    with serve_https(app_factory, tmp_path, hostname=hostname) as (origin, cert), sync_playwright() as pw:
+    with serve_https(app_factory, tmp_path, hostname=hostname, control=server_control) as (origin, cert), sync_playwright() as pw:
         stage('HTTPS and Playwright ready')
         # Trust only the generated certificate's key, not arbitrary HTTPS errors.
         pem = subprocess.check_output(['openssl', 'x509', '-in', str(cert), '-pubkey', '-noout'])
@@ -680,6 +815,36 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
             other, stranger = login('2' * 32)
             assert direct_status(stranger, 'download-book', order_id) == 404
             assert direct_status(stranger, 'confirm-test-payment', order_id) == 404
+            if restart_http:
+                # The original server is stopped, not merely a new database session.
+                # Preserve both browser contexts and the exact origin/certificate.
+                stage('stopping original HTTP server')
+                original_cookie = next(c for c in owner.cookies(origin) if c['name'] == COOKIE)
+                server_control['stop']()
+                with restarted_http_process(engine, cfg, cert, tmp_path) as pid:
+                    stage('fresh HTTP process ready')
+                    with page.expect_response(lambda r: r.url == origin + '/api/web/session-status',
+                                              timeout=15000) as response:
+                        page.reload()
+                    assert response.value.status == 200
+                    assert response.value.headers['x-test-process'] == str(pid)
+                    assert next(c for c in owner.cookies(origin) if c['name'] == COOKIE) == original_cookie
+                    expect(page.locator('#order')).to_be_visible()
+                    assert download() == pdf
+                    assert download() == pdf
+                    assert direct_status(stranger, 'download-book', order_id) == 404
+                    assert direct_status(stranger, 'confirm-test-payment', order_id) == 404
+                    with Session(engine) as db:
+                        assert db.get(Order, order_id).status == 'paid'
+                        assert db.scalar(select(func.count()).select_from(Order)) == 1
+                        assert db.scalar(select(func.count()).select_from(Story)) == 1
+                    assert len(shop.payments) == 2 and shop.closed == len(shop.calls)
+                    assert rows(engine) == {('link', first, order_id), ('link', second, order_id)}
+                    print(f'HTTP_RESTART pid_before={os.getpid()} pid_after={pid} pdf_sha256={digest}', flush=True)
+                    other.close()
+                    owner.close()
+                stage('restart checks passed')
+                return
             other.close()
             # Full refund removes the previously delivered book from this order.
             shop.payments[second]['refunded_amount']['value'] = '350.00'
