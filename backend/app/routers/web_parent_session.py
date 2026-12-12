@@ -599,10 +599,17 @@ def make_parent_router(origin: str, *, test_generate=None) -> APIRouter:
 
     @router.post('/api/web/logout', dependencies=[Depends(same_origin)])
     def logout(request: Request, response: Response, db: Session = Depends(get_db)):
-        db.execute(update(ParentSession).where(ParentSession.digest == _session_key(request),
+        session_key = _session_key(request)
+        supplied = request.headers.getlist('x-legend-session-generation')
+        if (len(supplied) != 1
+                or not re.fullmatch(r'[a-f0-9]{64}', supplied[0], re.ASCII)
+                or not hmac.compare_digest(supplied[0], _form_generation(session_key))):
+            raise HTTPException(409, 'Parent session changed', headers={'Cache-Control': 'no-store'})
+        db.execute(update(ParentSession).where(ParentSession.digest == session_key,
                     ParentSession.revoked_at.is_(None)).values(revoked_at=int(time.time())))
         db.commit()
-        response.delete_cookie(COOKIE, path='/', secure=True, httponly=True, samesite='strict')
+        # Never clear the shared cookie in an asynchronous response: it may now
+        # contain a newer login. Revocation is authoritative; expiry/reissue clears it.
         response.headers['Cache-Control'] = 'no-store'
         return {'status': 'signed-out'}
 

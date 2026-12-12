@@ -1510,3 +1510,42 @@ def test_configured_router_synthetic_executor_gate(monkeypatch, case):
         sessions.assert_not_called()
     if callable(executor):
         executor.assert_not_called()
+
+
+@pytest.mark.parametrize("fixture", ["checkout_engine", "checkout_postgres"])
+def test_logout_generation_does_not_revoke_new_parent(request, monkeypatch, fixture):
+    engine = request.getfixturevalue(fixture)
+    cfg = get_settings()
+    monkeypatch.setattr(cfg, "backend_internal_token", secrets.token_hex(32))
+    monkeypatch.setattr(cfg, "web_session_issuer_token", secrets.token_hex(32))
+    origin = "https://closed.example.invalid"
+    app = FastAPI()
+    app.include_router(make_parent_router(origin))
+
+    def dependency():
+        with Session(engine) as db:
+            yield db
+
+    app.dependency_overrides[get_db] = dependency
+    headers = {"Origin": origin}
+    issuer = {"X-Legend-Web-Issuer-Key": cfg.web_session_issuer_token}
+    login = "/api/internal/web/parent-session"
+    logout = "/api/web/logout"
+    status = "/api/web/session-status"
+    with TestClient(app, base_url=origin) as client:
+        client.post(login, headers=issuer, json={"parent_subject": "1" * 32}).raise_for_status()
+        old = bind_form(client, headers)
+        client.post(login, headers=issuer, json={"parent_subject": "2" * 32}).raise_for_status()
+        new = client.post(status, headers=headers, json={}).headers[FORM_GENERATION_HEADER]
+        assert old != new
+        token = client.cookies.get(COOKIE)
+        stale = client.post(logout, headers=headers)
+        assert stale.status_code == 409 and "set-cookie" not in stale.headers
+        assert client.cookies.get(COOKIE) == token
+        assert client.post(status, headers=headers, json={}).status_code == 200
+        bind_form(client, headers)
+        response = client.post(logout, headers=headers)
+        assert response.status_code == 200 and "set-cookie" not in response.headers
+        assert client.cookies.get(COOKIE) == token
+        assert client.post(status, headers=headers, json={}).status_code == 401
+        assert client.post(logout, headers=headers).status_code == 200

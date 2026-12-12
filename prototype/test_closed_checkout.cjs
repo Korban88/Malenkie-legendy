@@ -120,11 +120,11 @@ async function click(e,id){await e[id].onclick();}
  reply('session-status',verifiedQuote);e=load();await tick();
  reply('logout',{status:'signed-out'});await click(e,'logout');assert.equal(storage.size,0);assert.equal(e.entry.hidden,true);
  const afterLogout=calls.length;e.lifecycle.windowEvents.focus();e.lifecycle.windowEvents.pageshow({persisted:true});await tick();assert.equal(calls.length,afterLogout);assert(e.order.hidden);
- storage.set(key,'invalid JSON');e=load();assert(e.entry.hidden);reply('logout',{status:'signed-out'});await click(e,'logout');assert.equal(storage.size,0);
+ storage.set(key,'invalid JSON');e=load();assert(e.entry.hidden);assert(e.logout.disabled);const corruptCalls=calls.length;await click(e,'logout');assert.equal(calls.length,corruptCalls);assert.equal(storage.get(key),'invalid JSON');storage.clear();
  // A late successful session check must not reopen the form after logout.
  let release;const delay=new Promise(r=>release=r);
  queue.push({path:'session-status',data:{status:'authenticated'},wait:delay});e=load();
- reply('logout',{status:'signed-out'});await click(e,'logout');release();await tick();
+ assert(e.logout.disabled);const preAuthCalls=calls.length;await click(e,'logout');assert.equal(calls.length,preAuthCalls);release();await tick();assert(!e.logout.disabled);reply('logout',{status:'signed-out'});await click(e,'logout');
  assert(e.entry.hidden);assert(e.order.hidden);assert.match(e.status.textContent,/Вы вышли/);
  // A committed prepare whose response was lost must be restored by its request ID without replaying the questionnaire.
  storage.set(key,JSON.stringify({request_id:'a'.repeat(32)}));
@@ -194,7 +194,7 @@ async function click(e,id){await e[id].onclick();}
   assert(e.entry.hidden);assert(e.order.hidden);assert.deepEqual(calls.at(-1).body,{});
   assert.match(e.status.textContent,/не подтверждён/);
   queue.push({path:'session-status',data:{status:'authenticated'},generation:'b'.repeat(64)});e=load();await tick();
-  assert(!e.entry.hidden);assert(e.order.hidden);assert.equal(storage.size,0);
+  assert(e.entry.hidden);assert(e.order.hidden);assert(e.logout.disabled);assert.equal(JSON.parse(storage.get(key)).generation,'a'.repeat(64));assert.match(e.status.textContent,/Сессия изменилась/);
   // An absent session clears the marker, but does not open the form until a trusted login.
   storage.set(key,JSON.stringify({logout_pending:true,generation:'a'.repeat(64)}));
   reply('session-status',{},401);e=load();await tick();
@@ -590,5 +590,19 @@ async function click(e,id){await e[id].onclick();}
  assert(x['retry-payment'].hidden);n=calls.length;await click(x,'retry-payment');assert.equal(calls.length,n);
  reply('confirm-test-payment',cancellation);await click(x,'confirm');
  reply('confirm-test-payment',{order_id:31,status:'refunded'});await click(x,'confirm');assert(x['retry-payment'].hidden);
+ // The integrated logout contract rejects stale generations without changing the new session.
+ storage.clear();reply('session-status',{status:'authenticated'});e=load();await tick();
+ reply('logout',{},409);await click(e,'logout');assert(e.logout.disabled);assert(e.entry.hidden);
+ assert.equal(calls.at(-1).headers['X-Legend-Session-Generation'],'a'.repeat(64));
+ assert.equal(JSON.parse(storage.get(key)).generation,'a'.repeat(64));
+ const staleCalls=calls.length;await click(e,'logout');assert.equal(calls.length,staleCalls);
+ storage.set(key,JSON.stringify({logout_pending:true,generation:null}));
+ queue.push({path:'session-status',data:{status:'authenticated'},generation:'b'.repeat(64)});e=load();await tick();
+ assert(e.logout.disabled);assert(e.entry.hidden);assert.equal(JSON.parse(storage.get(key)).generation,null);
+ const legacyCalls=calls.length;await click(e,'logout');assert.equal(calls.length,legacyCalls);
+ storage.clear();reply('session-status',{status:'authenticated'});e=load();await tick();
+ reply('logout',{},503);await click(e,'logout');assert(!e.logout.disabled);
+ reply('logout',{status:'signed-out'});await click(e,'logout');assert(e.logout.disabled);
+ assert.equal(calls.at(-1).headers['X-Legend-Session-Generation'],'a'.repeat(64));
  assert.equal(queue.length,0);console.log('PASS: existing checkout contracts plus foreground/BFCache revalidation, current invoice before navigation, refund/foreign payment denied, late invoice/PDF discarded, logout remains closed. Node VM, mock DOM/HTTP.');
 })().catch(e=>{console.error(e);process.exitCode=1});
