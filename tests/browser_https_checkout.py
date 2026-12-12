@@ -11,6 +11,7 @@ import subprocess
 import threading
 import time
 
+import pytest
 import uvicorn
 
 
@@ -255,7 +256,8 @@ class SyntheticShop:
         raise AssertionError('Unexpected synthetic provider operation')
 
 
-def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path):
+@pytest.mark.parametrize('interrupt_dispatch', [False, True], ids=['normal', 'recover-paid'])
+def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path, interrupt_dispatch):
     """Actual Chromium, configured product router, PostgreSQL and PDF renderer.
 
     Synthetic identity issuance and provider HTTP responses only; no external
@@ -273,7 +275,9 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
     from backend.app.config import get_settings
     from backend.app.db import get_db
     from backend.app.models import Order, Story
-    from backend.app.routers.web_parent_session import COOKIE, make_configured_parent_router
+    from backend.app.routers.web_parent_session import (
+        COOKIE, make_configured_parent_router, recover_isolated_web_order,
+    )
     from backend.app.services import pdf_service, story_service
     from e2e_pdf_smoke import CHAPTERS, _synthetic_image
     from test_payment_registry_writers import activate, rows
@@ -289,6 +293,14 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
     shop = SyntheticShop()
     monkeypatch.setattr(http.client, 'HTTPSConnection', shop.connect)
     generations, image_calls = [], []
+    dispatch_attempts = []
+
+    def isolated_generate(db, payload):
+        dispatch_attempts.append(payload['order_id'])
+        if interrupt_dispatch and len(dispatch_attempts) == 1:
+            # Fault after the durable payment commit but before production claim.
+            raise RuntimeError('synthetic pre-generation interruption')
+        return story_service.generate_story(db, payload)
 
     def synthetic_text(payload):
         generations.append(deepcopy(payload))
@@ -327,7 +339,7 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
         monkeypatch.setattr(story_service, 'generate_images', synthetic_images)
         monkeypatch.setattr(story_service, 'generate_pdf', pdf_service.generate_pdf)
         app = FastAPI()
-        app.include_router(make_configured_parent_router(cfg, test_generate=story_service.generate_story))
+        app.include_router(make_configured_parent_router(cfg, test_generate=isolated_generate))
 
         def dependency():
             with Session(engine) as db:
@@ -423,6 +435,23 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
             second = next(pid for pid in shop.payments if pid != first)
             shop.payments[second].update(status='succeeded', paid=True, refundable=True)
             paid = click_response(page, 'confirm', 'confirm-test-payment')
+            if interrupt_dispatch:
+                assert paid.status == 503, (paid.status, paid.text())
+                assert paid.json()['detail'] == 'Paid order production unavailable'
+                assert generations == [] and image_calls == []
+                with Session(engine) as db:
+                    order = db.get(Order, order_id)
+                    assert order.status == 'paid' and order.provider_payment_id == second
+                    assert order.meta['rub_production_v1'] == 'unstarted'
+                    assert db.scalar(select(func.count()).select_from(Story)) == 0
+                    owner_id = order.user_id
+                assert direct_status(page, 'download-book', order_id) == 404
+                assert recover_isolated_web_order(cfg, lambda: Session(engine),
+                    order_id=order_id, owner_id=owner_id, test_generate=isolated_generate)
+                assert not recover_isolated_web_order(cfg, lambda: Session(engine),
+                    order_id=order_id, owner_id=owner_id, test_generate=isolated_generate)
+                assert dispatch_attempts == [order_id, order_id]
+                paid = click_response(page, 'confirm', 'confirm-test-payment')
             assert paid.ok, (paid.status, paid.text())
             assert paid.json() == {'order_id': order_id, 'status': 'paid'}
             expect(page.locator('#status')).to_contain_text('Оплата подтверждена')
@@ -464,6 +493,7 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
             with Session(engine) as db:
                 assert db.get(Order, order_id).status == 'refunded'
             assert len(generations) == 1 and image_calls == [5]
+            assert dispatch_attempts == [order_id] * (2 if interrupt_dispatch else 1)
             assert len(shop.payments) == 2 and shop.closed == len(shop.calls)
             assert rows(engine) == {('link', first, order_id), ('link', second, order_id)}
             owner.close()
