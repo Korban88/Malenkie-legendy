@@ -54,3 +54,32 @@ def run_isolated_web_recovery_page(settings, session_factory, *, after_order_id:
                 ineligible += 1
         cursor = order_id
     return RecoveryPage(cursor, len(candidates), handed_off, ineligible, rejected)
+
+def make_isolated_web_recovery_lifespan(settings, session_factory, *, limit: int, test_generate):
+    """Opt-in synthetic startup only: one bounded page, never the default app.
+
+    No default executor, periodic retries, provider access, or spend authorization.
+    A failure aborts startup; a new isolated startup revalidates durable claims.
+    """
+    import asyncio
+    from contextlib import asynccontextmanager
+    from ..routers.web_parent_session import (
+        _require_isolated_test_executor, _require_separate_parent_issuer,
+    )
+
+    _require_separate_parent_issuer(settings)
+    _require_isolated_test_executor(settings, test_generate)
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError('Invalid recovery page')
+
+    @asynccontextmanager
+    async def lifespan(app):
+        app.state.isolated_web_recovery_page = None
+        result = await asyncio.to_thread(
+            run_isolated_web_recovery_page, settings, session_factory,
+            after_order_id=0, limit=limit, test_generate=test_generate,
+        )
+        app.state.isolated_web_recovery_page = result
+        yield
+
+    return lifespan

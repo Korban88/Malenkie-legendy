@@ -136,3 +136,63 @@ def test_noncanonical_loaded_quote_rejected(bad_value):
     db = SimpleNamespace(scalar=lambda query: row)
     with pytest.raises(InvalidTestPaymentEvidence, match='Prepared checkout integrity mismatch'):
         _prepared_quote(db, order_id=1, owner_id=2, account_id='12345', quote_digest=quote, lock=True)
+
+
+def test_opt_in_startup_recovery(prepared, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from backend.app.services.web_recovery_pass import make_isolated_web_recovery_lifespan
+
+    engine, (first, second) = prepared
+    with Session(engine) as db:
+        db.get(User, first['owner_id']).external_id = 'web:startup-probe'
+        db.commit()
+    with Session(engine) as db:
+        bind_test_invoice(db, **first)
+    reads = _mock_invoice_readback(monkeypatch, first)
+    _confirm_reserved(engine, first)
+    assert len(reads) == 1
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('Unexpected provider read during isolated startup')
+
+    monkeypatch.setattr(yookassa_test_readback, 'read_verified_test_payment', forbidden)
+    cfg = SimpleNamespace(web_checkout_origin='https://closed.example.invalid',
+        web_session_issuer_token='1'*32, backend_internal_token='2'*32,
+        web_yookassa_test_creation_enabled=True, web_yookassa_test_readback_enabled=True)
+    calls = []
+
+    def claim_only(db, payload):
+        assert not db.in_transaction()
+        order = db.get(Order, payload['order_id'])
+        assert order.user_id == first['owner_id']
+        assert order.child_id == payload['child_id']
+        calls.append(order.id)
+        mark_rub_production_started(db, order)
+        db.commit()
+
+    sessions = sessionmaker(bind=engine)
+    with pytest.raises(ValueError, match='Invalid recovery page'):
+        make_isolated_web_recovery_lifespan(cfg, sessions, limit=0, test_generate=claim_only)
+    cfg.web_checkout_origin = 'https://example.com'
+    with pytest.raises(ValueError, match='isolated test checkout'):
+        make_isolated_web_recovery_lifespan(cfg, sessions, limit=2, test_generate=claim_only)
+    cfg.web_checkout_origin = 'https://closed.example.invalid'
+
+    def make_app():
+        return FastAPI(lifespan=make_isolated_web_recovery_lifespan(
+            cfg, sessions, limit=2, test_generate=claim_only))
+
+    app = make_app()
+    assert calls == []
+    with TestClient(app):
+        assert app.state.isolated_web_recovery_page == RecoveryPage(first['order_id'], 1, 1, 0, 0)
+        assert calls == [first['order_id']]
+    restarted = make_app()
+    with TestClient(restarted):
+        assert restarted.state.isolated_web_recovery_page == RecoveryPage(0, 0, 0, 0, 0)
+    assert calls == [first['order_id']]
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        assert order.status == 'paid'
+        assert order.meta['rub_production_v1'] == 'started'
