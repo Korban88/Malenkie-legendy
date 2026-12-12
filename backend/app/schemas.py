@@ -1,7 +1,20 @@
-from pydantic import BaseModel, Field
+from typing import Literal
+
+from pydantic import BaseModel, Field, model_validator
 
 
-class StoryGenerateRequest(BaseModel):
+class StoryChoice(BaseModel):
+    story_mode: Literal['new', 'continue'] | None = None
+    source_story_id: int | None = Field(default=None, strict=True, gt=0, le=2147483647)
+
+    @model_validator(mode='after')
+    def validate_source(self):
+        if (self.story_mode == 'continue') != (self.source_story_id is not None):
+            raise ValueError('Only a continuation requires a source story')
+        return self
+
+
+class StoryGenerateRequest(StoryChoice):
     external_user_id: str = Field(..., description='Telegram/VK/Web user id')
     channel: str = 'telegram'
     child_id: int | None = None
@@ -23,6 +36,7 @@ class StoryGenerateRequest(BaseModel):
     favorite_place: str | None = None
     telegram_payment_charge_id: str | None = None
     resume_pdf_only: bool = False
+    resume_unstarted_only: bool = Field(default=False, strict=True)
 
 
 class StoryGenerateResponse(BaseModel):

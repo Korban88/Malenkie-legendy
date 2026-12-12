@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Маленькие легенды — закрытый тест заказа</title>
+<style>
+:root{color-scheme:light;--green:#416652;--terra:#a25a48;--paper:#fffdf8;--ink:#293b32}
+*{box-sizing:border-box}body{margin:0;background:#f8f5ee;color:var(--ink);font:16px/1.5 Arial,sans-serif;letter-spacing:.025em}main{max-width:570px;margin:auto;padding:20px 16px 36px}header{color:var(--green);font:700 19px/1.3 Georgia,serif;letter-spacing:.04em;border-bottom:1px solid #deded1;padding:0 0 16px}h1{font:400 33px/1.12 Georgia,serif;letter-spacing:.01em;margin:24px 0 12px}h2{font:400 24px/1.2 Georgia,serif;margin:0 0 12px}section{background:var(--paper);border:1px solid #deded1;border-radius:20px;padding:20px;margin-top:18px}label{display:block;margin:14px 0 5px;font-weight:600}input,select,textarea,button,a.action{font:inherit;letter-spacing:inherit}input,select,textarea{width:100%;min-height:44px;border:1px solid #748778;border-radius:10px;padding:10px;background:#fff;color:var(--ink)}textarea{resize:vertical}button,a.action{display:block;width:100%;min-height:48px;margin-top:12px;padding:12px 14px;border:1px solid var(--green);border-radius:11px;background:var(--green);color:white;text-align:center;text-decoration:none;cursor:pointer}button.secondary{color:var(--green);background:transparent}button:disabled{opacity:.55;cursor:default}button.action,a.action{background:var(--terra);border-color:var(--terra)}:focus-visible{outline:3px solid var(--terra);outline-offset:3px}.hint{color:#53675b;font-size:14px}.selection-detail{font-size:14px;line-height:1.5;margin:6px 0 0;overflow-wrap:anywhere;color:var(--ink)}.status{overflow-wrap:anywhere;min-height:48px;border-left:3px solid var(--terra);padding:10px 12px;background:#f4eee5} [hidden]{display:none!important}
+</style>
+</head>
+<body><main>
+<header>Маленькие легенды</header><h1 id="page-heading">Первая сказка</h1>
+<p class="hint">Закрытый тест. Только тестовые данные и тестовая оплата. Не вводите сведения реального ребёнка. Для заказа нужна доверенная сессия родителя, выданная закрытым входом.</p>
+<section id="entry" hidden><h2>О вашем герое</h2><button class="secondary" type="button" id="profiles-open">Выбрать существующего героя</button><div id="profile-picker" hidden><label for="profile-choice">Ваши герои</label><select id="profile-choice" aria-describedby="profile-choice-detail"></select><p class="selection-detail" id="profile-choice-detail" aria-live="polite" hidden></p><button class="secondary" type="button" id="profiles-more" hidden>Следующие профили</button><button class="secondary" type="button" id="profiles-back">Вернуться к первой анкете</button><button class="secondary" type="button" id="books-open">Показать приобретённые сказки</button><div id="book-picker" hidden><label for="book-choice">Какую сказку вы хотите заказать?</label><select id="book-choice" aria-describedby="book-choice-detail"></select><p class="selection-detail" id="book-choice-detail" aria-live="polite" hidden></p><button class="secondary" type="button" id="books-more" hidden>Следующие книги</button><div id="library-download" hidden><label for="download-choice">Повторное получение книги</label><select id="download-choice" aria-describedby="download-choice-detail"></select><p class="selection-detail" id="download-choice-detail" aria-live="polite" hidden></p><button class="secondary" type="button" id="download-library">Получить выбранный PDF</button></div></div></div><form id="form" autocomplete="off"><fieldset id="first-fields" style="border:0;padding:0;margin:0;min-width:0">
+<label for="name">Имя</label><input id="name" required maxlength="120" autocomplete="off">
+<label for="age">Возраст</label><input id="age" type="number" min="2" max="12" step="1" required inputmode="numeric">
+<label for="gender">Пол</label><select id="gender"><option value="neutral">Не указывать</option><option value="female">Девочка</option><option value="male">Мальчик</option></select>
+</fieldset><label for="purpose">Чего вы хотите от истории?</label><select id="purpose"><option value="bedtime">Сказка перед сном</option><option value="brave">Стать смелее</option><option value="fear">Справиться со страхом</option><option value="friendship">Дружба</option><option value="creativity">Фантазия</option><option value="confidence">Уверенность в себе</option></select>
+<label for="genre">Жанр</label><select id="genre"><option value="magic">Волшебная сказка</option><option value="adventure">Приключение</option><option value="tender">Нежная история</option><option value="nature">Природа</option><option value="space">Космос</option></select>
+<label for="art">Иллюстрации</label><select id="art"><option value="watercolor">Акварель</option><option value="storybook">Книжная графика</option><option value="soviet">Сказочная классика</option></select>
+<label for="animal">Любимое животное (необязательно)</label><input id="animal" maxlength="120" autocomplete="off">
+<label for="color">Любимый цвет (необязательно)</label><input id="color" maxlength="50" autocomplete="off">
+<label for="hobby">Любимое занятие (необязательно)</label><input id="hobby" maxlength="120" autocomplete="off">
+<label for="place">Любимое место (необязательно)</label><input id="place" maxlength="120" autocomplete="off">
+<label for="note">Ваше пожелание (необязательно)</label><textarea id="note" maxlength="1000" rows="3"></textarea>
+<button type="submit" id="prepare">Подготовить тестовый заказ</button></form></section>
+<section id="recovery" hidden><h2 id="recovery-heading" tabindex="-1">Проверьте сохранённую анкету</h2><p class="hint">Ответ на предыдущий запрос мог потеряться. Ниже данные, которые действительно сохранены. Если они отличаются от вашего выбора, не подтверждайте и не оплачивайте заказ.</p><p id="recovery-summary" style="white-space:pre-wrap;overflow-wrap:anywhere"></p><button id="accept-recovery" type="button">Подтвердить сохранённую анкету</button></section>
+<section id="order" hidden><h2 id="order-heading" tabindex="-1">Ваш заказ</h2><p id="quote"></p><button id="open">Получить тестовый счёт</button><button id="pay" class="action" hidden type="button">Перейти к тестовой оплате</button><button class="secondary" id="confirm">Проверить оплату</button><button class="action" id="retry-payment" type="button" hidden>Повторить тестовую оплату</button><button class="secondary" id="download">Получить PDF</button><button class="secondary" type="button" id="return-library" hidden>Вернуться к семейной библиотеке</button></section>
+<p class="status" id="status" role="status" aria-live="polite">Проверяем защищённый вход.</p><button class="secondary" id="logout" disabled>Выйти из сессии</button>
+</main><script>
+'use strict';
+const $=id=>document.getElementById(id), KEY='legendkids.closed.checkout.v1';
+let state={}, busy=false, storageOk=true, authenticated=false, sessionEpoch=0, refreshPending=false, signedOut=false, formGeneration=null, logoutBusy=false, logoutConfirmed=false, lastGeneration=null, pendingLogoutStored=false, logoutBlocked=false;
+let recoveryView=null, checkoutProof=null, cancellationProof=null;
+let profileRows=[],profileCursor=null,profileMode=false;
+let bookRows=[],bookCursor=null,booksChild=null,downloadedOrder=null,suspendedView=null;
+const draftFields=['name','age','gender','purpose','genre','art','animal','color','hobby','place','note'];
+const generationOk=v=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v);
+const idOk=n=>Number.isSafeInteger(n)&&n>0&&n<=2147483647;
+function syncLogout(){ $('logout').disabled=logoutBusy||logoutConfirmed||logoutBlocked||!generationOk(lastGeneration); }
+function report(s){$('status').textContent=s;}
+function save(next){sessionStorage.setItem(KEY,JSON.stringify(next));state=next;}
+// Persist only digests of the session-bound choice, never the questionnaire or raw child/book IDs.
+async function pendingDigest(generation,requestId,parts){
+ const bytes=new TextEncoder().encode(JSON.stringify(['legendkids.pending.v1',generation,requestId,...parts]));
+ const hash=await crypto.subtle.digest('SHA-256',bytes);
+ return Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join('');
+}
+// A committed readback must match the pending intent, not just its request key.
+async function recoveredChoiceMatches(choice,generation,pending){
+ if(pending.pending_intent===undefined&&pending.pending_child===undefined)return true; // legacy committed lookup only
+ if(!generationOk(pending.pending_intent)||!generationOk(pending.pending_child)||!choice||!idOk(choice.child_id))return false;
+ const {child_id,story_mode,source_story_id}=choice;
+ if(!['new','continue'].includes(story_mode)||(story_mode==='continue'?!idOk(source_story_id):source_story_id!==null))return false;
+ const child=await pendingDigest(generation,pending.request_id,['child',child_id]);
+ if(child!==pending.pending_child)return false;
+ const existing=await pendingDigest(generation,pending.request_id,['existing',child_id,story_mode,source_story_id]);
+ if(existing===pending.pending_intent)return true;
+ return story_mode==='new'&&(await pendingDigest(generation,pending.request_id,['first',null,'new',null]))===pending.pending_intent;
+}
+function clearRecovery(){recoveryView=null;$('recovery').hidden=true;$('recovery-summary').textContent='';}
+function recoverySummary(r){
+ const q=r.checkout_questionnaire,c=r.checkout_choice;
+ if(!q||!c||!idOk(c.child_id)||!['new','continue'].includes(c.story_mode)||(c.story_mode==='continue'?!idOk(c.source_story_id):c.source_story_id!==null))throw Error('choice');
+ const fields=[['child_name','Имя'],['age','Возраст'],['gender','Пол'],['purpose','Цель'],['style','Жанр'],['image_style','Иллюстрации'],['favorite_animal','Любимое животное'],['favorite_color','Любимый цвет'],['hobby','Любимое занятие'],['favorite_place','Любимое место'],['parent_note','Пожелание']];
+ const labels={neutral:'Не указывать',female:'Девочка',male:'Мальчик',bedtime:'Сказка перед сном',brave:'Стать смелее',fear:'Справиться со страхом',friendship:'Дружба',creativity:'Фантазия',confidence:'Уверенность в себе',magic:'Волшебная сказка',magical:'Волшебная сказка',adventure:'Приключение',tender:'Нежная история',nature:'Природа',space:'Космос',auto:'Автоматический выбор',epic:'Эпическая история',watercolor:'Акварель',storybook:'Книжная графика',soviet:'Сказочная классика',ghibli:'Гибли',pixar:'Пиксар',cartoon:'Мультфильм',disney:'Дисней'};
+ const lines=['Заказ № '+r.order_id+' · '+(r.money.minor_units/100).toLocaleString('ru-RU')+' ₽',c.story_mode==='continue'?'Продолжение книги № '+c.source_story_id:'Новая самостоятельная сказка'];
+ for(const [key,label] of fields){
+  if(!Object.prototype.hasOwnProperty.call(q,key))throw Error('snapshot');
+  const value=q[key], required=['child_name','age','gender','purpose','style','image_style'].includes(key);
+  if(key==='age'){if(!Number.isInteger(value)||value<2||value>12)throw Error('age');}
+  else if((value!==null&&typeof value!=='string')||(required&&(typeof value!=='string'||!value.trim())))throw Error('snapshot');
+  const display=['gender','purpose','style','image_style'].includes(key)&&Object.prototype.hasOwnProperty.call(labels,value)?labels[value]:value;
+  lines.push(label+': '+(display===null||display===''?'—':display));
+ }
+ return lines.join('\n');
+}
+function showRecovery(r,pending){
+ if(!generationOk(r.checkout_digest))throw Error('snapshot digest');
+ const summary=recoverySummary(r);checkoutProof=null;
+ clearRecovery();clearPay();clearCompleted();clearProfiles();$('entry').hidden=true;$('order').hidden=true;$('form').reset();
+ recoveryView={pending,order_id:r.order_id,minor_units:r.money.minor_units,epoch:sessionEpoch,generation:r.formGeneration,digest:r.checkout_digest};
+ $('recovery-summary').textContent=summary;$('recovery').hidden=false;
+ report('Подтвердите фактически сохранённые ответы перед оплатой.');
+}
+function showOrder(){if(!idOk(state.order_id))return;clearRetry();clearRecovery();clearCompleted();clearProfiles();$('entry').hidden=true;$('form').reset();$('order').hidden=false;$('quote').textContent='Тестовый заказ № '+state.order_id+'. Сумма при оформлении: '+(state.minor_units/100).toLocaleString('ru-RU')+' ₽.';}
+try{const raw=sessionStorage.getItem(KEY);if(raw){const v=JSON.parse(raw);if(v?.logout_pending===true&&(v.generation===null||generationOk(v.generation))){signedOut=true;pendingLogoutStored=true;lastGeneration=v.generation;}else{if(!v||!/^[a-f0-9]{32}$/.test(v.request_id)||(v.order_id!==undefined&&(!idOk(v.order_id)||!Number.isSafeInteger(v.minor_units)||v.minor_units<=0)))throw Error('storage');state=v;}}}catch{storageOk=false;report('Не удалось восстановить состояние вкладки. Не создавайте новый заказ.');}
+async function post(route,body,pdf=false,signal=undefined){const epoch=sessionEpoch;const headers={'Content-Type':'application/json'};if(route==='logout'){if(!generationOk(lastGeneration)){const e=Error('session');e.status=401;throw e;}headers['X-Legend-Session-Generation']=lastGeneration;}else if(['first-profile','prepare','profiles','books','open-test-invoice','retry-test-invoice'].includes(route)){if(!generationOk(formGeneration)){const e=Error('session');e.status=401;throw e;}headers['X-Legend-Session-Generation']=formGeneration;}const r=await fetch('/api/web/'+route,{method:'POST',credentials:'same-origin',cache:'no-store',redirect:'error',headers,body:JSON.stringify(body),signal});if(epoch!==sessionEpoch)throw Error('stale');if(!r.ok){const e=Error('http');e.status=r.status;throw e;}if(pdf){if(!/^application\/pdf(?:;|$)/i.test(r.headers.get('content-type')||''))throw Error('pdf');const b=await r.blob();if(await b.slice(0,5).text()!=='%PDF-')throw Error('pdf');if(epoch!==sessionEpoch)throw Error('stale');return b;}const result=await r.json();if(epoch!==sessionEpoch)throw Error('stale');if(route==='session-status')return {...result,formGeneration:r.headers.get('x-legend-session-generation')};return result;}
+function clearCompleted(){downloadedOrder=null;$('return-library').hidden=true;}
+function lock(keepSuspended=false){checkoutProof=null;clearRecovery();if(!keepSuspended)suspendedView=null;clearCompleted();clearProfiles();authenticated=false;formGeneration=null;$('entry').hidden=true;$('order').hidden=true;$('form').reset();$('quote').textContent='';clearPay();}
+function validQuote(r){return idOk(r.order_id)&&r.money?.version===1&&r.money.currency==='RUB'&&Number.isSafeInteger(r.money.minor_units)&&r.money.minor_units>0;}
+async function checkSession(){
+ if(!storageOk||signedOut||document.hidden)return;
+ const epoch=sessionEpoch;
+ try{
+  const r=await post('session-status',state.order_id?{order_id:state.order_id}:state.request_id?{client_request_id:state.request_id}:{});
+  if(epoch!==sessionEpoch)return;
+  if(r.status!=='authenticated'||!generationOk(r.formGeneration))throw Error('session');
+  // A previously bound document cannot silently adopt a later login in another tab.
+  if(generationOk(lastGeneration)&&r.formGeneration!==lastGeneration){
+   signedOut=true;logoutBlocked=true;refreshPending=false;lock();syncLogout();
+   report('Данные скрыты. Сессия изменилась. Для нового заказа используйте закрытый вход в новой вкладке.');return;
+  }
+  if(state.order_id){
+   if(r.order_id!==state.order_id||!validQuote(r))throw Error('quote');
+   save({...state,minor_units:r.money.minor_units});
+   if(r.checkout_status==='created'){
+    formGeneration=r.formGeneration;lastGeneration=r.formGeneration;authenticated=true;syncLogout();suspendedView=null;
+    showRecovery(r,state);return;
+   }
+  }
+  if(!state.order_id&&state.request_id&&r.order_id!==undefined){
+   if(!validQuote(r))throw Error('quote');
+   const pending=state;
+   const matches=await recoveredChoiceMatches(r.checkout_choice,r.formGeneration,pending);
+   if(epoch!==sessionEpoch||signedOut||state!==pending)return;
+   if(!matches){lock();report('Сохранённый заказ не совпадает с исходным выбором или его сессией. Не создавайте другой заказ и не оплачивайте его.');return;}
+   if(r.checkout_status==='created'&&r.checkout_invoice_bound!==true){
+    formGeneration=r.formGeneration;lastGeneration=r.formGeneration;authenticated=true;syncLogout();suspendedView=null;
+    showRecovery(r,pending);return;
+   }
+   if(!['paid','refunded'].includes(r.checkout_status)&&!(r.checkout_status==='created'&&r.checkout_invoice_bound===true))throw Error('checkout status');
+   save({request_id:pending.request_id,order_id:r.order_id,minor_units:r.money.minor_units});
+  }
+  const previous=suspendedView;suspendedView=null;
+  const same=previous&&previous.generation===r.formGeneration&&previous.requestId===state.request_id&&previous.orderId===state.order_id;
+  formGeneration=r.formGeneration;lastGeneration=r.formGeneration;authenticated=true;syncLogout();
+  if(state.order_id){showOrder();if(same&&previous.downloadedOrder===state.order_id){downloadedOrder=state.order_id;$('return-library').hidden=false;report('PDF уже получен. Можно вернуться к семейной библиотеке.');}else report('Заказ восстановлен. Проверьте оплату или получите PDF.');}
+  else{if(same)restoreDraft(previous);$('entry').hidden=false;report(state.request_id?'Предыдущий запрос мог сохраниться. Повторите ту же анкету, не меняя ответы.':'Подготовьте тестовый заказ.');}
+ }catch(e){if(epoch!==sessionEpoch)return;lock();if(e.status===401)report('Войдите через закрытый вход и обновите страницу.');else if(e.status===404)report('Сохранённый заказ недоступен этой сессии. Войдите в прежний аккаунт и обновите страницу.');else report('Не удалось проверить защищённый вход. Обновите страницу.');}
+}
+async function run(fn){if(busy||signedOut||!storageOk||!authenticated)return;busy=true;const epoch=sessionEpoch;const controls=[...document.querySelectorAll('button'),...draftFields.map($),$('profile-choice'),$('book-choice'),$('download-choice')].filter(b=>b!==$('logout'));const previouslyDisabled=controls.map(b=>b.disabled);controls.forEach(b=>b.disabled=true);try{await fn();}catch(e){if(epoch!==sessionEpoch)return;if(e.status===401){lock();report('Войдите через закрытый вход и обновите страницу.');}else if(e.status===404){lock();if(idOk(state.order_id)){report('Проверяем доступ к сохранённому заказу.');await checkSession();if(authenticated)report('Заказ или книга пока недоступны. Повторите действие позже.');}else report('Заказ или книга недоступны. Обновите страницу.');}else if(e.status===409)report('Заказ требует проверки. Повторите прежние данные, не создавая новый заказ.');else report('Не удалось завершить действие. Повторите его в этой вкладке; новый заказ не нужен.');}finally{busy=false;if(!signedOut)controls.forEach((b,i)=>b.disabled=previouslyDisabled[i]);if(refreshPending&&!document.hidden&&!signedOut)refreshSession();}}
+// The native select may clip the distinguishing episode or profile number.
+function syncSelectionDetail(id){
+ const picker=$(id),detail=$(id+'-detail');
+ const option=picker.value?Array.from(picker.children).find(o=>o.value===picker.value):null;
+ const label=option?option.textContent:'';
+ if(detail.textContent!==label)detail.textContent=label;
+ detail.hidden=!label;
+}
+function clearProfiles(){
+ clearBooks();
+ profileRows=[];profileCursor=null;profileMode=false;
+ $('page-heading').textContent='Первая сказка';
+ $('profile-choice').replaceChildren();$('profile-choice').value='';syncSelectionDetail('profile-choice');
+ $('profile-picker').hidden=true;$('profiles-more').hidden=true;
+ $('first-fields').hidden=false;$('first-fields').disabled=false;
+}
+function renderProfiles(previous=$('profile-choice').value){
+ const picker=$('profile-choice');
+ picker.replaceChildren();
+ const blank=document.createElement('option');blank.value='';blank.textContent='Выберите героя';picker.append(blank);
+ for(const p of profileRows){const option=document.createElement('option');option.value=String(p.child_id);option.textContent=p.name+' — '+p.age+' лет (№ '+p.child_id+')';picker.append(option);}
+ const present=profileRows.some(p=>String(p.child_id)===previous);
+ // Pagination is not an explicit change of hero. Keep a missing selection disabled
+ // and withhold the books until the exact profile is available again.
+ if(previous&&!present){const missing=document.createElement('option');missing.value=previous;missing.textContent='Выбранный герой пока недоступен. Проверьте следующие профили или выберите другого героя.';missing.disabled=true;picker.append(missing);}
+ picker.value=previous;syncSelectionDetail('profile-choice');
+ if(booksChild!==null){
+  if(String(booksChild)!==previous)clearBooks();
+  else if(!present){bookRows=[];bookCursor=null;renderBooks($('book-choice').value,'');$('book-picker').hidden=true;$('books-more').hidden=true;}
+  else if($('book-picker').hidden)renderBooks();
+ }
+ $('profile-picker').hidden=false;$('first-fields').hidden=true;$('first-fields').disabled=true;
+ $('profiles-more').hidden=profileCursor===null;profileMode=true;
+ $('page-heading').textContent='Семейная библиотека';
+}
+async function loadProfiles(more=false){
+ if(more&&(!profileMode||profileCursor===null))return;
+ const after=more?profileCursor:0;
+ const r=await post('profiles',more?{after_child_id:after}:{});
+ if(!Array.isArray(r.profiles)||r.profiles.length>20)throw Error('profiles');
+ let previous=after;
+ for(const p of r.profiles){if(!idOk(p.child_id)||p.child_id<=previous||typeof p.name!=='string'||!Number.isInteger(p.age))throw Error('profile');previous=p.child_id;}
+ const next=r.next_after_child_id;
+ if(next!==null&&(!idOk(next)||next!==previous||next<=after||r.profiles.length===0))throw Error('cursor');
+ profileRows=more?[...profileRows,...r.profiles]:r.profiles;profileCursor=next;
+ renderProfiles();report($('profile-choice').value&&!chosenProfile()?'Выбранный герой пока недоступен. Проверьте следующие профили или явно выберите другого героя.':profileRows.length?'Выберите героя и сказку.':'Пока нет сохранённых героев. Вернитесь к первой анкете.');
+}
+function chosenProfile(){return profileMode?profileRows.find(p=>String(p.child_id)===$('profile-choice').value):null;}
+function clearBooks(){
+ bookRows=[];bookCursor=null;booksChild=null;
+ $('book-choice').replaceChildren();$('book-choice').value='';syncSelectionDetail('book-choice');
+ $('book-picker').hidden=true;$('books-more').hidden=true;
+ $('download-choice').replaceChildren();$('download-choice').value='';syncSelectionDetail('download-choice');$('library-download').hidden=true;
+}
+function renderBooks(previous=$('book-choice').value,previousDownload=$('download-choice').value){
+ const picker=$('book-choice'), downloads=$('download-choice');
+ picker.replaceChildren();
+ const blankChoice=document.createElement('option');blankChoice.value='';blankChoice.textContent='Выберите действие';picker.append(blankChoice);
+ const fresh=document.createElement('option');fresh.value='new';fresh.textContent='Начать новую сказку';picker.append(fresh);
+ for(const b of bookRows){const option=document.createElement('option');option.value=String(b.story_id);option.textContent=(b.can_continue?'Продолжить: ':'Недоступно для продолжения: ')+(b.title||'Сказка')+' — часть '+b.episode_number+' (№ '+b.story_id+')';option.disabled=!b.can_continue;picker.append(option);}
+ // Keep the exact continuation intent even when a refresh omits the selected book.
+ // A disabled placeholder prevents an implicit switch to a new story; submit still checks eligibility.
+ if(previous&&previous!=='new'&&!bookRows.some(b=>String(b.story_id)===previous)){const missing=document.createElement('option');missing.value=previous;missing.textContent='Выбранная книга пока недоступна. Выберите книгу или новую сказку.';missing.disabled=true;picker.append(missing);}
+ picker.value=previous;syncSelectionDetail('book-choice');
+ $('book-picker').hidden=false;$('books-more').hidden=bookCursor===null;
+ downloads.replaceChildren();const blank=document.createElement('option');blank.value='';blank.textContent='Выберите книгу';downloads.append(blank);
+ for(const b of bookRows){const option=document.createElement('option');option.value=String(b.story_id);option.textContent=(b.title||'Сказка')+' — часть '+b.episode_number+' (№ '+b.story_id+')';downloads.append(option);}
+ downloads.value=bookRows.some(b=>String(b.story_id)===previousDownload)?previousDownload:'';syncSelectionDetail('download-choice');$('library-download').hidden=bookRows.length===0;
+}
+async function loadBooks(more=false){
+ const chosen=chosenProfile();
+ if(!chosen){report('Сначала выберите доступного героя.');return;}
+ if(more&&(booksChild!==chosen.child_id||bookCursor===null))return;
+ const after=more?bookCursor:0;
+ if(booksChild!==chosen.child_id)clearBooks();
+ const r=await post('books',{child_id:chosen.child_id,...(more?{after_story_id:after}:{})});
+ if(chosenProfile()?.child_id!==chosen.child_id){clearBooks();return;}
+ if(!Array.isArray(r.books)||r.books.length>5)throw Error('books');
+ let previous=after;
+ for(const b of r.books){if(!idOk(b.story_id)||b.story_id<=previous||!idOk(b.order_id)||typeof b.title!=='string'||!Number.isInteger(b.episode_number)||b.episode_number<1||typeof b.can_continue!=='boolean')throw Error('book');previous=b.story_id;}
+ const next=r.next_after_story_id;
+ if(next!==null&&(!idOk(next)||next<previous||next<=after))throw Error('cursor');
+ bookRows=more?[...bookRows,...r.books]:r.books;bookCursor=next;booksChild=chosen.child_id;
+ renderBooks();const selection=$('book-choice').value;
+ report(selection&&selection!=='new'&&!bookRows.some(b=>b.can_continue&&String(b.story_id)===selection)?'Выбранное продолжение пока недоступно. Проверьте следующие книги или явно выберите другой вариант.':bookRows.length?'Выберите конкретную книгу для продолжения или начните новую сказку.':next!==null?'На этой странице нет доступных книг. Проверьте следующую страницу.':'Пока нет приобретённых сказок. Можно начать новую.');
+}
+$('book-choice').addEventListener('change',()=>syncSelectionDetail('book-choice'));
+$('download-choice').addEventListener('change',()=>syncSelectionDetail('download-choice'));
+$('profile-choice').addEventListener('change',()=>{syncSelectionDetail('profile-choice');if(booksChild===null||String(booksChild)!==$('profile-choice').value)clearBooks();});
+$('books-open').onclick=()=>run(()=>loadBooks());
+$('books-more').onclick=()=>run(()=>loadBooks(true));
+$('profiles-open').onclick=()=>run(()=>loadProfiles());
+$('profiles-more').onclick=()=>run(()=>loadProfiles(true));
+$('profiles-back').onclick=()=>{if(!busy&&!signedOut&&authenticated){clearProfiles();report('Подготовьте первую анкету.');}};
+async function reviewPreparedSnapshot(r,generation,epoch,pending){
+ if(r.checkout_status!=='created')return false;
+ if(!generationOk(r.checkout_digest))throw Error('snapshot digest');
+ const matches=await recoveredChoiceMatches(r.checkout_choice,generation,pending);
+ if(epoch!==sessionEpoch||signedOut||!authenticated||generation!==formGeneration||state!==pending)throw Error('stale');
+ if(!matches)throw Error('choice');
+ showRecovery({...r,formGeneration:generation},pending);
+ $('recovery-heading').focus();
+ return true;
+}
+$('form').addEventListener('submit',e=>{e.preventDefault();run(async()=>{if(state.order_id)return;const chosen=chosenProfile();if(profileMode&&!chosen){report('Сначала выберите героя.');return;}const bookValue=$('book-choice').value;if(chosen&&(booksChild!==chosen.child_id||$('book-picker').hidden||!bookValue)){report('Откройте сказки этого героя и выберите: начать новую или продолжить книгу.');return;}const source=bookValue&&bookValue!=='new'&&booksChild===chosen?.child_id?bookRows.find(b=>b.can_continue&&String(b.story_id)===bookValue):null;if(bookValue&&bookValue!=='new'&&!source){report('Снова выберите книгу этого героя.');return;}const profile={name:$('name').value.trim(),age:Number($('age').value),gender:$('gender').value};const questionnaire={purpose:$('purpose').value,style:$('genre').value,image_style:$('art').value,parent_note:$('note').value.trim()||null};for(const [id,key] of [["animal","favorite_animal"],["color","favorite_color"],["hobby","hobby"],["place","favorite_place"]]){const value=$(id).value.trim();if(value)questionnaire[key]=value;}const generation=formGeneration,epoch=sessionEpoch,requestId=state.request_id||crypto.randomUUID().replace(/-/g,'');const intent=await pendingDigest(generation,requestId,[chosen?'existing':'first',chosen?.child_id??null,source?'continue':'new',source?.story_id??null]);if(epoch!==sessionEpoch||!authenticated||signedOut||generation!==formGeneration)throw Error('stale');if(state.request_id&&state.pending_intent!==intent){report('Не удалось подтвердить исходный выбор. Повторите выбор героя и книги в прежней сессии; не создавайте другой заказ.');return;}if(!state.request_id)save({request_id:requestId,pending_intent:intent});const p=chosen?{child_id:chosen.child_id}:await post('first-profile',profile);if(!idOk(p.child_id))throw Error('profile');const childDigest=await pendingDigest(generation,requestId,['child',p.child_id]);if(epoch!==sessionEpoch||!authenticated||signedOut||generation!==formGeneration)throw Error('stale');if(state.pending_child!==undefined&&state.pending_child!==childDigest){report('Не удалось подтвердить исходного героя. Не создавайте другой заказ.');return;}if(state.pending_child===undefined)save({...state,pending_child:childDigest});const r=await post('prepare',{child_id:p.child_id,tariff:'story',story_mode:source?'continue':'new',...(source?{source_story_id:source.story_id}:{}),client_request_id:state.request_id,questionnaire});if(!validQuote(r))throw Error('quote');if(await reviewPreparedSnapshot(r,generation,epoch,state))return;save({request_id:state.request_id,order_id:r.order_id,minor_units:r.money.minor_units});showOrder();$('order-heading').focus();report('Заказ сохранён. Проверьте сумму перед переходом к тестовой оплате.');});});
+function body(){if(!idOk(state.order_id))throw Error('order');return {order_id:state.order_id};}
+function invoiceBody(){const result=body(),p=checkoutProof;if(p&&p.order_id===result.order_id&&p.generation===formGeneration&&p.epoch===sessionEpoch&&generationOk(p.digest))result.checkout_digest=p.digest;return result;}
+function clearRetry(){cancellationProof=null;$('retry-payment').hidden=true;}
+function clearPay(){$('pay').hidden=true;$('pay').removeAttribute('href');clearRetry();}
+// Keep a private in-memory snapshot only across revalidation of the exact session.
+// Never restore a payment URL or a late request. All book actions still require server checks.
+function captureView(){
+ const view={generation:formGeneration,requestId:state.request_id,orderId:state.order_id,downloadedOrder};
+ if(!state.order_id)Object.assign(view,{fields:Object.fromEntries(draftFields.map(id=>[id,$(id).value])),profileMode,profileRows,profileCursor,profileChoice:$('profile-choice').value,bookRows,bookCursor,booksChild,bookChoice:$('book-choice').value,downloadChoice:$('download-choice').value});
+ return view;
+}
+function restoreDraft(view){
+ if(!view.fields)return;
+ for(const id of draftFields)$(id).value=view.fields[id];
+ if(!view.profileMode)return;
+ profileRows=view.profileRows;profileCursor=view.profileCursor;renderProfiles(view.profileChoice);
+ if(view.booksChild!==null&&String(view.booksChild)===view.profileChoice){
+  const present=chosenProfile()?.child_id===view.booksChild;
+  bookRows=present?view.bookRows:[];bookCursor=present?view.bookCursor:null;booksChild=view.booksChild;renderBooks(view.bookChoice,present?view.downloadChoice:'');
+  if(!present){$('book-picker').hidden=true;$('books-more').hidden=true;}
+ }
+}
+function suspendSession(){if(authenticated&&generationOk(formGeneration))suspendedView=captureView();sessionEpoch++;refreshPending=true;lock(true);}
+function refreshSession(){if(signedOut||!storageOk||document.hidden)return;suspendSession();if(busy)return;refreshPending=false;report('Проверяем защищённый вход.');return checkSession();}
+document.addEventListener('visibilitychange',()=>{if(signedOut)return;if(document.hidden)suspendSession();else refreshSession();});
+window.addEventListener('pagehide',()=>{if(!signedOut)suspendSession();});
+window.addEventListener('pageshow',e=>{if(e.persisted&&!signedOut)refreshSession();});
+window.addEventListener('focus',refreshSession);
+function paymentUrl(value){if(typeof value!=='string')throw Error('url');const u=new URL(value);if(u.protocol!=='https:'||u.hostname!=='yoomoney.ru'||u.username||u.password||u.port)throw Error('url');return u.href;}
+$('accept-recovery').onclick=()=>run(async()=>{
+ const view=recoveryView;
+ if(!view||view.pending!==state||view.epoch!==sessionEpoch||view.generation!==formGeneration||$('recovery').hidden)return;
+ save({request_id:view.pending.request_id,order_id:view.order_id,minor_units:view.minor_units});
+ checkoutProof={order_id:view.order_id,generation:view.generation,epoch:view.epoch,digest:view.digest};
+ showOrder();$('order-heading').focus();report('Сохранённая анкета подтверждена. Проверьте сумму перед тестовой оплатой.');
+});
+$('open').onclick=()=>run(async()=>{if(!idOk(state.order_id)||$('order').hidden)return;clearPay();const r=await post('open-test-invoice',invoiceBody());if(r.order_id!==state.order_id)throw Error('order');checkoutProof=null;if(r.status==='payment_required'){paymentUrl(r.payment_url);$('pay').hidden=false;report('Тестовый счёт готов. Перейдите к оплате, затем вернитесь в эту вкладку.');}else if(r.status==='verification_required')report('Счёт уже существует. Проверьте оплату.');else if(r.status==='refunded')report('Оплата возвращена. Книга недоступна.');else throw Error('status');});
+// A button cannot open a cached provider URL through a context menu. Re-read the owned invoice before navigation.
+$('pay').onclick=()=>run(async()=>{if(!idOk(state.order_id)||$('order').hidden||$('pay').hidden)return;clearPay();const r=await post('open-test-invoice',invoiceBody());if(r.order_id!==state.order_id)throw Error('order');checkoutProof=null;if(r.status==='payment_required'){window.location.assign(paymentUrl(r.payment_url));}else if(r.status==='verification_required')report('Счёт уже существует. Проверьте оплату.');else if(r.status==='refunded')report('Оплата возвращена. Книга недоступна.');else throw Error('status');});
+$('confirm').onclick=()=>run(async()=>{clearPay();const r=await post('confirm-test-payment',body());if(r.order_id!==state.order_id)throw Error('order');if(r.status==='paid')report('Оплата подтверждена. Книга может ещё готовиться. Попробуйте получить PDF.');else if(r.status==='refunded')report('Оплата возвращена. Книга недоступна.');else if(r.status==='canceled'){if(!generationOk(formGeneration)||!generationOk(r.checkout_digest)||typeof r.canceled_payment_id!=='string'||!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(r.canceled_payment_id))throw Error('cancellation');cancellationProof={order_id:r.order_id,digest:r.checkout_digest,payment_id:r.canceled_payment_id,generation:formGeneration,epoch:sessionEpoch};$('retry-payment').hidden=false;report('Предыдущий тестовый платёж отменён. Если хотите, получите новый счёт для этого же заказа.');}else throw Error('status');});
+$('retry-payment').onclick=()=>run(async()=>{const p=cancellationProof;if(!p||$('retry-payment').hidden||$('order').hidden||p.order_id!==state.order_id||p.generation!==formGeneration||p.epoch!==sessionEpoch)return;clearPay();checkoutProof={order_id:p.order_id,digest:p.digest,generation:p.generation,epoch:p.epoch};const r=await post('retry-test-invoice',{order_id:p.order_id,checkout_digest:p.digest,canceled_payment_id:p.payment_id});if(r.order_id!==state.order_id)throw Error('order');if(r.status==='payment_required'){paymentUrl(r.payment_url);checkoutProof=null;$('pay').hidden=false;report('Новый тестовый счёт готов. Перейдите к оплате, затем вернитесь в эту вкладку.');}else if(r.status==='verification_required'){checkoutProof=null;report('Счёт уже существует. Проверьте оплату.');}else throw Error('status');});
+async function deliverPdf(orderId,stillSelected=()=>true){
+ const blob=await post('download-book',{order_id:orderId},true);
+ if(!stillSelected())return false;
+ const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='legendkids.pdf';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);return true;
+}
+$('download').onclick=()=>run(async()=>{clearRetry();clearCompleted();const orderId=body().order_id;if(await deliverPdf(orderId)){downloadedOrder=orderId;$('return-library').hidden=false;report('PDF получен. Можно вернуться к семейной библиотеке.');}});
+$('download-library').onclick=()=>run(async()=>{
+ const child=chosenProfile(),selected=$('download-choice').value;
+ const book=child&&booksChild===child.child_id?bookRows.find(b=>String(b.story_id)===selected):null;
+ if(!book){report('Сначала выберите приобретённую книгу.');return;}
+ if(await deliverPdf(book.order_id,()=>chosenProfile()?.child_id===child.child_id&&booksChild===child.child_id&&$('download-choice').value===selected))report('PDF получен повторно.');
+});
+$('return-library').onclick=()=>run(async()=>{
+ if(!idOk(state.order_id)||downloadedOrder!==state.order_id)return;
+ const orderId=state.order_id, generation=formGeneration;
+ const r=await post('session-status',{order_id:orderId});
+ if(r.status!=='authenticated'||r.formGeneration!==generation||r.order_id!==orderId||!validQuote(r)){const e=Error('session');e.status=401;throw e;}
+ sessionStorage.removeItem(KEY);state={};lock();
+ formGeneration=r.formGeneration;lastGeneration=r.formGeneration;authenticated=true;syncLogout();
+ $('entry').hidden=false;renderProfiles();
+ report('Загружаем семейную библиотеку.');await loadProfiles();
+});
+// Bound the entire revoke exchange, including a stalled response body. Abort is not proof of revocation.
+async function boundedLogout(){
+ const controller=new AbortController();let timer;
+ try{return await Promise.race([post('logout',{},false,controller.signal),new Promise((_,reject)=>{timer=setTimeout(()=>{controller.abort();reject(Error('logout timeout'));},10000);})]);}
+ finally{clearTimeout(timer);}
+}
+// A tombstone replaces order metadata; never restore it while revocation is unconfirmed.
+async function resumePendingLogout(){
+ const epoch=sessionEpoch;
+ report('Данные скрыты. Проверяем состояние предыдущего выхода.');
+ try{
+  const r=await post('session-status',{});
+  if(epoch!==sessionEpoch)return;
+  if(r.status!=='authenticated'||!generationOk(r.formGeneration))throw Error('session');
+  if(!generationOk(lastGeneration)||r.formGeneration!==lastGeneration){
+   logoutBlocked=true;syncLogout();
+   report('Данные скрыты. Сессия изменилась или не была установлена. Для нового заказа используйте закрытый вход в новой вкладке.');return;
+  }
+ }catch(e){
+  if(epoch!==sessionEpoch)return;
+  if(e.status===401){
+   try{sessionStorage.removeItem(KEY);pendingLogoutStored=false;logoutBlocked=true;syncLogout();report('Войдите через закрытый вход и обновите страницу.');return;}catch{}
+  }
+ }
+ if(epoch===sessionEpoch)report('Данные скрыты, но выход на сервере не подтверждён. Повторите выход.');
+}
+// Local closure is independent of an outstanding order/payment/download request.
+$('logout').onclick=async()=>{
+ if(logoutBusy||logoutConfirmed||logoutBlocked||!generationOk(lastGeneration))return;
+ logoutBusy=true;$('logout').disabled=true;
+ sessionEpoch++;signedOut=true;refreshPending=false;lock();state={};
+ pendingLogoutStored=false;try{sessionStorage.setItem(KEY,JSON.stringify({logout_pending:true,generation:lastGeneration}));pendingLogoutStored=true;}catch{try{sessionStorage.removeItem(KEY);}catch{}}
+ report('Данные скрыты. Проверяем завершение сессии на сервере.');
+ try{
+  const r=await boundedLogout();
+  if(r.status!=='signed-out')throw Error('logout');
+  logoutConfirmed=true;
+  let cleared=true;try{sessionStorage.removeItem(KEY);pendingLogoutStored=false;}catch{cleared=false;}
+  report(cleared?'Вы вышли. Для нового заказа войдите через закрытый вход.':'Сессия закрыта. Очистить состояние вкладки не удалось.');
+ }catch(e){
+  if(e.status===409){logoutBlocked=true;report('Данные скрыты. Сессия изменилась. Для нового заказа используйте закрытый вход в новой вкладке.');return;}
+  report('Данные скрыты, но выход на сервере не подтверждён. Повторите выход.'+(pendingLogoutStored?'':' Не обновляйте страницу: сохранить блокировку не удалось.'));
+ }finally{logoutBusy=false;syncLogout();}
+};
+syncLogout();
+if(pendingLogoutStored)resumePendingLogout();else checkSession();
+</script></body></html>
