@@ -296,7 +296,10 @@ async function click(e,id){await e[id].onclick();}
  finishRecheck();await tick();await tick();assert(!e.entry.hidden);assert.equal(e.name.value,'Synthetic');assert.equal(e.age.value,'7');assert.equal(e.note.value,'Test note');assert.equal(e.purpose.value,'brave');assert.equal(e.animal.value,'Fox');assert(!storage.has(key));
  // A different session, including another family, never restores the old form.
  queue.push({path:'session-status',data:{status:'authenticated'},generation:'b'.repeat(64)});await e.lifecycle.windowEvents.focus();
- assert(!e.entry.hidden);assert.equal(e.name.value,'');assert.equal(e.note.value,'');assert.equal(e.purpose.value,'bedtime');
+ assert(e.entry.hidden&&e.logout.disabled);assert.equal(e.name.value,'');assert.equal(e.note.value,'');assert.equal(e.purpose.value,'bedtime');
+ {const n=calls.length;await click(e,'logout');await e.lifecycle.windowEvents.focus();assert.equal(calls.length,n);}
+ // A new document may explicitly establish the new trusted session.
+ queue.push({path:'session-status',data:{status:'authenticated'},generation:'b'.repeat(64)});e=load();await tick();assert(!e.entry.hidden);
  // Denied revalidation destroys the snapshot, even if the original generation later returns.
  e.note.value='Do not restore';reply('session-status',{},401);await e.lifecycle.windowEvents.focus();assert(e.entry.hidden);
  queue.push({path:'session-status',data:{status:'authenticated'},generation:'b'.repeat(64)});await e.lifecycle.windowEvents.focus();assert(!e.entry.hidden);assert.equal(e.note.value,'');
@@ -587,9 +590,28 @@ async function click(e,id){await e[id].onclick();}
  n=calls.length;await click(x,'retry-payment');assert.equal(calls.length,n);
  reply('confirm-test-payment',cancellation);await click(x,'confirm');
  queue.push({path:'session-status',data:verifiedQuote,generation:'b'.repeat(64)});await x.lifecycle.windowEvents.focus();
- assert(x['retry-payment'].hidden);n=calls.length;await click(x,'retry-payment');assert.equal(calls.length,n);
+ assert(x['retry-payment'].hidden&&x.order.hidden&&x.logout.disabled);n=calls.length;await click(x,'retry-payment');await click(x,'logout');assert.equal(calls.length,n);
+ // Explicitly reopen the original authenticated order; its stored ID is not lost.
+ reply('session-status',verifiedQuote);x=load();await tick();assert(!x.order.hidden);
  reply('confirm-test-payment',cancellation);await click(x,'confirm');
  reply('confirm-test-payment',{order_id:31,status:'refunded'});await click(x,'confirm');assert(x['retry-payment'].hidden);
+ // Empty bound documents also fail closed on focus, visibility and BFCache restoration.
+ for(const event of ['focus','visibilitychange','pageshow']){
+  storage.clear();reply('session-status',{status:'authenticated'});const oldTab=load();await tick();assert(!oldTab.entry.hidden);
+  if(event==='visibilitychange'){oldTab.lifecycle.document.hidden=true;oldTab.lifecycle.docEvents.visibilitychange();oldTab.lifecycle.document.hidden=false;}
+  if(event==='pageshow')oldTab.lifecycle.windowEvents.pagehide();
+  queue.push({path:'session-status',data:{status:'authenticated'},generation:'b'.repeat(64)});
+  if(event==='focus')await oldTab.lifecycle.windowEvents.focus();else if(event==='pageshow'){oldTab.lifecycle.windowEvents.pageshow({persisted:true});await tick();}else{oldTab.lifecycle.docEvents.visibilitychange();await tick();}
+  assert(oldTab.entry.hidden&&oldTab.order.hidden&&oldTab.logout.disabled);assert.match(oldTab.status.textContent,/Сессия изменилась/);
+  const n=calls.length;await click(oldTab,'logout');await oldTab.lifecycle.windowEvents.focus();assert.equal(calls.length,n);
+ }
+ // An already saved order must remain recoverable in the original trusted account.
+ storage.set(key,JSON.stringify({request_id:'f'.repeat(32),order_id:31,minor_units:35000}));
+ reply('session-status',verifiedQuote);e=load();await tick();assert(!e.order.hidden);const savedBoundOrder=storage.get(key);
+ queue.push({path:'session-status',data:verifiedQuote,generation:'b'.repeat(64)});await e.lifecycle.windowEvents.focus();
+ assert(e.order.hidden&&e.logout.disabled);assert.equal(storage.get(key),savedBoundOrder);
+ {const n=calls.length;await click(e,'confirm');await click(e,'logout');assert.equal(calls.length,n);}
+ reply('session-status',verifiedQuote);e=load();await tick();assert(!e.order.hidden);assert.equal(storage.get(key),savedBoundOrder);
  // The integrated logout contract rejects stale generations without changing the new session.
  storage.clear();reply('session-status',{status:'authenticated'});e=load();await tick();
  reply('logout',{},409);await click(e,'logout');assert(e.logout.disabled);assert(e.entry.hidden);

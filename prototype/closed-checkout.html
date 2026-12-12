@@ -98,6 +98,11 @@ async function checkSession(){
   const r=await post('session-status',state.order_id?{order_id:state.order_id}:state.request_id?{client_request_id:state.request_id}:{});
   if(epoch!==sessionEpoch)return;
   if(r.status!=='authenticated'||!generationOk(r.formGeneration))throw Error('session');
+  // A previously bound document cannot silently adopt a later login in another tab.
+  if(generationOk(lastGeneration)&&r.formGeneration!==lastGeneration){
+   signedOut=true;logoutBlocked=true;refreshPending=false;lock();syncLogout();
+   report('Данные скрыты. Сессия изменилась. Для нового заказа используйте закрытый вход в новой вкладке.');return;
+  }
   if(state.order_id){
    if(r.order_id!==state.order_id||!validQuote(r))throw Error('quote');
    save({...state,minor_units:r.money.minor_units});
