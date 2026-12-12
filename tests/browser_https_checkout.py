@@ -24,6 +24,7 @@ def serve_https(app_factory, tmp_path, *, hostname=None, control=None):
         '-addext', f'subjectAltName=DNS:{hostname or "localhost"},IP:127.0.0.1',
     ], check=True, capture_output=True, timeout=15)
     with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(('127.0.0.1', 0))
         sock.listen(16)
         origin = f'https://{hostname or "127.0.0.1"}:{sock.getsockname()[1]}'
@@ -31,6 +32,7 @@ def serve_https(app_factory, tmp_path, *, hostname=None, control=None):
             app_factory(origin), host='127.0.0.1', port=0,
             ssl_certfile=str(cert), ssl_keyfile=str(key), lifespan='off',
             access_log=False, log_level='warning', proxy_headers=False,
+            timeout_graceful_shutdown=3,
         ))
         worker = threading.Thread(target=server.run, kwargs={'sockets': [sock]}, daemon=True)
         worker.start()
