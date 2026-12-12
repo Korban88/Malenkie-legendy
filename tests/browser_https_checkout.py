@@ -15,17 +15,17 @@ import uvicorn
 
 
 @contextmanager
-def serve_https(app_factory, tmp_path):
+def serve_https(app_factory, tmp_path, *, hostname=None):
     cert, key = tmp_path / 'cert.pem', tmp_path / 'key.pem'
     subprocess.run([
         'openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
         '-keyout', str(key), '-out', str(cert), '-subj', '/CN=localhost',
-        '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1',
+        '-addext', f'subjectAltName=DNS:{hostname or "localhost"},IP:127.0.0.1',
     ], check=True, capture_output=True, timeout=15)
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         sock.listen(16)
-        origin = f'https://127.0.0.1:{sock.getsockname()[1]}'
+        origin = f'https://{hostname or "127.0.0.1"}:{sock.getsockname()[1]}'
         server = uvicorn.Server(uvicorn.Config(
             app_factory(origin), host='127.0.0.1', port=0,
             ssl_certfile=str(cert), ssl_keyfile=str(key), lifespan='off',
@@ -180,3 +180,286 @@ def test_real_browser_prepares_owned_order_and_rejects_stale_tab(request, monkey
 
 # Imported last so the HTTPS helper can also be exercised independently of product imports.
 from test_telegram_checkout import checkout_postgres  # noqa: E402,F401
+
+
+# Shared in-process test-shop HTTP boundary. No provider traffic is possible.
+import base64
+from copy import deepcopy
+import http.client
+import json
+import ssl
+from uuid import UUID
+
+ACCOUNT = '12345'
+SECRET = 'test_synthetic_fixture'
+
+class SyntheticShop:
+    """One shared fixture for POST and GET adapters, retaining lost responses."""
+    def __init__(self):
+        self.shop = {'account_id': ACCOUNT, 'test': True, 'status': 'enabled'}
+        self.by_key = {}
+        self.payments = {}
+        self.calls = []
+        self.lose_next_post = False
+        self.closed = 0
+
+    def connect(self, host, *, timeout, context):
+        assert host == 'api.yookassa.ru' and timeout == 10
+        assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
+        shop = self
+
+        class Connection:
+            def request(self, method, path, body=None, headers=None):
+                assert headers['Authorization'] == 'Basic ' + base64.b64encode(
+                    f'{ACCOUNT}:{SECRET}'.encode()).decode()
+                assert headers['Accept'] == 'application/json'
+                shop.calls.append((method, path, headers.get('Idempotence-Key')))
+                self.status, self.data = shop.reply(method, path, body, headers)
+                if method == 'POST' and shop.lose_next_post:
+                    shop.lose_next_post = False
+                    raise OSError('synthetic response lost after provider persisted payment')
+
+            def getresponse(self):
+                return self
+
+            def read(self, limit):
+                return json.dumps(self.data).encode()[:limit]
+
+            def close(self):
+                shop.closed += 1
+
+        return Connection()
+
+    def reply(self, method, path, body, headers):
+        if method == 'GET' and path == '/v3/me':
+            return 200, deepcopy(self.shop)
+        if method == 'POST' and path == '/v3/payments':
+            key = headers['Idempotence-Key']
+            request = json.loads(body)
+            if key in self.by_key:
+                previous, pid = self.by_key[key]
+                if previous != request:
+                    return 400, {'error': 'synthetic idempotency conflict'}
+                return 200, deepcopy(self.payments[pid])
+            pid = str(UUID(int=len(self.payments) + 1))
+            self.by_key[key] = (deepcopy(request), pid)
+            self.payments[pid] = dict(id=pid, test=True, paid=False, status='pending',
+                amount=request['amount'], recipient={'account_id': ACCOUNT},
+                metadata=request['metadata'], refundable=False,
+                refunded_amount={'value': '0.00', 'currency': 'RUB'},
+                confirmation={'type': 'redirect', 'confirmation_url': 'https://yoomoney.ru/test'})
+            return 200, deepcopy(self.payments[pid])
+        if method == 'GET' and path.startswith('/v3/payments/'):
+            value = self.payments.get(path.rsplit('/', 1)[-1])
+            return (200, deepcopy(value)) if value else (404, {})
+        raise AssertionError('Unexpected synthetic provider operation')
+
+
+def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path):
+    """Actual Chromium, configured product router, PostgreSQL and PDF renderer.
+
+    Synthetic identity issuance and provider HTTP responses only; no external
+    navigation or real provider credentials. Keep payment and generation logic.
+    """
+    import hashlib
+    from io import BytesIO
+    import uuid
+    from fastapi import FastAPI
+    from playwright.sync_api import sync_playwright, expect
+    from pypdf import PdfReader
+    from sqlalchemy import func, select
+    from sqlalchemy.orm import Session
+    from backend.app import book_release
+    from backend.app.config import get_settings
+    from backend.app.db import get_db
+    from backend.app.models import Order, Story
+    from backend.app.routers.web_parent_session import COOKIE, make_configured_parent_router
+    from backend.app.services import pdf_service, story_service
+    from e2e_pdf_smoke import CHAPTERS, _synthetic_image
+
+    assert os.environ.get('LEGENDKIDS_TEST_POSTGRES_DSN'), 'Dedicated CI PostgreSQL is required'
+    engine = request.getfixturevalue('checkout_postgres')
+    cfg = get_settings()
+    images_dir, stories_dir = tmp_path / 'images', tmp_path / 'books'
+    images_dir.mkdir()
+    stories_dir.mkdir()
+    shop = SyntheticShop()
+    monkeypatch.setattr(http.client, 'HTTPSConnection', shop.connect)
+    generations, image_calls = [], []
+
+    def synthetic_text(payload):
+        generations.append(deepcopy(payload))
+        return {'title': 'Синтетическая книга', 'story_text': '\n\n'.join(
+            heading + '\n\n' + paragraph for heading, paragraph in CHAPTERS),
+            'image_prompts': ['test'] * 5, 'recap': ['Событие'],
+            'memory': {'landmark': 'Метка'}, 'next_hook': 'Кто оставил фонарь?'}
+
+    def synthetic_images(**kwargs):
+        image_calls.append(kwargs['count'])
+        assert kwargs['count'] == 5
+        urls = []
+        for slot in range(5):
+            name = uuid.uuid4().hex + '.png'
+            _synthetic_image(images_dir / name, slot)
+            urls.append(cfg.public_base_url + '/files/images/' + name)
+        return urls, None
+
+    def app_factory(origin):
+        for key, value in {
+            'backend_internal_token': secrets.token_hex(32),
+            'web_session_issuer_token': secrets.token_hex(32),
+            'web_yookassa_test_creation_enabled': True,
+            'web_yookassa_test_readback_enabled': True,
+            'web_yookassa_test_account_id': ACCOUNT,
+            'web_yookassa_test_secret': SECRET,
+            'public_base_url': origin,
+            'web_checkout_origin': origin,
+            'images_dir': str(images_dir),
+            'stories_dir': str(stories_dir),
+        }.items():
+            monkeypatch.setattr(cfg, key, value)
+        monkeypatch.setattr(pdf_service, 'settings', cfg)
+        monkeypatch.setattr(book_release, 'get_settings', lambda: cfg)
+        monkeypatch.setattr(story_service, 'generate_story_payload', synthetic_text)
+        monkeypatch.setattr(story_service, 'generate_images', synthetic_images)
+        monkeypatch.setattr(story_service, 'generate_pdf', pdf_service.generate_pdf)
+        app = FastAPI()
+        app.include_router(make_configured_parent_router(cfg, test_generate=story_service.generate_story))
+
+        def dependency():
+            with Session(engine) as db:
+                yield db
+        app.dependency_overrides[get_db] = dependency
+        return app
+
+    executable = shutil.which('google-chrome') or shutil.which('chromium') or shutil.which('chromium-browser')
+    assert executable
+    hostname = 'closed.example.invalid'
+    with serve_https(app_factory, tmp_path, hostname=hostname) as (origin, cert), sync_playwright() as pw:
+        # Trust only the generated certificate's key, not arbitrary HTTPS errors.
+        pem = subprocess.check_output(['openssl', 'x509', '-in', str(cert), '-pubkey', '-noout'])
+        der = subprocess.check_output(['openssl', 'pkey', '-pubin', '-outform', 'DER'], input=pem)
+        pin = base64.b64encode(hashlib.sha256(der).digest()).decode('ascii')
+        browser = pw.chromium.launch(executable_path=executable, headless=True, args=[
+            '--no-sandbox', '--no-proxy-server',
+            '--host-resolver-rules=MAP closed.example.invalid 127.0.0.1',
+            '--ignore-certificate-errors-spki-list=' + pin,
+        ])
+        try:
+            def login(subject):
+                context = browser.new_context(viewport={'width': 390, 'height': 844},
+                    is_mobile=True, has_touch=True, accept_downloads=True, service_workers='block')
+                context.route('**/*', lambda route: route.continue_()
+                              if route.request.url.startswith(origin + '/') else route.abort())
+                page = context.new_page()
+                with page.expect_response(lambda r: r.url == origin + '/api/web/session-status') as rejected:
+                    assert page.goto(origin + '/').ok
+                assert rejected.value.status == 401
+                expect(page.locator('#entry')).to_be_hidden()
+                # Only this synthetic test has the internal issuer key. Use
+                # same-origin browser fetch so Chromium itself processes Set-Cookie.
+                status = page.evaluate('''async ([key, subject]) => {
+                    const r = await fetch('/api/internal/web/parent-session', {
+                        method: 'POST', headers: {'Content-Type': 'application/json',
+                        'X-Legend-Web-Issuer-Key': key}, body: JSON.stringify({parent_subject: subject})});
+                    return r.status;
+                }''', [cfg.web_session_issuer_token, subject])
+                assert status == 200
+                cookie, = [c for c in context.cookies(origin) if c['name'] == COOKIE]
+                assert cookie['secure'] and cookie['httpOnly'] and cookie['sameSite'] == 'Strict'
+                assert COOKIE not in page.evaluate('document.cookie')
+                page.reload()
+                expect(page.locator('#entry')).to_be_visible()
+                return context, page
+
+            def click_response(page, button, endpoint):
+                with page.expect_response(lambda r: r.url == origin + '/api/web/' + endpoint,
+                                          timeout=60000) as response:
+                    page.locator('#' + button).click()
+                return response.value
+
+            def direct_status(page, endpoint, order_id):
+                return page.evaluate('''async ([endpoint, order_id]) => {
+                    const r = await fetch('/api/web/' + endpoint, {method: 'POST',
+                        headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({order_id})}); return r.status;
+                }''', [endpoint, order_id])
+
+            owner, page = login('1' * 32)
+            page.locator('#name').fill('Синтетический герой')
+            page.locator('#age').fill('6')
+            page.locator('#purpose').select_option('bedtime')
+            page.locator('#color').fill('зелёный')
+            prepared = click_response(page, 'prepare', 'prepare')
+            assert prepared.ok
+            quote = prepared.json()
+            order_id = quote['order_id']
+            assert quote['money']['minor_units'] == 35000
+            expect(page.locator('#recovery')).to_be_visible()
+            page.locator('#accept-recovery').click()
+            expect(page.locator('#order')).to_be_visible()
+            assert direct_status(page, 'download-book', order_id) == 404
+
+            opened = click_response(page, 'open', 'open-test-invoice')
+            assert opened.ok and opened.json()['status'] == 'payment_required'
+            expect(page.locator('#pay')).to_be_visible()
+            assert len(shop.payments) == 1
+            first = next(iter(shop.payments))
+            assert shop.payments[first]['amount'] == {'value': '350.00', 'currency': 'RUB'}
+            assert shop.payments[first]['metadata']['order_id'] == str(order_id)
+            # Provider-side synthetic cancellation, not a browser-supplied receipt.
+            shop.payments[first]['status'] = 'canceled'
+            canceled = click_response(page, 'confirm', 'confirm-test-payment')
+            assert canceled.ok and canceled.json()['status'] == 'canceled'
+            expect(page.locator('#retry-payment')).to_be_visible()
+            retried = click_response(page, 'retry-payment', 'retry-test-invoice')
+            assert retried.ok and retried.json()['status'] == 'payment_required'
+            expect(page.locator('#pay')).to_be_visible()
+            assert len(shop.payments) == 2
+            second = next(pid for pid in shop.payments if pid != first)
+            shop.payments[second].update(status='succeeded', paid=True, refundable=True)
+            paid = click_response(page, 'confirm', 'confirm-test-payment')
+            assert paid.ok and paid.json() == {'order_id': order_id, 'status': 'paid'}
+            expect(page.locator('#status')).to_contain_text('Оплата подтверждена')
+            assert len(generations) == 1 and image_calls == [5]
+
+            page.reload()
+            expect(page.locator('#order')).to_be_visible()
+            def download():
+                with page.expect_download(timeout=60000) as event:
+                    page.locator('#download').click()
+                return Path(event.value.path()).read_bytes()
+
+            pdf = download()
+            expect(page.locator('#status')).to_contain_text('PDF получен')
+            assert download() == pdf
+            reader = PdfReader(BytesIO(pdf))
+            assert len(reader.pages) == 9
+            assert sum(len(p.images) for p in reader.pages) >= 5
+            notice = 'Продолжение — в следующей сказке.'
+            assert sum((p.extract_text() or '').count(notice) for p in reader.pages) == 1
+            digest = hashlib.sha256(pdf).hexdigest()
+            with Session(engine) as db:
+                order = db.get(Order, order_id)
+                book = db.scalar(select(Story).where(Story.order_id == order_id))
+                assert order.status == 'paid' and order.provider_payment_id == second
+                assert book.status == 'ready' and book_release.require_complete_pdf(book.pdf_url) == digest
+                assert db.scalar(select(func.count()).select_from(Order)) == 1
+                assert db.scalar(select(func.count()).select_from(Story)) == 1
+
+            other, stranger = login('2' * 32)
+            assert direct_status(stranger, 'download-book', order_id) == 404
+            assert direct_status(stranger, 'confirm-test-payment', order_id) == 404
+            other.close()
+            # Full refund removes the previously delivered book from this order.
+            shop.payments[second]['refunded_amount']['value'] = '350.00'
+            refunded = click_response(page, 'confirm', 'confirm-test-payment')
+            assert refunded.ok and refunded.json()['status'] == 'refunded'
+            assert direct_status(page, 'download-book', order_id) == 404
+            with Session(engine) as db:
+                assert db.get(Order, order_id).status == 'refunded'
+            assert len(generations) == 1 and image_calls == [5]
+            assert len(shop.payments) == 2 and shop.closed == len(shop.calls)
+            owner.close()
+        finally:
+            browser.close()
