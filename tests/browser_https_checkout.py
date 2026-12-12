@@ -282,10 +282,15 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
     from e2e_pdf_smoke import CHAPTERS, _synthetic_image
     from test_payment_registry_writers import activate, rows
 
+    def stage(name):
+        print(f'BROWSER_CHECKOUT[{interrupt_dispatch=}] {name}', flush=True)
+
+    stage('fixture begin')
     assert os.environ.get('LEGENDKIDS_TEST_POSTGRES_DSN'), 'Dedicated CI PostgreSQL is required'
     engine = request.getfixturevalue('checkout_postgres')
     # Explicit migration and activation are mandatory for cancellation rotation.
     activate(engine, monkeypatch)
+    stage('fixture and registry ready')
     cfg = get_settings()
     images_dir, stories_dir = tmp_path / 'images', tmp_path / 'books'
     images_dir.mkdir()
@@ -350,7 +355,9 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
     executable = shutil.which('google-chrome') or shutil.which('chromium') or shutil.which('chromium-browser')
     assert executable
     hostname = 'closed.example.invalid'
+    stage('starting HTTPS and Playwright')
     with serve_https(app_factory, tmp_path, hostname=hostname) as (origin, cert), sync_playwright() as pw:
+        stage('HTTPS and Playwright ready')
         # Trust only the generated certificate's key, not arbitrary HTTPS errors.
         pem = subprocess.check_output(['openssl', 'x509', '-in', str(cert), '-pubkey', '-noout'])
         der = subprocess.check_output(['openssl', 'pkey', '-pubin', '-outform', 'DER'], input=pem)
@@ -361,12 +368,15 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
             '--ignore-certificate-errors-spki-list=' + pin,
         ])
         try:
+            stage('Chromium ready')
             def login(subject):
                 context = browser.new_context(viewport={'width': 390, 'height': 844},
                     is_mobile=True, has_touch=True, accept_downloads=True, service_workers='block')
                 context.route('**/*', lambda route: route.continue_()
                               if route.request.url.startswith(origin + '/') else route.abort())
                 page = context.new_page()
+                page.set_default_timeout(10000)
+                page.set_default_navigation_timeout(15000)
                 with page.expect_response(lambda r: r.url == origin + '/api/web/session-status') as rejected:
                     assert page.goto(origin + '/').ok
                 assert rejected.value.status == 401
@@ -376,7 +386,8 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
                 status = page.evaluate('''async ([key, subject]) => {
                     const r = await fetch('/api/internal/web/parent-session', {
                         method: 'POST', headers: {'Content-Type': 'application/json',
-                        'X-Legend-Web-Issuer-Key': key}, body: JSON.stringify({parent_subject: subject})});
+                        'X-Legend-Web-Issuer-Key': key}, body: JSON.stringify({parent_subject: subject}),
+                        signal: AbortSignal.timeout(10000)});
                     return r.status;
                 }''', [cfg.web_session_issuer_token, subject])
                 assert status == 200
@@ -389,18 +400,21 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
 
             def click_response(page, button, endpoint):
                 with page.expect_response(lambda r: r.url == origin + '/api/web/' + endpoint,
-                                          timeout=60000) as response:
-                    page.locator('#' + button).click()
+                                          timeout=20000) as response:
+                    stage('click ' + endpoint)
+                    page.locator('#' + button).click(timeout=10000)
                 return response.value
 
             def direct_status(page, endpoint, order_id):
                 return page.evaluate('''async ([endpoint, order_id]) => {
                     const r = await fetch('/api/web/' + endpoint, {method: 'POST',
                         headers: {'Content-Type': 'application/json'},
-                        body: JSON.stringify({order_id})}); return r.status;
+                        body: JSON.stringify({order_id}), signal: AbortSignal.timeout(10000)}); return r.status;
                 }''', [endpoint, order_id])
 
+            stage('owner login')
             owner, page = login('1' * 32)
+            stage('owner authenticated')
             page.locator('#name').fill('Синтетический герой')
             page.locator('#age').fill('6')
             page.locator('#purpose').select_option('bedtime')
@@ -415,6 +429,7 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
             expect(page.locator('#order')).to_be_visible()
             assert direct_status(page, 'download-book', order_id) == 404
 
+            stage('unpaid download denied')
             opened = click_response(page, 'open', 'open-test-invoice')
             assert opened.ok and opened.json()['status'] == 'payment_required'
             expect(page.locator('#pay')).to_be_visible()
@@ -435,9 +450,13 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
             second = next(pid for pid in shop.payments if pid != first)
             shop.payments[second].update(status='succeeded', paid=True, refundable=True)
             paid = click_response(page, 'confirm', 'confirm-test-payment')
+            stage('confirmation response received')
             if interrupt_dispatch:
                 assert paid.status == 503, (paid.status, paid.text())
                 assert paid.json()['detail'] == 'Paid order production unavailable'
+                expect(page.locator('#status')).to_contain_text('Не удалось завершить действие')
+                expect(page.locator('#confirm')).to_be_enabled()
+                stage('503 displayed and controls released')
                 assert generations == [] and image_calls == []
                 with Session(engine) as db:
                     order = db.get(Order, order_id)
@@ -445,25 +464,35 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
                     assert order.meta['rub_production_v1'] == 'unstarted'
                     assert db.scalar(select(func.count()).select_from(Story)) == 0
                     owner_id = order.user_id
+                stage('durable paid snapshot verified')
                 assert direct_status(page, 'download-book', order_id) == 404
+                stage('interrupted download denied; recovery begins')
                 assert recover_isolated_web_order(cfg, lambda: Session(engine),
                     order_id=order_id, owner_id=owner_id, test_generate=isolated_generate)
+                stage('first recovery returned')
                 assert not recover_isolated_web_order(cfg, lambda: Session(engine),
                     order_id=order_id, owner_id=owner_id, test_generate=isolated_generate)
                 assert dispatch_attempts == [order_id, order_id]
+                stage('second recovery skipped; reloading saved order')
+                page.reload()
+                expect(page.locator('#order')).to_be_visible()
+                expect(page.locator('#confirm')).to_be_enabled()
+                stage('saved order restored')
                 paid = click_response(page, 'confirm', 'confirm-test-payment')
             assert paid.ok, (paid.status, paid.text())
             assert paid.json() == {'order_id': order_id, 'status': 'paid'}
             expect(page.locator('#status')).to_contain_text('Оплата подтверждена')
             assert len(generations) == 1 and image_calls == [5]
+            stage('confirmed once; reload for delivery')
 
             page.reload()
             expect(page.locator('#order')).to_be_visible()
             def download():
-                with page.expect_download(timeout=60000) as event:
+                with page.expect_download(timeout=20000) as event:
                     page.locator('#download').click()
                 return Path(event.value.path()).read_bytes()
 
+            stage('download begins')
             pdf = download()
             expect(page.locator('#status')).to_contain_text('PDF получен')
             assert download() == pdf
@@ -481,6 +510,7 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
                 assert db.scalar(select(func.count()).select_from(Order)) == 1
                 assert db.scalar(select(func.count()).select_from(Story)) == 1
 
+            stage('PDF validated; foreign login')
             other, stranger = login('2' * 32)
             assert direct_status(stranger, 'download-book', order_id) == 404
             assert direct_status(stranger, 'confirm-test-payment', order_id) == 404
@@ -497,5 +527,8 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
             assert len(shop.payments) == 2 and shop.closed == len(shop.calls)
             assert rows(engine) == {('link', first, order_id), ('link', second, order_id)}
             owner.close()
+            stage('all checks passed')
         finally:
+            stage('closing browser')
             browser.close()
+            stage('browser closed')
