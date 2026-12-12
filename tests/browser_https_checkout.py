@@ -186,6 +186,7 @@ from test_telegram_checkout import checkout_postgres  # noqa: E402,F401
 # Shared in-process test-shop HTTP boundary. No provider traffic is possible.
 import base64
 from copy import deepcopy
+from queue import Queue
 import http.client
 import json
 import ssl
@@ -256,6 +257,31 @@ class SyntheticShop:
         raise AssertionError('Unexpected synthetic provider operation')
 
 
+class ObserveCheckoutFailure:
+    """Record actual ASGI error bytes without consuming the browser response."""
+    def __init__(self, app, *, records):
+        self.app, self.records = app, records
+
+    async def __call__(self, scope, receive, send):
+        if (scope['type'] != 'http' or scope['method'] != 'POST'
+                or scope['path'] != '/api/web/confirm-test-payment'):
+            return await self.app(scope, receive, send)
+        status = None
+        chunks = []
+
+        async def observe(message):
+            nonlocal status
+            if message['type'] == 'http.response.start':
+                status = message['status']
+            await send(message)
+            if status == 503 and message['type'] == 'http.response.body':
+                chunks.append(message.get('body', b''))
+                if not message.get('more_body', False):
+                    self.records.put_nowait((status, b''.join(chunks)))
+
+        await self.app(scope, receive, observe)
+
+
 @pytest.mark.parametrize('interrupt_dispatch', [False, True], ids=['normal', 'recover-paid'])
 def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path, interrupt_dispatch):
     """Actual Chromium, configured product router, PostgreSQL and PDF renderer.
@@ -299,6 +325,7 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
     monkeypatch.setattr(http.client, 'HTTPSConnection', shop.connect)
     generations, image_calls = [], []
     dispatch_attempts = []
+    failure_responses = Queue()
 
     def isolated_generate(db, payload):
         dispatch_attempts.append(payload['order_id'])
@@ -345,6 +372,7 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
         monkeypatch.setattr(story_service, 'generate_pdf', pdf_service.generate_pdf)
         app = FastAPI()
         app.include_router(make_configured_parent_router(cfg, test_generate=isolated_generate))
+        app.add_middleware(ObserveCheckoutFailure, records=failure_responses)
 
         def dependency():
             with Session(engine) as db:
@@ -452,10 +480,16 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
             paid = click_response(page, 'confirm', 'confirm-test-payment')
             stage('confirmation response received')
             if interrupt_dispatch:
-                assert paid.status == 503, (paid.status, paid.text())
-                assert paid.json()['detail'] == 'Paid order production unavailable'
-                expect(page.locator('#status')).to_contain_text('Не удалось завершить действие')
-                expect(page.locator('#confirm')).to_be_enabled()
+                assert paid.status == 503, paid.status
+                stage('503 status verified')
+                # Playwright Response.json() has no per-call timeout. Read the
+                # actual ASGI error body without issuing another payment request.
+                status, error_body = failure_responses.get(timeout=5)
+                assert status == 503
+                assert json.loads(error_body)['detail'] == 'Paid order production unavailable'
+                stage('503 ASGI body verified')
+                expect(page.locator('#status')).to_contain_text('Не удалось завершить действие', timeout=10000)
+                expect(page.locator('#confirm')).to_be_enabled(timeout=10000)
                 stage('503 displayed and controls released')
                 assert generations == [] and image_calls == []
                 with Session(engine) as db:
