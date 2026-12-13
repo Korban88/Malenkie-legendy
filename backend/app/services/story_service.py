@@ -5,7 +5,7 @@ from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import desc, func, or_, select, text
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from ..config import get_settings
 from ..book_release import PersonalizedTextUnavailable, require_complete_images, require_complete_pdf
@@ -227,6 +227,12 @@ def recover_next_paid_pdf(session_factory: Callable[[], Session], *, allow_web: 
             eligible = or_(eligible, (Order.provider == 'link') & (User.channel == 'web')
                            & (Order.tariff == 'story')
                            & (Order.meta['rub_production_v1'].as_string() == 'started'))
+        # A RUB order with multiple Story rows needs reconciliation, not PDF assembly.
+        # Exclude it from the candidate query so it cannot starve a valid order.
+        duplicate = aliased(Story)
+        has_duplicate = select(duplicate.id).where(
+            duplicate.order_id == Order.id, duplicate.id != Story.id,
+        ).correlate(Order, Story).exists()
         candidate = db.execute(
             select(Story, Order)
             .join(Order, Story.order_id == Order.id)
@@ -238,6 +244,7 @@ def recover_next_paid_pdf(session_factory: Callable[[], Session], *, allow_web: 
                 Order.status == 'paid', eligible,
                 Order.provider_payment_id != '',
                 Order.child_id == Child.id, Order.user_id == Child.user_id,
+                or_(Order.provider != 'link', ~has_duplicate),
             )
             .order_by(Story.updated_at, Story.id)
             .limit(1)
@@ -250,6 +257,11 @@ def recover_next_paid_pdf(session_factory: Callable[[], Session], *, allow_web: 
         db.refresh(story)
         if story.status in PDF_PENDING_STATES and (story.error_message is None or story.updated_at <= due):
             if order.provider == 'link':
+                # Recheck after the order lock; the initial snapshot may be stale.
+                if db.scalar(select(Story.id).where(
+                    Story.order_id == order.id, Story.id != story.id,
+                ).limit(1)) is not None:
+                    return True
                 try:
                     require_verified_test_invoice(db, order)
                 except InvalidTestPaymentEvidence:
