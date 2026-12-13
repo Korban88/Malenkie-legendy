@@ -906,6 +906,32 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
                            json=selection).status_code == 401
         assert client.post(library, headers=headers, json={**selection, "owner_id": args["owner_id"]}).status_code == 422
         assert client.post(library, headers=headers, json={**selection, "after_story_id": saved_id}).json() == empty_page
+        # A conflicting saved version must never be shown or downloaded, even
+        # when only one version passes the ready/ownership filter.
+        for duplicate_status in ("ready", "failed", "pdf_pending", "queued", "generating"):
+            with Session(engine) as db:
+                original = db.get(Story, saved_id)
+                duplicate = Story(child_id=original.child_id, order_id=original.order_id,
+                                  episode_number=2, status=duplicate_status,
+                                  title="Synthetic duplicate", pdf_url=original.pdf_url)
+                db.add(duplicate)
+                db.flush()
+                duplicate_id = duplicate.id
+                db.commit()
+            assert client.post(library, headers=headers, json=selection).json() == empty_page
+            refused = client.post(download, headers=headers, json=body)
+            assert refused.status_code == 404, refused.text
+            assert other.post(download, headers=headers, json=body).status_code == 404
+            with Session(engine) as db:
+                assert db.get(Story, saved_id).status == "ready"
+                assert db.get(Order, body["order_id"]).status == "paid"
+                duplicate = db.get(Story, duplicate_id)
+                assert duplicate.status == duplicate_status
+                db.delete(duplicate)
+                db.commit()
+            assert client.post(download, headers=headers, json=body).content == first.content
+        assert client.post(library, headers=headers, json=selection).json() == listed.json()
+        assert calls == ["text", "images"]
         continuation = {**selection, "tariff": "story", "story_mode": "continue",
             "source_story_id": saved_id, "client_request_id": "b"*32,
             "questionnaire": {"purpose": "bedtime", "style": "adventure", "image_style": "watercolor"}}
