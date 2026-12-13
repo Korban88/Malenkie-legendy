@@ -440,6 +440,17 @@ def reserve_test_invoice_creation(db, *, order_id: int, owner_id: int,
             require_active_session(db)
         confirmation = _checkout_confirmation(order, quote_digest,
             confirmed_quote_digest, confirmation_generation)
+        # Every creation POST (including an unbound reservation replay) must
+        # still refer to the selected, unchanged source. Leave existing payment
+        # evidence intact; bound-invoice GET/readback does not use this path.
+        from .story_lineage import saved_series, resolved_parent
+        series = saved_series(order)
+        if series is not None and series['mode'] == 'continue':
+            owner = db.get(User, order.user_id)
+            if owner is None:
+                raise ValueError('Prepared order unavailable')
+            resolved_parent(db, {'external_user_id': owner.external_id, 'channel': owner.channel},
+                            order.child_id, series)
         retired_keys = set()
         if retry_canceled_payment_id is not None:
             retired_keys = _archive_canceled_invoice(db, order, account_id=account_id,
