@@ -118,6 +118,15 @@ class BrowserBooks(BaseModel):
     after_story_id: int | None = Field(default=None, gt=0, le=2147483647)
 
 
+def _has_single_web_order_story(db: Session, order_id: int, story_id: int) -> bool:
+    from ..models import Story
+
+    # Include every saved version, even failed or mismatched-child rows.
+    # The caller already holds the Order lock; never pick a winner silently.
+    ids = db.scalars(select(Story.id).where(Story.order_id == order_id).limit(2)).all()
+    return ids == [story_id]
+
+
 def _owned_books(payload: BrowserBooks, subject: str, db: Session) -> dict:
     from ..book_release import require_complete_pdf
     from ..models import Child, Order, Story, User
@@ -140,6 +149,8 @@ def _owned_books(payload: BrowserBooks, subject: str, db: Session) -> dict:
                           .with_for_update(of=Order).execution_options(populate_existing=True)).all()
         books = []
         for story, order in rows[:page_size]:
+            if not _has_single_web_order_story(db, order.id, story.id):
+                continue
             try:
                 require_verified_test_invoice(db, order)
             except ValueError:
@@ -386,18 +397,21 @@ def _download_owned_test_book(payload: BrowserConfirmation, subject: str,
     from ..private_media import locate_media
     from ..services.web_test_invoice import require_verified_test_invoice
 
-    row = db.execute(select(Story, Order).join(Order, Story.order_id == Order.id)
+    rows = db.execute(select(Story, Order).join(Order, Story.order_id == Order.id)
         .join(Child, Story.child_id == Child.id)
         .join(User, Order.user_id == User.id).where(
             Order.id == payload.order_id, User.external_id == 'web:' + subject,
             User.channel == 'web', Child.user_id == User.id, Order.child_id == Child.id,
             Order.provider == 'link', Order.tariff == 'story', Order.status == 'paid',
-            Story.status == 'ready', Story.pdf_url != '').with_for_update(of=Order)
-        .execution_options(populate_existing=True)).one_or_none()
-    if row is None:
+            Story.status == 'ready', Story.pdf_url != '').limit(2).with_for_update(of=Order)
+        .execution_options(populate_existing=True)).all()
+    if len(rows) != 1:
         db.rollback()
         raise HTTPException(404, 'Book unavailable')
-    story, order = row
+    story, order = rows[0]
+    if not _has_single_web_order_story(db, order.id, story.id):
+        db.rollback()
+        raise HTTPException(404, 'Book unavailable')
     try:
         require_verified_test_invoice(db, order)
     except ValueError:
