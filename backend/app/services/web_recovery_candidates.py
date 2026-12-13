@@ -56,3 +56,28 @@ def find_unstaged_started_web_orders(db: Session, *, after_order_id: int, limit:
         ).order_by(Order.id).limit(limit)).all())
     finally:
         db.rollback()
+
+
+def find_failed_started_web_orders(db: Session, *, after_order_id: int, limit: int) -> list[int]:
+    """List paid web claims with a matching failed Story for private reconciliation.
+
+    A failed Story is not proof of provider failure or permission to retry.
+    Contradictory or missing receipt metadata remains visible for investigation.
+    Never mutate orders, dispatch production, refund or deliver from this read.
+    """
+    if type(after_order_id) is not int or after_order_id < 0 or type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError('Invalid reconciliation page')
+    if db.in_transaction():
+        raise ValueError('Reconciliation discovery requires a fresh session')
+    try:
+        return list(db.scalars(select(Order.id).join(
+            User, Order.user_id == User.id).join(Child, Order.child_id == Child.id).where(
+            Order.id > after_order_id, Child.user_id == Order.user_id,
+            User.channel == 'web', User.external_id.startswith('web:'),
+            Order.provider == 'link', Order.tariff == 'story', Order.status == 'paid',
+            Order.meta['rub_production_v1'].as_string() == 'started',
+            select(Story.id).where(Story.order_id == Order.id,
+                Story.child_id == Order.child_id, Story.status == 'failed').exists(),
+        ).order_by(Order.id).limit(limit)).all())
+    finally:
+        db.rollback()

@@ -245,3 +245,78 @@ def test_bad_reconciliation_page(checkout_engine, after, limit):
         with pytest.raises(ValueError, match='Invalid reconciliation page'):
             reconcile(db, after_order_id=after, limit=limit)
         assert not db.in_transaction()
+
+
+from backend.app.services.web_recovery_candidates import find_failed_started_web_orders as failed
+
+
+@pytest.mark.parametrize('fixture', ['checkout_engine', 'checkout_postgres'])
+def test_failed_started_web_reconciliation(request, fixture):
+    engine = request.getfixturevalue(fixture)
+    started = {'rub_production_v1': 'started'}
+    with Session(engine) as db:
+        db.add_all([User(id=1, channel='web', external_id='web:a'),
+                    User(id=2, channel='web', external_id='web:b'),
+                    User(id=3, channel='telegram', external_id='web:c')])
+        db.flush()
+        db.add_all([Child(id=i, user_id=i, name='Synthetic', age=6) for i in range(1, 4)])
+        db.flush()
+
+        def add(i, story='failed', story_child=None, **overrides):
+            values = {**dict(id=i, user_id=1, child_id=1, provider='link',
+                tariff='story', status='paid', amount_rub=35000,
+                provider_payment_id=str(i), meta=started), **overrides}
+            db.add(Order(**values))
+            db.flush()
+            if story is not None:
+                db.add(Story(order_id=i, child_id=values['child_id'] if story_child is None
+                    else story_child, episode_number=1, status=story))
+
+        add(1, provider_payment_id=None)
+        add(2, meta={**started, 'yookassa_test_full_refund_v1': {'corrupt': True}})
+        add(3, story=None)
+        add(4, story='ready')
+        add(5, story='pdf_pending')
+        add(6, story='generating')
+        add(7, status='refunded')
+        add(8, meta={'rub_production_v1': 'unstarted'})
+        add(9, child_id=2)
+        add(10, story_child=2)
+        add(11, user_id=3, child_id=3)
+        add(12, user_id=2, child_id=2,
+            meta={**started, 'rub_production_attempt_v1': {'attempt_id': 'synthetic'}})
+        add(13, provider='telegram_stars')
+        add(14, tariff='other')
+        db.commit()
+
+    def snapshot(db):
+        orders = list(db.execute(select(Order.id, Order.status, Order.meta,
+            Order.provider_payment_id).order_by(Order.id)))
+        stories = list(db.execute(select(Story.id, Story.order_id, Story.child_id,
+            Story.status).order_by(Story.id)))
+        return orders, stories
+
+    with Session(engine) as db:
+        before = snapshot(db)
+    for _ in range(2):
+        with Session(engine) as db:
+            assert failed(db, after_order_id=0, limit=1) == [1]
+            assert not db.in_transaction()
+            assert failed(db, after_order_id=1, limit=1) == [2]
+            assert failed(db, after_order_id=2, limit=100) == [12]
+            assert failed(db, after_order_id=12, limit=100) == []
+            assert failed(db, after_order_id=0, limit=100) == [1, 2, 12]
+            assert reconcile(db, after_order_id=0, limit=100) == [3]
+    with Session(engine) as db:
+        assert snapshot(db) == before
+        with pytest.raises(ValueError, match='fresh session'):
+            failed(db, after_order_id=0, limit=1)
+        assert db.in_transaction()
+
+
+@pytest.mark.parametrize('after,limit', [(True,1), (-1,1), (0,True), (0,0), (0,101), (0,1.5)])
+def test_bad_failed_reconciliation_page(checkout_engine, after, limit):
+    with Session(checkout_engine) as db:
+        with pytest.raises(ValueError, match='Invalid reconciliation page'):
+            failed(db, after_order_id=after, limit=limit)
+        assert not db.in_transaction()
