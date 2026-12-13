@@ -1401,11 +1401,50 @@ def test_browser_paid_exact_continuation_and_new_series(request, monkeypatch, fi
             assert owner.post(prepare, headers=headers, json=data).json()["order_id"] == body["order_id"]
             assert other.post(open_invoice, headers=headers, json=body).status_code == 404
             assert owner.post(open_invoice, headers=headers, json=body).status_code == 409
-            opened = owner.post(open_invoice, headers=headers, json={
-                **body, "checkout_digest": prepared.json()["checkout_digest"]})
+            proof = {**body, "checkout_digest": prepared.json()["checkout_digest"]}
+            reserved_key = None
+            if source is not None:
+                from backend.app.services.web_test_invoice import CREATION_KEY
+                # A prepared continuation must not open a new invoice when the
+                # exact selected book changes; nor replay a creation POST then.
+                with Session(engine) as db:
+                    book = db.get(Story, source)
+                    original_text = book.story_text
+                def reject_changed_source():
+                    with Session(engine) as db:
+                        db.get(Story, source).story_text = original_text + " changed"
+                        db.commit()
+                        before = deepcopy(db.get(Order, body["order_id"]).meta)
+                    with monkeypatch.context() as patch:
+                        patch.setattr(transport.TestShopTransport, "post_test_payment", forbidden)
+                        refused = owner.post(open_invoice, headers=headers, json=proof)
+                    assert refused.status_code == 409, refused.text
+                    with Session(engine) as db:
+                        order = db.get(Order, body["order_id"])
+                        assert order.meta == before
+                        assert order.status == "created" and order.provider_payment_id is None
+                        db.get(Story, source).story_text = original_text
+                        db.commit()
+                reject_changed_source()
+                with Session(engine) as db:
+                    assert CREATION_KEY not in db.get(Order, body["order_id"]).meta
+                lost = []
+                def lose_response(self, *, account_id, idempotency_key, request):
+                    lost.append(idempotency_key)
+                    raise ValueError("Synthetic lost creation response")
+                with monkeypatch.context() as patch:
+                    patch.setattr(transport.TestShopTransport, "post_test_payment", lose_response)
+                    assert owner.post(open_invoice, headers=headers, json=proof).status_code == 409
+                with Session(engine) as db:
+                    reserved_key = db.get(Order, body["order_id"]).meta[CREATION_KEY]["idempotency_key"]
+                assert lost == [reserved_key]
+                reject_changed_source()
+            opened = owner.post(open_invoice, headers=headers, json=proof)
             opened.raise_for_status()
             assert opened.json()["status"] == "payment_required"
             assert len(posts) == n
+            if reserved_key is not None:
+                assert posts[-1][0] == reserved_key
             with Session(engine) as db:
                 order = db.get(Order, body["order_id"])
                 assert order.provider_payment_id == posts[-1][1] and order.status == "created"
