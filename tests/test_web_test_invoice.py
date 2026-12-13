@@ -6,6 +6,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from backend.app.models import Child, Order, User
 from backend.app.money import Money
 from backend.app.services.payment_service import confirm_order, prepared_input_digest
+from backend.app.services.story_lineage import bind_series
 from backend.app.services.web_test_invoice import bind_test_invoice
 from test_telegram_checkout import checkout_engine, checkout_postgres
 
@@ -31,10 +32,10 @@ def prepared(request):
                               'money_v1': Money.from_rubles(350).to_metadata(),
                               'web_checkout_v1': {'client_request_id': str(i)*32},
                               'questionnaire_v1': {'purpose': 'friendship'},
-                              'series_v1': {'mode': 'new'},
                           })
             db.add(order)
             db.flush()
+            bind_series(order, None, 1)
             digest = prepared_input_digest(order.meta, order_id=order.id, owner_id=user.id,
                 child_id=child.id, tariff=order.tariff, amount_rub=order.amount_rub, provider=order.provider)
             order.meta = {**order.meta, 'prepared_input_v1': digest}
@@ -618,6 +619,30 @@ def test_reserve_test_invoice_creation(prepared, monkeypatch, case):
         assert order.meta[service.CREATION_KEY] == initial
         if case == 'replay':
             assert order.status == 'created' and order.provider_payment_id is None
+
+
+def test_creation_rejects_incomplete_story_selection_even_with_matching_digest(prepared):
+    from backend.app.services import web_test_invoice as service
+
+    engine, (first, _) = prepared
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        order.meta = {**order.meta, 'series_v1': {'mode': 'new'}}
+        digest = prepared_input_digest(order.meta, order_id=order.id, owner_id=order.user_id,
+            child_id=order.child_id, tariff=order.tariff, amount_rub=order.amount_rub,
+            provider=order.provider)
+        order.meta = {**order.meta, 'prepared_input_v1': digest}
+        before = dict(order.meta)
+        db.commit()
+    args = {k: first[k] for k in ('order_id', 'owner_id', 'account_id')}
+    with Session(engine) as db, pytest.raises(ValueError, match='Saved story selection is incomplete'):
+        service.reserve_test_invoice_creation(db, **args, quote_digest=digest,
+            return_url='https://closed.example.invalid/payment-return')
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        assert order.meta == before
+        assert service.CREATION_KEY not in order.meta
+        assert order.status == 'created' and order.provider_payment_id is None
 
 
 @pytest.mark.parametrize('identifier', [PAYMENT, OTHER_PAYMENT, None])
