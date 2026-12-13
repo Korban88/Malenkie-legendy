@@ -406,7 +406,7 @@ def fresh_recovery_worker():
 
 
 @contextmanager
-def restarted_http_process(engine, cfg, cert, tmp_path):
+def restarted_http_process(engine, cfg, cert, tmp_path, *, startup_recovery=False):
     """Serve the existing test database and media in a new interpreter."""
     import sys
     from urllib.parse import urlsplit
@@ -417,7 +417,7 @@ def restarted_http_process(engine, cfg, cert, tmp_path):
     assert origin.scheme == 'https' and origin.hostname == 'closed.example.invalid'
     payload = {
         'schema': schema, 'port': origin.port, 'cert': str(cert),
-        'key': str(tmp_path / 'key.pem'),
+        'key': str(tmp_path / 'key.pem'), 'startup_recovery': startup_recovery,
         'settings': {key: getattr(cfg, key) for key in (
             'backend_internal_token', 'web_session_issuer_token',
             'public_base_url', 'web_checkout_origin', 'images_dir', 'stories_dir',
@@ -463,7 +463,7 @@ def restarted_http_process(engine, cfg, cert, tmp_path):
 
 
 def fresh_http_worker():
-    """Isolated delivery-only restart; never run from application startup."""
+    """Isolated HTTP restart with optional synthetic startup; never the default app."""
     import re
     import sys
     from fastapi import FastAPI, Request
@@ -474,6 +474,10 @@ def fresh_http_worker():
     from backend.app import book_release
     from backend.app.db import get_db
     from backend.app.routers.web_parent_session import make_configured_parent_router
+    from backend.app.services import pdf_service, story_service
+    from backend.app.services.web_recovery_pass import make_isolated_web_recovery_lifespan
+    from e2e_pdf_smoke import CHAPTERS, _synthetic_image
+    import uuid
 
     payload = json.load(sys.stdin)
     url = make_url(os.environ['LEGENDKIDS_TEST_POSTGRES_DSN'])
@@ -486,8 +490,26 @@ def fresh_http_worker():
         'options': f'-csearch_path={schema} -cstatement_timeout=15000',
     })
     cfg = get_settings()
+    generations, images = [], []
     def forbidden(*args, **kwargs):
-        raise AssertionError('No provider HTTP or generation during fresh delivery')
+        raise AssertionError('No provider HTTP or unapproved generation during fresh HTTP restart')
+
+    def synthetic_text(payload):
+        generations.append(1)
+        return {'title': 'Синтетическая книга', 'story_text': '\n\n'.join(
+            heading + '\n\n' + paragraph for heading, paragraph in CHAPTERS),
+            'image_prompts': ['test'] * 5, 'recap': ['Событие'],
+            'memory': {'landmark': 'Метка'}, 'next_hook': 'Кто оставил фонарь?'}
+
+    def synthetic_images(**kwargs):
+        assert kwargs['count'] == 5
+        images.append(kwargs['count'])
+        urls = []
+        for slot in range(5):
+            name = uuid.uuid4().hex + '.png'
+            _synthetic_image(Path(cfg.images_dir) / name, slot)
+            urls.append(cfg.public_base_url + '/files/images/' + name)
+        return urls, None
     try:
         with engine.connect() as conn:
             assert conn.scalar(text('SELECT current_schema()')) == schema
@@ -508,7 +530,18 @@ def fresh_http_worker():
                 mp.setattr(cfg, key, value)
             mp.setattr(http.client, 'HTTPSConnection', forbidden)
             mp.setattr(book_release, 'get_settings', lambda: cfg)
-            app = FastAPI()
+            startup = payload['startup_recovery']
+            if startup:
+                mp.setattr(pdf_service, 'settings', cfg)
+                mp.setattr(story_service, 'generate_story_payload', synthetic_text)
+                mp.setattr(story_service, 'generate_images', synthetic_images)
+                mp.setattr(story_service, 'generate_pdf', pdf_service.generate_pdf)
+                app = FastAPI(lifespan=make_isolated_web_recovery_lifespan(
+                    cfg, lambda: Session(engine), limit=1, scan_limit=2,
+                    test_generate=story_service.generate_story))
+            else:
+                app = FastAPI()
+            # HTTP requests may read books, but cannot initiate generation.
             app.include_router(make_configured_parent_router(cfg, test_generate=forbidden))
 
             def dependency():
@@ -520,18 +553,23 @@ def fresh_http_worker():
             async def process_evidence(request: Request, call_next):
                 response = await call_next(request)
                 response.headers['X-Test-Process'] = str(os.getpid())
+                if startup:
+                    report = app.state.isolated_web_recovery_page
+                    response.headers['X-Test-Startup-Handoffs'] = str(report.handed_off)
+                    response.headers['X-Test-Startup-Generations'] = str(len(generations))
+                    response.headers['X-Test-Startup-Images'] = str(sum(images))
                 return response
 
             uvicorn.run(app, host='127.0.0.1', port=payload['port'],
                         ssl_certfile=payload['cert'], ssl_keyfile=payload['key'],
-                        lifespan='off', access_log=False, log_level='warning',
+                        lifespan='on' if startup else 'off', access_log=False, log_level='warning',
                         proxy_headers=False)
     finally:
         engine.dispose()
 
 
-@pytest.mark.parametrize('interrupt_dispatch', [False, True, 'fresh-process', 'restart-http'],
-                         ids=['normal', 'recover-paid', 'recover-fresh-process', 'restart-http'])
+@pytest.mark.parametrize('interrupt_dispatch', [False, True, 'fresh-process', 'restart-http', 'startup-http'],
+                         ids=['normal', 'recover-paid', 'recover-fresh-process', 'restart-http', 'startup-http'])
 def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path, interrupt_dispatch):
     """Actual Chromium, configured product router, PostgreSQL and PDF renderer.
 
@@ -754,6 +792,71 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
                 stage('durable paid snapshot verified')
                 assert direct_status(page, 'download-book', order_id) == 404
                 stage('interrupted download denied; recovery begins')
+                if interrupt_dispatch == 'startup-http':
+                    # No explicit recovery or second payment confirmation: the
+                    # new HTTP process must recover before accepting connections.
+                    other, stranger = login('2' * 32)
+                    original_cookie = next(c for c in owner.cookies(origin) if c['name'] == COOKIE)
+                    provider_calls = len(shop.calls)
+                    server_control['stop']()
+                    pdf = None
+                    pids = []
+                    for expected in (1, 0):
+                        with restarted_http_process(engine, cfg, cert, tmp_path, startup_recovery=True) as pid:
+                            pids.append(pid)
+                            with page.expect_response(lambda r: r.url == origin + '/api/web/session-status',
+                                                      timeout=15000) as response:
+                                page.reload()
+                            assert response.value.status == 200
+                            headers = response.value.headers
+                            assert headers['x-test-process'] == str(pid)
+                            assert headers['x-test-startup-handoffs'] == str(expected)
+                            assert headers['x-test-startup-generations'] == str(expected)
+                            assert headers['x-test-startup-images'] == str(expected * 5)
+                            assert next(c for c in owner.cookies(origin) if c['name'] == COOKIE) == original_cookie
+                            # Actual same-origin Chromium request, not a second
+                            # confirm or an internal filesystem read.
+                            result = page.evaluate('''async (order_id) => {
+                                const r = await fetch('/api/web/download-book', {method: 'POST',
+                                    headers: {'Content-Type': 'application/json'},
+                                    body: JSON.stringify({order_id}), signal: AbortSignal.timeout(15000)});
+                                if (!r.ok) return {status: r.status};
+                                const bytes = new Uint8Array(await r.arrayBuffer());
+                                let raw = '';
+                                for (let i = 0; i < bytes.length; i += 8192)
+                                    raw += String.fromCharCode(...bytes.subarray(i, i + 8192));
+                                return {status: r.status, pdf: btoa(raw)};
+                            }''', order_id)
+                            assert result['status'] == 200
+                            delivered = base64.b64decode(result['pdf'], validate=True)
+                            if pdf is None:
+                                pdf = delivered
+                            assert delivered == pdf
+                            assert direct_status(stranger, 'download-book', order_id) == 404
+                            assert direct_status(stranger, 'confirm-test-payment', order_id) == 404
+                            with Session(engine) as db:
+                                order = db.get(Order, order_id)
+                                book = db.scalar(select(Story).where(Story.order_id == order_id))
+                                assert order.status == 'paid' and order.provider_payment_id == second
+                                assert book.status == 'ready'
+                                assert book_release.require_complete_pdf(book.pdf_url) == hashlib.sha256(pdf).hexdigest()
+                                assert db.scalar(select(func.count()).select_from(Order)) == 1
+                                assert db.scalar(select(func.count()).select_from(Story)) == 1
+                            print(f'HTTP_STARTUP pid={pid} handoffs={expected} pdf_sha256={hashlib.sha256(pdf).hexdigest()}', flush=True)
+                    assert len(set(pids)) == 2
+                    reader = PdfReader(BytesIO(pdf))
+                    assert len(reader.pages) == 9
+                    assert sum(len(p.images) for p in reader.pages) >= 5
+                    notice = 'Продолжение — в следующей сказке.'
+                    assert sum((p.extract_text() or '').count(notice) for p in reader.pages) == 1
+                    assert dispatch_attempts == [order_id] and generations == [] and image_calls == []
+                    assert len(shop.payments) == 2 and len(shop.calls) == provider_calls
+                    assert shop.closed == len(shop.calls)
+                    assert rows(engine) == {('link', first, order_id), ('link', second, order_id)}
+                    other.close()
+                    owner.close()
+                    stage('automatic HTTP startup recovery verified')
+                    return
                 if fresh_process:
                     first_report = recover_in_fresh_process(engine, cfg, order_id, owner_id)
                     assert first_report['recovered'] is True
