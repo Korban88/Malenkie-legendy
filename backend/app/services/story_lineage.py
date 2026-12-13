@@ -34,6 +34,11 @@ def story_source(db, payload, story_id, *, verify_pdf=False):
     if (row is None or not (row.Story.story_text or '').strip()
             or payload.get('child_id') not in (None, row.Child.id)):
         raise ValueError('Source book is unavailable for this child')
+    if row.Order.provider == 'link':
+        # Count every stored version, including non-ready and mismatched-child rows.
+        ids = db.scalars(select(Story.id).where(Story.order_id == row.Order.id).limit(2)).all()
+        if ids != [row.Story.id]:
+            raise ValueError('Source book is unavailable for this child')
     if verify_pdf:
         try:
             require_complete_pdf(row.Story.pdf_url)
