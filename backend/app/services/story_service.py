@@ -385,6 +385,15 @@ def dispatch_verified_web_order(db: Session, *, order_id: int, owner_id: int,
     return True
 
 
+def _unique_story_for_paid_order(db: Session, query, paid_order: Order) -> Story | None:
+    if paid_order.provider != 'link':
+        return db.scalar(query)
+    matches = db.scalars(query.limit(2)).all()
+    if len(matches) > 1:
+        raise ValueError('Ambiguous saved stories require reconciliation')
+    return matches[0] if matches else None
+
+
 def generate_story(db: Session, payload: dict) -> Story:
     recovery_only = payload.get('resume_unstarted_only') is True
     if recovery_only and (not payload.get('order_id') or not payload.get('telegram_payment_charge_id')
@@ -469,7 +478,7 @@ def generate_story(db: Session, payload: dict) -> Story:
 
     # A paid order is an idempotency key: never create a second story for it.
     order_story = select(Story).where(Story.order_id == order_id).execution_options(populate_existing=True)
-    story_for_order = db.scalar(order_story)
+    story_for_order = _unique_story_for_paid_order(db, order_story, paid_order)
     if story_for_order is not None:
         if story_for_order.child_id != child_id:
             raise ValueError('Saved story does not belong to this paid child')
@@ -482,7 +491,7 @@ def generate_story(db: Session, payload: dict) -> Story:
         # Historical receipts acquire a single source on their first recovery.
         series = bind_untracked_order(db, paid_order, {**payload, 'episode_number': questionnaire['episode_number']})
         _checkpoint_paid_order(db, payload, order_id, user_id, child_id)
-        concurrent = db.scalar(order_story)
+        concurrent = _unique_story_for_paid_order(db, order_story, paid_order)
         if concurrent is not None:
             if concurrent.child_id != child_id:
                 raise ValueError('Saved story does not belong to this paid child')
@@ -510,7 +519,7 @@ def generate_story(db: Session, payload: dict) -> Story:
         paid_order.meta = {**production, 'telegram_production_v1': 'started'}
     if paid_order.provider == 'link' or 'telegram_production_v1' in production:
         paid_order = _checkpoint_paid_order(db, payload, order_id, user_id, child_id)
-        concurrent = db.scalar(order_story)
+        concurrent = _unique_story_for_paid_order(db, order_story, paid_order)
         if concurrent is not None:
             if concurrent.child_id != child_id:
                 raise ValueError('Saved story does not belong to this paid child')
