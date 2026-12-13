@@ -31,3 +31,28 @@ def find_unstarted_web_candidates(db: Session, *, after_order_id: int, limit: in
         return [(order_id, owner_id) for order_id, owner_id in rows]
     finally:
         db.rollback()
+
+
+def find_unstaged_started_web_orders(db: Session, *, after_order_id: int, limit: int) -> list[int]:
+    """List paid web claims without a visible Story for private reconciliation.
+
+    This is not a list of failed or stale attempts: a worker may still be
+    active. Missing, malformed or contradictory receipt metadata is retained
+    for investigation, not accepted as payment evidence. Only order IDs are
+    returned; this read must never authorize generation, refund or delivery.
+    """
+    if type(after_order_id) is not int or after_order_id < 0 or type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError('Invalid reconciliation page')
+    if db.in_transaction():
+        raise ValueError('Reconciliation discovery requires a fresh session')
+    try:
+        return list(db.scalars(select(Order.id).join(
+            User, Order.user_id == User.id).join(Child, Order.child_id == Child.id).where(
+            Order.id > after_order_id, Child.user_id == Order.user_id,
+            User.channel == 'web', User.external_id.startswith('web:'),
+            Order.provider == 'link', Order.tariff == 'story', Order.status == 'paid',
+            Order.meta['rub_production_v1'].as_string() == 'started',
+            ~select(Story.id).where(Story.order_id == Order.id).exists(),
+        ).order_by(Order.id).limit(limit)).all())
+    finally:
+        db.rollback()

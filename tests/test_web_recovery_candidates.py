@@ -175,3 +175,73 @@ def test_discovery_rechecks_receipt_and_claim(prepared, monkeypatch, change):
         assert order.meta['yookassa_test_receipt_v1'] == (
             {'corrupt': True} if change == 'corrupt' else receipt_before)
         assert db.scalar(select(func.count()).select_from(Story)) == 0
+
+
+from backend.app.services.web_recovery_candidates import find_unstaged_started_web_orders as reconcile
+
+
+@pytest.mark.parametrize('fixture', ['checkout_engine', 'checkout_postgres'])
+def test_unstaged_started_web_reconciliation(request, fixture):
+    engine = request.getfixturevalue(fixture)
+    started = {'rub_production_v1': 'started'}
+    with Session(engine) as db:
+        db.add_all([User(id=1, channel='web', external_id='web:a'),
+                    User(id=2, channel='web', external_id='web:b'),
+                    User(id=3, channel='telegram', external_id='web:c'),
+                    User(id=4, channel='web', external_id='not-web')])
+        db.flush()
+        db.add_all([Child(id=i, user_id=i, name='Synthetic', age=6) for i in range(1, 5)])
+        db.flush()
+
+        def add(i, **overrides):
+            db.add(Order(**{**dict(id=i, user_id=1, child_id=1, provider='link',
+                tariff='story', status='paid', amount_rub=35000,
+                provider_payment_id=str(i), meta=started), **overrides}))
+
+        # Incomplete and contradictory evidence must remain visible for
+        # investigation; neither is authorization to regenerate or refund.
+        add(1, provider_payment_id=None)
+        add(2, meta={**started, 'yookassa_test_full_refund_v1': {'test': 1}})
+        add(3, status='refunded')
+        add(4, meta={'rub_production_v1': 'unstarted'})
+        add(5)
+        add(6, child_id=2)
+        add(7, user_id=3, child_id=3)
+        add(8, user_id=4, child_id=4)
+        add(9, provider='telegram_stars')
+        add(10, tariff='other')
+        add(11, user_id=2, child_id=2)
+        add(12, status='created')
+        add(13, meta={})
+        db.flush()
+        db.add(Story(order_id=5, child_id=1, episode_number=1))
+        db.commit()
+
+    def snapshot(db):
+        return [(o.id, o.status, o.meta, o.provider_payment_id)
+                for o in db.scalars(select(Order).order_by(Order.id))]
+
+    with Session(engine) as db:
+        before = snapshot(db)
+    with Session(engine) as db:
+        assert reconcile(db, after_order_id=0, limit=1) == [1]
+        assert not db.in_transaction()
+        assert reconcile(db, after_order_id=1, limit=1) == [2]
+        assert reconcile(db, after_order_id=2, limit=100) == [11]
+        assert reconcile(db, after_order_id=11, limit=100) == []
+        assert reconcile(db, after_order_id=0, limit=100) == [1, 2, 11]
+        assert not db.in_transaction()
+    with Session(engine) as db:
+        assert snapshot(db) == before
+        assert db.scalar(select(func.count()).select_from(Story)) == 1
+        with pytest.raises(ValueError, match='fresh session'):
+            reconcile(db, after_order_id=0, limit=1)
+        assert db.in_transaction()
+
+
+@pytest.mark.parametrize('after,limit', [(True,1), (-1,1), (0,True), (0,0), (0,101), (0,1.5)])
+def test_bad_reconciliation_page(checkout_engine, after, limit):
+    with Session(checkout_engine) as db:
+        with pytest.raises(ValueError, match='Invalid reconciliation page'):
+            reconcile(db, after_order_id=after, limit=limit)
+        assert not db.in_transaction()
