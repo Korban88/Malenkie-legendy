@@ -16,7 +16,7 @@ from test_telegram_checkout import checkout_engine, checkout_postgres
 from test_web_test_invoice import prepared, OTHER_PAYMENT, _mock_invoice_readback, _confirm_reserved
 
 
-@pytest.mark.parametrize('mode', ['one_page', 'two_pages', 'executor_error', 'external_origin',
+@pytest.mark.parametrize('mode', ['one_page', 'two_pages', 'startup_cursor', 'executor_error', 'external_origin',
     'quote', 'binding', 'payment_id', 'account', 'invoice_shape', 'infra', 'plain_error',
     'zero_amount', 'negative_amount'])
 def test_recovery_page(prepared, monkeypatch, mode):
@@ -102,7 +102,17 @@ def test_recovery_page(prepared, monkeypatch, mode):
             run(0, 2)
         assert calls == [b]
     else:
-        if mode == 'two_pages':
+        if mode == 'startup_cursor':
+            from fastapi import FastAPI
+            from fastapi.testclient import TestClient
+            from backend.app.services.web_recovery_pass import make_isolated_web_recovery_lifespan
+            app = FastAPI(lifespan=make_isolated_web_recovery_lifespan(
+                cfg, sessions, limit=1, scan_limit=2, test_generate=claim_only))
+            with TestClient(app):
+                assert app.state.isolated_web_recovery_page == RecoveryPage(b, 2, 1, 0, 1)
+            with TestClient(app):
+                assert app.state.isolated_web_recovery_page == RecoveryPage(a, 1, 0, 0, 1)
+        elif mode == 'two_pages':
             assert run(0, 1) == RecoveryPage(a, 1, 0, 0, 1)
             assert run(a, 1) == RecoveryPage(b, 1, 1, 0, 0)
         else:
