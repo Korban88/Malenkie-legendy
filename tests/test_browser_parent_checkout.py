@@ -906,6 +906,10 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
                            json=selection).status_code == 401
         assert client.post(library, headers=headers, json={**selection, "owner_id": args["owner_id"]}).status_code == 422
         assert client.post(library, headers=headers, json={**selection, "after_story_id": saved_id}).json() == empty_page
+        continuation = {**selection, "tariff": "story", "story_mode": "continue",
+            "source_story_id": saved_id, "client_request_id": "b"*32,
+            "questionnaire": {"purpose": "bedtime", "style": "adventure", "image_style": "watercolor"}}
+        prepare = "/api/web/prepare"
         # A conflicting saved version must never be shown or downloaded, even
         # when only one version passes the ready/ownership filter.
         for duplicate_status in ("ready", "failed", "pdf_pending", "queued", "generating"):
@@ -922,7 +926,11 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
             refused = client.post(download, headers=headers, json=body)
             assert refused.status_code == 404, refused.text
             assert other.post(download, headers=headers, json=body).status_code == 404
+            blocked = client.post(prepare, headers=headers, json=continuation)
+            assert blocked.status_code == 409, blocked.text
+            assert other.post(prepare, headers=headers, json=continuation).status_code == 404
             with Session(engine) as db:
+                assert db.scalar(select(func.count()).select_from(Order)) == 1
                 assert db.get(Story, saved_id).status == "ready"
                 assert db.get(Order, body["order_id"]).status == "paid"
                 duplicate = db.get(Story, duplicate_id)
@@ -932,10 +940,6 @@ def test_browser_open_test_invoice_recovers_after_lost_response(request, monkeyp
             assert client.post(download, headers=headers, json=body).content == first.content
         assert client.post(library, headers=headers, json=selection).json() == listed.json()
         assert calls == ["text", "images"]
-        continuation = {**selection, "tariff": "story", "story_mode": "continue",
-            "source_story_id": saved_id, "client_request_id": "b"*32,
-            "questionnaire": {"purpose": "bedtime", "style": "adventure", "image_style": "watercolor"}}
-        prepare = "/api/web/prepare"
         assert other.post(prepare, headers=headers, json=continuation).status_code == 404
         with Session(engine) as db:
             order = db.get(Order, body["order_id"])
