@@ -1,5 +1,6 @@
 """Server-only binding and readback confirmation of a prepared RUB test invoice."""
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
@@ -19,6 +20,7 @@ from urllib.parse import urlsplit
 
 
 RUB_PRODUCTION_KEY = 'rub_production_v1'
+RUB_ATTEMPT_KEY = 'rub_production_attempt_v1'
 CANCELLATION_KEY = 'yookassa_test_cancellation_v1'
 
 
@@ -208,16 +210,17 @@ def require_verified_test_invoice(db: Session, order: Order) -> None:
 
 
 def mark_rub_production_started(db: Session, order: Order) -> None:
-    """Claim a single provider attempt; caller commits before provider I/O."""
+    """Claim one provider attempt with durable identity; caller commits before I/O."""
     require_verified_test_invoice(db, order)
-    if order.meta.get(RUB_PRODUCTION_KEY) != 'unstarted':
+    if order.meta.get(RUB_PRODUCTION_KEY) != 'unstarted' or RUB_ATTEMPT_KEY in order.meta:
         raise ValueError('Production attempt requires reconciliation before retry')
+    attempt = {'attempt_id': uuid4().hex, 'claimed_at': datetime.now(timezone.utc).isoformat()}
     claimed = db.execute(update(Order).where(
         Order.id == order.id, Order.user_id == order.user_id,
         Order.child_id == order.child_id, Order.provider == 'link',
         Order.status == 'paid', Order.provider_payment_id == order.provider_payment_id,
         Order.meta[RUB_PRODUCTION_KEY].as_string() == 'unstarted',
-    ).values(meta={**order.meta, RUB_PRODUCTION_KEY: 'started'})
+    ).values(meta={**order.meta, RUB_PRODUCTION_KEY: 'started', RUB_ATTEMPT_KEY: attempt})
       .execution_options(synchronize_session=False))
     if claimed.rowcount != 1:
         raise ValueError('Production attempt requires reconciliation before retry')

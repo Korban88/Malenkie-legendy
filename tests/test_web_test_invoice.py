@@ -474,6 +474,68 @@ def test_verified_rub_production_claim_survives_restart(prepared, monkeypatch, m
         assert order.meta.get('rub_production_v1') == (
             'started' if marker in ('unstarted', 'started') else
             None if marker == 'missing' else marker)
+        if marker == 'unstarted':
+            from datetime import datetime, timezone
+            from uuid import UUID
+            attempt = order.meta['rub_production_attempt_v1']
+            assert UUID(hex=attempt['attempt_id']).version == 4
+            assert datetime.fromisoformat(attempt['claimed_at']).utcoffset() == timezone.utc.utcoffset(None)
+        else:
+            assert 'rub_production_attempt_v1' not in order.meta
+
+
+def test_rub_attempt_metadata_atomic_rollback_and_replay(prepared, monkeypatch):
+    from backend.app.services.web_test_invoice import mark_rub_production_started
+
+    engine, (first, _) = prepared
+    with Session(engine) as db:
+        bind_test_invoice(db, **first)
+    _mock_invoice_readback(monkeypatch, first)
+    _confirm_reserved(engine, first)
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        before = dict(order.meta)
+        mark_rub_production_started(db, order)
+        assert 'rub_production_attempt_v1' in order.meta
+        db.rollback()
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        assert order.meta == before
+        mark_rub_production_started(db, order)
+        db.commit()
+        claimed = dict(order.meta)
+    _confirm_reserved(engine, first)
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        assert order.meta == claimed
+        assert order.meta['rub_production_v1'] == 'started'
+        with pytest.raises(ValueError, match='reconciliation'):
+            mark_rub_production_started(db, order)
+        db.rollback()
+    with Session(engine) as db:
+        assert db.get(Order, first['order_id']).meta == claimed
+
+
+def test_rub_attempt_metadata_conflict_is_not_overwritten(prepared, monkeypatch):
+    from backend.app.services.web_test_invoice import mark_rub_production_started
+
+    engine, (first, _) = prepared
+    with Session(engine) as db:
+        bind_test_invoice(db, **first)
+    _mock_invoice_readback(monkeypatch, first)
+    _confirm_reserved(engine, first)
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        order.meta = {**order.meta, 'rub_production_attempt_v1': {'attempt_id': 'unknown'}}
+        db.commit()
+        before = dict(order.meta)
+    with Session(engine) as db:
+        order = db.get(Order, first['order_id'])
+        with pytest.raises(ValueError, match='reconciliation'):
+            mark_rub_production_started(db, order)
+        db.rollback()
+    with Session(engine) as db:
+        assert db.get(Order, first['order_id']).meta == before
 
 
 def test_rub_generation_stops_after_ambiguous_provider_failure(prepared, monkeypatch):
