@@ -80,9 +80,25 @@ def create_reserved_test_invoice(db, *, order_id, owner_id, account_id, quote_di
     data = post_test_payment(account_id=account_id, idempotency_key=reservation['idempotency_key'],
                              request=deepcopy(reservation['request']))
     created = validate_creation_response(data, reservation)
-    bind_test_invoice(db, order_id=order_id, owner_id=owner_id, account_id=account_id,
+    binding = bind_test_invoice(db, order_id=order_id, owner_id=owner_id, account_id=account_id,
                       payment_id=created.payment_id, quote_digest=quote_digest,
                       creation_reservation=reservation)
+    # Keep the binding durable even if the source changed during provider I/O.
+    # Only a pending redirect requires another current-source check.
+    if created.confirmation_url is not None:
+        try:
+            dialect = db.get_bind().dialect.name
+            if dialect == 'sqlite':
+                db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            elif dialect != 'postgresql':
+                raise ValueError('Unsupported invoice storage')
+            current, saved, status = _resume_snapshot(db, order_id=order_id, owner_id=owner_id,
+                account_id=account_id, quote_digest=quote_digest, lock=True,
+                require_current_source=True)
+            if current != binding or saved != reservation or status != 'created':
+                raise ValueError('Bound invoice requires reconciliation')
+        finally:
+            db.rollback()
     return created
 
 
