@@ -454,12 +454,19 @@ def restarted_http_process(engine, cfg, cert, tmp_path, *, startup_recovery=Fals
         )},
     }
     with (tmp_path / 'restarted-http.log').open('w+') as log:
+        # A Windows venv launcher owns a different PID from its worker. Launch
+        # the interpreter directly as multiprocessing does, preserving the venv.
+        executable = sys.executable
+        env = None
+        if os.name == 'nt' and sys.prefix != sys.base_prefix:
+            executable = sys._base_executable
+            env = dict(os.environ, __PYVENV_LAUNCHER__=sys.executable)
         proc = subprocess.Popen(
-            [sys.executable, '-c',
+            [executable, '-c',
              'import sys; sys.path.insert(0, sys.argv[1]); '
              'from browser_https_checkout import fresh_http_worker; fresh_http_worker()',
              str(Path(__file__).resolve().parent)],
-            stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, text=True,
+            stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, text=True, env=env,
             cwd=Path(__file__).resolve().parents[1],
         )
         try:

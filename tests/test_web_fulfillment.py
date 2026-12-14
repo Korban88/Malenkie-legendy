@@ -1,4 +1,4 @@
-"""Closed checkout: real SQLite, receipt validation, PDF assembly and owner-only delivery."""
+"""Closed checkout: receipt validation, PDF assembly and owner-only delivery."""
 import hashlib
 import json
 from contextlib import closing
@@ -8,7 +8,7 @@ from threading import Event
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.orm import sessionmaker
 
 from backend.app import book_release, db as db_module
@@ -19,7 +19,7 @@ from backend.app.services.web_fulfillment import ApprovedBookWorker
 from backend.app.services.web_test_invoice import bind_test_invoice
 from e2e_pdf_smoke import CHAPTERS, _synthetic_image
 from test_browser_parent_checkout import bind_form
-from test_telegram_checkout import checkout_engine
+from test_telegram_checkout import checkout_engine, checkout_postgres
 from test_web_test_invoice import PAYMENT, _mock_invoice_readback
 
 
@@ -34,8 +34,9 @@ def login(client, cfg, subject):
     bind_form(client, HEADERS)
 
 
-@pytest.fixture
-def checkout(checkout_engine, tmp_path, monkeypatch):
+@pytest.fixture(params=['checkout_engine', 'checkout_postgres'])
+def checkout(request, tmp_path, monkeypatch):
+    engine = request.getfixturevalue(request.param)
     cfg = get_settings()
     root = tmp_path / 'approved'
     root.mkdir()
@@ -56,8 +57,8 @@ def checkout(checkout_engine, tmp_path, monkeypatch):
 
     monkeypatch.setattr(story_service, 'generate_story_payload', forbidden)
     monkeypatch.setattr(story_service, 'generate_images', forbidden)
-    factory = sessionmaker(bind=checkout_engine, autoflush=False)
-    monkeypatch.setattr(db_module, 'engine', checkout_engine)
+    factory = sessionmaker(bind=engine, autoflush=False)
+    monkeypatch.setattr(db_module, 'engine', engine)
     monkeypatch.setattr(db_module, 'SessionLocal', factory)
     spec = spec_from_file_location('backend.app._isolated_fulfillment_main',
                                    Path(db_module.__file__).with_name('main.py'))
@@ -187,27 +188,30 @@ def test_unapproved_or_mismatched_inputs_cannot_start_generation(checkout, case,
     assert_untouched(module, **body)
 
 
-def test_late_importer_never_renders_the_same_staged_book_twice(checkout, monkeypatch):
+def test_late_importer_never_renders_the_same_staged_book_twice(checkout):
     module, body, folder = checkout
     cfg = module.settings
     publish(folder)
     approved = web_fulfillment.load_approved_book(folder.parent, folder.name, cfg)
     payload = {**body, 'external_user_id': 'web:' + '1' * 32, 'channel': 'web'}
-    renders = []
+    replayed = []
 
-    def competing_render(**kwargs):
-        # The second dispatcher acquired its handoff before the first claim,
-        # then reached generation while the claimant was rendering.
-        renders.append(True)
-        if len(renders) > 1:
-            pytest.fail('A late importer attempted to render the same story')
+    def replay_after_staging(session):
+        # A second dispatcher already has its handoff. Replay just after
+        # the durable staging commit, before the first importer reacquires
+        # its order lock. A nested call during rendering would deadlock on PG.
+        if not any(isinstance(row, Story) and row.status == 'pdf_pending'
+                   for row in session.identity_map.values()):
+            return
         with module.SessionLocal() as db:
             saved = story_service.generate_story(db, payload, approved_book=approved)
             assert saved.status == 'pdf_pending'
-        return pdf_service.generate_pdf(**kwargs)
+            replayed.append(saved.id)
 
-    monkeypatch.setattr(story_service, 'generate_pdf', competing_render)
-    ApprovedBookWorker(cfg, module.SessionLocal).tick()
-    assert len(renders) == 1
+    with module.SessionLocal() as first:
+        event.listen(first, 'after_commit', replay_after_staging)
+        story = story_service.generate_story(first, payload, approved_book=approved)
+        assert replayed == [story.id]
+    assert len(list(Path(cfg.stories_dir).glob('*.pdf'))) == 1
     with module.SessionLocal() as db:
         assert db.scalars(select(Story)).one().status == 'ready'

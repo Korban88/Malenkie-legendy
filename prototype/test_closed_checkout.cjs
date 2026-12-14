@@ -276,6 +276,7 @@ async function click(e,id){await e[id].onclick();}
  const beforeReturn=calls.length;await click(e,'return-library');assert.equal(calls.length,beforeReturn);assert(e['return-library'].hidden);
  queue.push({path:'download-book',pdf:true,data:'bad'});await click(e,'download');assert(e['return-library'].hidden);
  queue.push({path:'download-book',pdf:true,data:'%PDF-test'});await click(e,'download');assert(!e['return-library'].hidden);
+ assert(e.open.hidden);assert.equal(e.download.textContent,'Скачать PDF ещё раз');
  reply('session-status',verifiedQuote);
  reply('profiles',{profiles:[{child_id:9,name:'Тест',age:7},{child_id:12,name:'Тест',age:7}],next_after_child_id:null});
  await click(e,'return-library');assert(!e.entry.hidden);assert(e.order.hidden);assert.equal(e.quote.textContent,'');assert(!storage.has(key));
