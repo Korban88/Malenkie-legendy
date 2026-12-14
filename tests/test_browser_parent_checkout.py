@@ -1439,7 +1439,41 @@ def test_browser_paid_exact_continuation_and_new_series(request, monkeypatch, fi
                     reserved_key = db.get(Order, body["order_id"]).meta[CREATION_KEY]["idempotency_key"]
                 assert lost == [reserved_key]
                 reject_changed_source()
-            opened = owner.post(open_invoice, headers=headers, json=proof)
+            if source is None:
+                opened = owner.post(open_invoice, headers=headers, json=proof)
+            else:
+                # The provider creates an invoice while the selected book changes.
+                # Preserve the binding for reconciliation but never expose its redirect.
+                captured = []
+                def change_during_post(self, *, account_id, idempotency_key, request):
+                    reply = post(self, account_id=account_id,
+                                 idempotency_key=idempotency_key, request=request)
+                    captured.append(deepcopy(reply))
+                    with Session(engine) as db:
+                        db.get(Story, source).story_text = original_text + " during POST"
+                        db.commit()
+                    return reply
+                with monkeypatch.context() as patch:
+                    patch.setattr(transport.TestShopTransport, "post_test_payment", change_during_post)
+                    refused = owner.post(open_invoice, headers=headers, json=proof)
+                assert refused.status_code == 409, refused.text
+                assert "payment_url" not in refused.json()
+                assert len(captured) == 1
+                with Session(engine) as db:
+                    order = db.get(Order, body["order_id"])
+                    assert order.status == "created"
+                    assert order.provider_payment_id == captured[0]["id"]
+                    assert order.meta[CREATION_KEY]["idempotency_key"] == reserved_key
+                    assert "yookassa_test_receipt_v1" not in order.meta
+                    db.get(Story, source).story_text = original_text
+                    db.commit()
+                def read_bound(self, *, account_id, payment_id):
+                    assert account_id == "12345" and payment_id == captured[0]["id"]
+                    return deepcopy(captured[0])
+                with monkeypatch.context() as patch:
+                    patch.setattr(transport.TestShopTransport, "post_test_payment", forbidden)
+                    patch.setattr(transport.TestShopTransport, "get_test_payment", read_bound)
+                    opened = owner.post(open_invoice, headers=headers, json=proof)
             opened.raise_for_status()
             assert opened.json()["status"] == "payment_required"
             assert len(posts) == n
