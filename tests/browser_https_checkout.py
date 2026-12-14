@@ -929,6 +929,8 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
 
             page.reload()
             expect(page.locator('#order')).to_be_visible()
+            expect(page.locator('#open')).to_be_hidden()
+            expect(page.locator('#status')).to_contain_text('Оплата подтверждена')
             def download():
                 with page.expect_download(timeout=20000) as event:
                     page.locator('#download').click()
@@ -991,6 +993,10 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
             shop.payments[second]['refunded_amount']['value'] = '350.00'
             refunded = click_response(page, 'confirm', 'confirm-test-payment')
             assert refunded.ok and refunded.json()['status'] == 'refunded'
+            page.reload()
+            expect(page.locator('#status')).to_contain_text('Оплата возвращена')
+            expect(page.locator('#open')).to_be_hidden()
+            expect(page.locator('#download')).to_be_hidden()
             assert direct_status(page, 'download-book', order_id) == 404
             with Session(engine) as db:
                 assert db.get(Order, order_id).status == 'refunded'

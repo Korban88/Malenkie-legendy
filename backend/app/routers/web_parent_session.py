@@ -224,8 +224,11 @@ def _owned_order_status(payload: BrowserSessionStatus, subject: str, db: Session
                 raise ValueError('Prepared checkout integrity mismatch')
         money = Money.from_rubles(order.amount_rub).to_metadata()
         result = {**result, 'order_id': order.id, 'money': money}
-        if recover_checkout:
+        # A returning tab may know the order ID but have no local payment state.
+        # Show a settled order without reopening the invoice or returning the form.
+        if recover_checkout or order.status in ('paid', 'refunded'):
             result['checkout_status'] = order.status
+        if recover_checkout:
             if order.status == 'created' and not bound:
                 # Only the owned, integrity-checked production snapshot.
                 snapshot = order.meta.get('questionnaire_v1')
