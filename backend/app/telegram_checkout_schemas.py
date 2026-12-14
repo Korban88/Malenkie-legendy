@@ -4,12 +4,14 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
+from .schemas import StoryChoice
 
 Identifier = Annotated[str, StringConstraints(strict=True, min_length=1, max_length=128)]
 ShortText = Annotated[str, StringConstraints(strict=True, strip_whitespace=True, min_length=1, max_length=120)]
+ClipSourceCode = Literal['clip_01a', 'clip_01b', 'clip_02a', 'clip_02b', 'clip_03a', 'clip_03b']
 
 
-class TelegramInvoiceCreate(BaseModel):
+class TelegramInvoiceCreate(StoryChoice):
     model_config = ConfigDict(extra='forbid')
 
     external_user_id: Identifier
@@ -33,9 +35,13 @@ class TelegramInvoiceCreate(BaseModel):
         default=None, strict=True, pattern=r'^[a-f0-9]{32}$',
     )
 
+    source_code: ClipSourceCode | None = None
+
     @model_validator(mode='after')
     def complete_questionnaire(self):
-        if self.child_id is None and (not self.child_name or self.age is None):
+        if self.source_code is not None and (self.story_mode is None or self.client_request_id is None):
+            raise ValueError('Attribution requires an explicit story choice and request identifier')
+        if self.story_mode != 'continue' and self.child_id is None and (not self.child_name or self.age is None):
             raise ValueError('A new child requires a name and age')
         if self.photo_enabled and (not self.photo_consent or not self.photo_file_id):
             raise ValueError('Photo generation requires consent and a Telegram file reference')
@@ -77,5 +83,12 @@ class TelegramReceiptResponse(BaseModel):
     status: Literal['paid']
     replayed: bool
     ready_story_id: int | None = None
+    production_recovery_eligible: bool = False
     generation_payload: dict
     photo_file_id: str | None
+
+
+class TelegramRefundResponse(BaseModel):
+    order_id: int
+    status: Literal['refunded']
+    replayed: bool

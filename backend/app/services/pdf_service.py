@@ -1,5 +1,7 @@
+import errno
 import logging
 import random
+import stat
 import struct
 import uuid
 from pathlib import Path
@@ -8,6 +10,8 @@ from fpdf import FPDF
 
 from ..config import get_settings
 from ..story_structure import story_sections
+from .paper_stock import write_with_paper
+from .a5_layout import render_a5
 
 settings = get_settings()
 logger = logging.getLogger(__name__)
@@ -59,6 +63,7 @@ MARGIN_OUTER = 18
 MARGIN_TOP = 22
 MARGIN_BOTTOM = 22
 CONTENT_W = PAGE_W - 2 * MARGIN_OUTER   # 174 mm
+_CONTINUATION_NOTICE = 'Продолжение — в следующей сказке.'
 
 # Image display width = full content width
 IMG_W = CONTENT_W          # 174 mm
@@ -97,30 +102,6 @@ _TEX_POINTS = [
 ]
 
 
-def _to_genitive(name: str) -> str:
-    if not name:
-        return name
-    n = name.strip()
-    if len(n) < 2:
-        return n
-    last = n[-1].lower()
-    pre = n[-2].lower() if len(n) > 1 else ''
-    if last == 'а':
-        # After sibilants / velars (г,к,х,ж,ш,щ,ч,ц) → и (Маша→Маши, Наташа→Наташи)
-        # After other consonants → ы (Лера→Леры, Нина→Нины, Алина→Алины)
-        return n[:-1] + ('и' if pre in 'гкхжшщчц' else 'ы')
-    if last == 'я':
-        return n[:-1] + 'и'
-    if last == 'й':
-        return n[:-1] + 'я'
-    if last == 'ь':
-        return n[:-1] + 'я'
-    consonants = 'бвгджзклмнпрстфхцчшщ'
-    if last in consonants:
-        return n + 'а'
-    return n
-
-
 def _find_font(candidates: list[str], label: str) -> str:
     for path in candidates:
         if Path(path).exists():
@@ -145,12 +126,26 @@ def _get_img_display_h(path: Path, display_w: float) -> float:
 
 
 def _url_to_local_path(url: str) -> Path | None:
-    try:
-        filename = url.rstrip('/').split('/')[-1]
-        path = Path(settings.images_dir) / filename
-        return path if path.exists() else None
-    except Exception:
+    if not url:
         return None
+    filename = url.rstrip('/').split('/')[-1]
+    path = Path(settings.images_dir) / filename
+    # A paid book's images have already been validated. If storage changes
+    # between validation and rendering, preserve the filesystem exception so
+    # recovery does not consume an assembly attempt on a missing image.
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise FileNotFoundError(errno.ENOENT, 'Illustration unavailable')
+    return path
+
+
+def _without_closing_notice(text: str) -> str:
+    # A previously written manuscript or teaser can already carry the book's sign-off.
+    if _CONTINUATION_NOTICE not in text:
+        return text
+    text = '\n'.join(line for line in text.splitlines() if line.strip() != _CONTINUATION_NOTICE).rstrip()
+    while text.endswith(_CONTINUATION_NOTICE):
+        text = text.removesuffix(_CONTINUATION_NOTICE).rstrip()
+    return text
 
 
 # ── Drawing helpers ──────────────────────────────────────────────────────────
@@ -248,7 +243,7 @@ def _draw_hook_box(pdf: FPDF, C: dict, hook_text: str) -> None:
                            dry_run=True, output='LINES',
                            new_x='LMARGIN', new_y='NEXT')
     text_h = len(lines) * 7
-    box_h = text_h + 20
+    box_h = text_h + 12
 
     bx = MARGIN_OUTER
     by = pdf.get_y() + 4
@@ -263,12 +258,6 @@ def _draw_hook_box(pdf: FPDF, C: dict, hook_text: str) -> None:
     pdf.rect(bx + 2, by + 2, CONTENT_W - 4, box_h - 4)
 
     pdf.set_y(by + 5)
-    pdf.set_font('DejaVu', style='B', size=8)
-    pdf.set_text_color(ar, ag, ab)
-    pdf.set_x(MARGIN_OUTER)
-    pdf.cell(CONTENT_W, 5, '◆  Хочешь ещё одну сказку?  ◆', align='C')
-    pdf.ln(5)
-
     tr, tg, tb = C['TTL']
     pdf.set_font('DejaVu', style='I', size=10)
     pdf.set_text_color(tr, tg, tb)
@@ -310,195 +299,16 @@ def generate_pdf(title: str, story_text: str, image_urls: list[str],
 
         local_images: list[Path | None] = [_url_to_local_path(u) for u in image_urls]
 
-        # ── Image slot assignments ───────────────────────────────────────────
-        # [0] = cover illustration (shown on cover page)
-        # [1] = scene for chapter 1
-        # [2] = scene for chapter 2
-        # [3] = scene for chapter 3
-        # [4] = scene for chapter 4 (climax / finale)
-        # 4 chapters, each gets its own illustration.
-        cover_img = local_images[0] if local_images else None
-
-        rr, rg, rb = C['RHD']
-        ar, ag, ab = C['ACC']
-        tr, tg, tb = C['TTL']
-        br, bg, bb = C['BODY']
-        hr2, hg2, hb2 = C['HDR']
-        ht_r, ht_g, ht_b = C['HDR_TXT']
-
-        def _title_font(size: float) -> None:
-            if has_fairy:
-                pdf.set_font('Fairy', style='', size=size)
-            else:
-                pdf.set_font('DejaVu', style='B', size=size)
-
-        def _body_font() -> None:
-            if has_fairy:
-                pdf.set_font('Fairy', style='', size=15)
-            else:
-                pdf.set_font('DejaVu', style='', size=15)
-
-        # ── PAGE 1: Cover ─────────────────────────────────────────────────────
-        pdf.add_page()
-        _fill_bg(pdf, C)
-        _draw_corner_ornaments(pdf, C, margin=12, size=14)
-
-        # Series label
-        pdf.set_y(18)
-        if has_fairy:
-            pdf.set_font('Fairy', style='', size=13)
-        else:
-            pdf.set_font('DejaVu', style='I', size=10)
-        pdf.set_text_color(rr, rg, rb)
-        pdf.set_x(MARGIN_OUTER)
-        pdf.multi_cell(CONTENT_W, 7, 'Маленькие легенды', align='C', new_x='LMARGIN', new_y='NEXT')
-        pdf.set_draw_color(ar, ag, ab)
-        pdf.set_line_width(0.4)
-        cx = PAGE_W / 2
-        y0 = pdf.get_y() + 2
-        pdf.line(cx - 55, y0, cx + 55, y0)
-        pdf.set_y(y0 + 6)
-
-        if episode_number > 1:
-            pdf.set_font('DejaVu', style='', size=9)
-            pdf.set_text_color(ar, ag, ab)
-            pdf.set_x(MARGIN_OUTER)
-            pdf.multi_cell(CONTENT_W, 6, f'◆  Эпизод {episode_number}  ◆', align='C',
-                           new_x='LMARGIN', new_y='NEXT')
-            pdf.ln(4)
-
-        # Cover: actual aspect ratio (no squishing)
-        if cover_img:
-            cov_w = CONTENT_W
-            cov_h = _get_img_display_h(cover_img, cov_w)
-            cov_x = MARGIN_OUTER
-            cov_y = pdf.get_y() + 2
-            try:
-                pdf.image(str(cover_img), x=cov_x, y=cov_y, w=cov_w, h=cov_h)
-            except Exception as e:
-                logger.warning('Cover image render failed: %s', e)
-            pdf.set_y(cov_y + cov_h + 6)
-        else:
-            pdf.ln(30)
-
-        # Title — fairy-tale font on cover
-        _title_font(26)
-        pdf.set_text_color(tr, tg, tb)
-        pdf.set_x(MARGIN_OUTER)
-        pdf.multi_cell(CONTENT_W, 14, title, align='C', new_x='LMARGIN', new_y='NEXT')
-        pdf.ln(6)
-
-        _draw_ornament_divider(pdf, C)
-
-        name_gen = _to_genitive(child_name) if child_name else ''
-        dedication = f'Персональная сказка для {name_gen}' if name_gen else 'Персональная сказка'
-        pdf.set_font('DejaVu', style='I', size=9.5)
-        pdf.set_text_color(rr, rg, rb)
-        pdf.set_x(MARGIN_OUTER)
-        pdf.multi_cell(CONTENT_W, 6, dedication, align='C', new_x='LMARGIN', new_y='NEXT')
-        pdf.ln(3)
-        pdf.set_font('DejaVu', style='', size=8)
-        pdf.set_text_color(ar, ag, ab)
-        pdf.set_x(MARGIN_OUTER)
-        pdf.multi_cell(CONTENT_W, 5, '◆  Маленькие легенды  ◆', align='C', new_x='LMARGIN', new_y='NEXT')
-
-        # ── Parse story into chapters ─────────────────────────────────────────
-        chapters = story_sections(story_text)
-
-        page_num = 1
-
-        def new_story_page():
-            nonlocal page_num
-            page_num += 1
-            pdf.add_page()
-            _fill_bg(pdf, C)
-            _draw_running_header(pdf, C, title)
-            _draw_page_number(pdf, C, page_num)
-            pdf.set_y(MARGIN_TOP + 4)
-
-        def content_bottom() -> float:
-            return PAGE_H - MARGIN_BOTTOM - 12
-
-        def space_left() -> float:
-            return content_bottom() - pdf.get_y()
-
-        chapter_images = iter(local_images[1:5])
-        for chapter_title, paras in chapters:
-            new_story_page()
-
-            # Chapter header — visually distinct: larger, bolder, framed with rules
-            if chapter_title:
-                pdf.ln(4)
-                ar2, ag2, ab2 = C['ACC']
-                pdf.set_draw_color(ar2, ag2, ab2)
-                pdf.set_line_width(0.6)
-                pdf.line(MARGIN_OUTER, pdf.get_y(), PAGE_W - MARGIN_OUTER, pdf.get_y())
-                pdf.ln(3)
-                if has_fairy:
-                    pdf.set_font('Fairy', style='', size=26)
-                else:
-                    pdf.set_font('DejaVu', style='B', size=23)
-                pdf.set_text_color(tr, tg, tb)
-                pdf.set_x(MARGIN_OUTER)
-                pdf.multi_cell(CONTENT_W, 10, chapter_title, align='C', new_x='LMARGIN', new_y='NEXT')
-                pdf.ln(2)
-                pdf.set_draw_color(ar2, ag2, ab2)
-                pdf.set_line_width(0.4)
-                pdf.line(MARGIN_OUTER + 20, pdf.get_y(), PAGE_W - MARGIN_OUTER - 20, pdf.get_y())
-                pdf.ln(5)
-                _body_font()  # reset font to body size after chapter heading
-
-            # ── Chapter illustration: placed right after header, before text ──
-            ch_img = next(chapter_images, None) if chapter_title else None
-            if ch_img:
-                img_h = _get_img_display_h(ch_img, IMG_W)
-                needed = img_h + 16  # image + frame padding + gap
-                if space_left() < needed:
-                    new_story_page()
-                _draw_wide_image(pdf, C, ch_img)
-
-            # ── Body paragraphs ───────────────────────────────────────────────
-            line_h = 9  # line height for body font size 15
-            for para in paras:
-                _body_font()
-                pdf.set_text_color(br, bg, bb)
-                lines = pdf.multi_cell(CONTENT_W, line_h, para, align='J',
-                                       new_x='LMARGIN', new_y='NEXT', dry_run=True, output='LINES')
-                text_h = len(lines) * line_h + 3
-
-                if space_left() < text_h:
-                    new_story_page()
-
-                _body_font()
-                pdf.set_text_color(br, bg, bb)
-                pdf.set_x(MARGIN_OUTER)
-                pdf.multi_cell(CONTENT_W, line_h, para, align='J', new_x='LMARGIN', new_y='NEXT')
-                pdf.ln(3)
-
-        # ── Next-hook teaser ─────────────────────────────────────────────────
-        if next_hook:
-            if space_left() < 60:
-                new_story_page()
-            _draw_hook_box(pdf, C, next_hook)
-
-        # ── "The End" ─────────────────────────────────────────────────────────
-        if space_left() < 45:
-            new_story_page()
-        _draw_ornament_divider(pdf, C)
-        _title_font(22)
-        pdf.set_text_color(tr, tg, tb)
-        pdf.set_x(MARGIN_OUTER)
-        end_label = '~ Конец ~' if has_fairy else '◆  Конец  ◆'
-        pdf.multi_cell(CONTENT_W, 14, end_label, align='C', new_x='LMARGIN', new_y='NEXT')
-        pdf.ln(6)
+        chapters = story_sections(_without_closing_notice(story_text))
+        child_name = (child_name or '').strip()
+        dedication = f'{child_name}, эта сказка для тебя.' if child_name else 'Персональная сказка'
         farewell = f'{child_name}, до встречи в будущих приключениях!' if child_name else 'До встречи в будущих приключениях!'
-        _body_font()
-        pdf.set_text_color(rr, rg, rb)
-        pdf.set_x(MARGIN_OUTER)
-        pdf.multi_cell(CONTENT_W, 7, farewell, align='C', new_x='LMARGIN', new_y='NEXT')
-
-        pdf.output(str(full_path))
-        logger.info('PDF generated: %s (%d bytes, %d pages)', filename, full_path.stat().st_size, page_num)
+        render_a5(pdf, title=title, chapters=chapters, images=local_images,
+                  episode_number=episode_number, dedication=dedication,
+                  farewell=farewell, hook=_without_closing_notice(next_hook or ''),
+                  colors=C, has_fairy=has_fairy)
+        write_with_paper(pdf.output(), full_path)
+        logger.info('PDF generated: %s (%d bytes, %d pages)', filename, full_path.stat().st_size, pdf.page_no())
 
     except Exception as exc:
         logger.exception('PDF generation failed: %s', exc)

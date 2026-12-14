@@ -4,14 +4,33 @@ Never label an incomplete illustrated book ready. This gate does not replace
 editorial review, visual approval, durable payment recovery or authorization.
 """
 import hashlib
+import re
 from io import BytesIO
 from urllib.parse import urlsplit
 from PIL import Image
 from pypdf import PdfReader
 from .config import get_settings
 from .private_media import locate_media
+from .story_structure import story_sections
+
+
+def require_story_identity(text: str, brief: dict, previous: dict | None) -> None:
+    opening = []
+    for title, paragraphs in story_sections(text):
+        opening.extend(paragraphs)
+        if title:
+            break
+    name = re.escape(brief['child_name'].strip())
+    if not re.search(rf'(?<!\w){name}(?!\w)', ' '.join(opening), re.IGNORECASE):
+        raise ValueError('Проверьте имя главного героя в начале сказки.')
+    if previous and previous['story_text'].split() == text.split():
+        raise ValueError('Продолжение повторяет предыдущую книгу.')
 
 EXPECTED_IMAGES = 5
+
+
+class PersonalizedTextUnavailable(RuntimeError):
+    """A paid book has no acceptable personalized manuscript yet."""
 
 
 def require_illustration_prompts(prompts: object) -> None:

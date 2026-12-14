@@ -40,6 +40,28 @@ class Settings(BaseSettings):
     # Private bot-to-backend secret (minimum 32 random characters; not a Telegram token).
     backend_internal_token: str = ''
 
+    # Disabled unless an exact HTTPS origin and a separate verified-identity adapter are configured.
+    web_checkout_origin: str = ''
+    web_session_issuer_token: str = ''
+    web_parent_invites_enabled: bool = False
+
+    # Private, order-bound production inputs for the closed checkout. An
+    # empty path never starts a worker and never enables a model provider.
+    web_approved_books_dir: str = ''
+    # Optional private writer/illustrator desk. No publisher or provider keys.
+    web_editorial_workspace: str = ''
+
+    # Separate test-shop readback, disabled unless explicitly enabled.
+    web_yookassa_test_creation_enabled: bool = False
+    web_yookassa_test_readback_enabled: bool = False
+    web_yookassa_test_reconciliation_enabled: bool = False
+    web_yookassa_test_account_id: str = ''
+    web_yookassa_test_secret: str = ''
+
+    # Enable only after offline registry migration and stopping all old writers.
+    # This does not enable payment rotation or initiate any provider request.
+    payment_identity_registry_required: bool = False
+
     keep_uploaded_photo: bool = False
 
     # TESTING: set to True to always generate episode 1 (disables series continuation).
