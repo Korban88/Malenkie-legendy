@@ -21,6 +21,7 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from ..db import Base, get_db
 from ..config import get_settings
+from ..telegram_checkout_schemas import ClipSourceCode
 from .web_prepare import (FirstChildProfile, WebBootstrapRequest,
                           WebPrepareRequest, WebQuestionnaire, bootstrap_first_profile, prepare_web_order)
 
@@ -78,6 +79,7 @@ class BrowserOrder(BaseModel):
     tariff: Literal['story']
     story_mode: Literal['new', 'continue']
     source_story_id: int | None = Field(default=None, gt=0, le=2147483647)
+    source_code: ClipSourceCode | None = None
     client_request_id: str = Field(pattern=r'^[a-f0-9]{32}$')
     questionnaire: BrowserQuestionnaire
 

@@ -71,10 +71,18 @@ async def _recover_staged_books(stop: asyncio.Event):
 async def lifespan(app: FastAPI):
     stop = asyncio.Event()
     workers = []
+    if settings.web_editorial_workspace and not settings.web_approved_books_dir:
+        raise ValueError('The editorial workspace requires private approved book storage')
+    reconciler = None
+    if settings.web_yookassa_test_reconciliation_enabled:
+        from .services.web_payment_reconciliation import WebPaymentReconciler
+        reconciler = WebPaymentReconciler(settings, SessionLocal)
     if settings.web_approved_books_dir:
         from .services.web_fulfillment import ApprovedBookWorker
         approved = ApprovedBookWorker(settings, SessionLocal)
         workers.append(asyncio.create_task(approved.run(stop)))
+    if reconciler is not None:
+        workers.append(asyncio.create_task(reconciler.run(stop)))
     workers.append(asyncio.create_task(_recover_staged_books(stop)))
     try:
         yield

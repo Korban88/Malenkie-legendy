@@ -13,6 +13,7 @@ from ..db import get_db
 from ..internal_auth import require_internal_token
 from ..services.payment_service import ChildNotAvailable, create_order
 from ..money import Money
+from ..telegram_checkout_schemas import ClipSourceCode
 
 router = APIRouter(prefix='/api/payments/web', tags=['payments'],
                    dependencies=[Depends(require_internal_token)])
@@ -39,6 +40,7 @@ class WebPrepareRequest(BaseModel):
     tariff: Literal['story']
     story_mode: Literal['new', 'continue']
     source_story_id: int | None = Field(default=None, gt=0, le=2147483647)
+    source_code: ClipSourceCode | None = None
     client_request_id: str = Field(pattern=r'^[a-f0-9]{32}$')
     questionnaire: WebQuestionnaire
 
@@ -55,6 +57,7 @@ def prepare_web_order(payload: WebPrepareRequest, db: Session = Depends(get_db))
         order = create_order(db, payload.external_user_id, 'web', payload.child_id,
             'story', 350, 'link', story_mode=payload.story_mode,
             source_story_id=payload.source_story_id,
+            source_code=payload.source_code,
             client_request_id=payload.client_request_id,
             questionnaire=payload.questionnaire.model_dump(exclude_unset=True))
     except ChildNotAvailable:

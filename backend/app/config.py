@@ -48,10 +48,13 @@ class Settings(BaseSettings):
     # Private, order-bound production inputs for the closed checkout. An
     # empty path never starts a worker and never enables a model provider.
     web_approved_books_dir: str = ''
+    # Optional private writer/illustrator desk. No publisher or provider keys.
+    web_editorial_workspace: str = ''
 
     # Separate test-shop readback, disabled unless explicitly enabled.
     web_yookassa_test_creation_enabled: bool = False
     web_yookassa_test_readback_enabled: bool = False
+    web_yookassa_test_reconciliation_enabled: bool = False
     web_yookassa_test_account_id: str = ''
     web_yookassa_test_secret: str = ''
 

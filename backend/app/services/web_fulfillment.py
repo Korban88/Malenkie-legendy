@@ -1,7 +1,7 @@
 """Fulfil verified, closed web orders from a private, pre-approved book package.
 
-The operator publishes <WEB_APPROVED_BOOKS_DIR>/<checkout_digest>/book.json
-last, after writing 01.png (cover) and 02.png ... 05.png (chapter scenes).
+The book_operator command atomically publishes <WEB_APPROVED_BOOKS_DIR>/
+<checkout_digest>/ with book.json, 01.png (cover) and 02.png ... 05.png.
 The directory is trusted operator storage, never an upload or web route.
 There is deliberately no fallback to online generation.
 """
@@ -19,6 +19,7 @@ from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..book_release import EXPECTED_IMAGES
+from ..editorial_review import digest as editorial_digest
 from ..models import Order
 from ..story_structure import require_four_chapters
 from .web_recovery_candidates import find_unstarted_web_candidates
@@ -27,6 +28,7 @@ from .yookassa_test_readback import DIGEST
 log = logging.getLogger(__name__)
 PAGE_SIZE = 25
 POLL_SECONDS = 5
+APPROVED_EDITION = 'approved_edition_sha256_v1'
 
 
 class Manuscript(BaseModel):
@@ -52,6 +54,11 @@ class ApprovedBook:
         if (order.provider != 'link' or order.meta.get('prepared_input_v1') != self.manuscript.quote_digest
                 or order.meta.get('yookassa_test_receipt_v1', {}).get('account_id') != self.account_id):
             raise ValueError('Approved book does not belong to this receipt')
+        # Legacy packages predate the operator. Once pinned, even a malformed
+        # or null digest must fail closed. Hash the same object we will render.
+        if (APPROVED_EDITION in order.meta
+                and order.meta[APPROVED_EDITION] != editorial_digest(self.manuscript.model_dump())):
+            raise ValueError('Manuscript differs from the approved edition')
 
 
 def _read_file(path: Path, limit: int) -> bytes:
@@ -86,6 +93,17 @@ def _store_image(directory: Path, digest: str, content: bytes) -> str:
     return '/files/images/' + filename
 
 
+def read_illustration(path: Path, expected: str | None = None) -> bytes:
+    image = _read_file(path, 15 * 1024 * 1024)
+    if expected is not None and hashlib.sha256(image).hexdigest() != expected:
+        raise ValueError('Approved illustration changed')
+    with Image.open(BytesIO(image)) as decoded:
+        if decoded.format != 'PNG' or decoded.width * decoded.height > 20_000_000:
+            raise ValueError('Invalid approved illustration')
+        decoded.verify()
+    return image
+
+
 def load_approved_book(root: Path, digest: str, settings) -> ApprovedBook | None:
     if not isinstance(digest, str) or not DIGEST.fullmatch(digest):
         raise ValueError('Invalid checkout digest')
@@ -103,27 +121,29 @@ def load_approved_book(root: Path, digest: str, settings) -> ApprovedBook | None
     images.mkdir(parents=True, exist_ok=True)
     urls = []
     for index, expected in enumerate(book.image_sha256, start=1):
-        image = _read_file(folder / f'{index:02}.png', 15 * 1024 * 1024)
-        if hashlib.sha256(image).hexdigest() != expected:
-            raise ValueError('Approved illustration changed')
-        with Image.open(BytesIO(image)) as decoded:
-            if decoded.format != 'PNG' or decoded.width * decoded.height > 20_000_000:
-                raise ValueError('Invalid approved illustration')
-            decoded.verify()
+        image = read_illustration(folder / f'{index:02}.png', expected)
         urls.append(_store_image(images, digest, image))
     return ApprovedBook(book, urls, settings.web_yookassa_test_account_id)
+
+
+def approved_root(settings) -> Path:
+    root = Path(settings.web_approved_books_dir)
+    if (not root.is_absolute() or not root.is_dir()
+            or not settings.web_checkout_origin or not settings.web_yookassa_test_readback_enabled
+            or not re.fullmatch(r'[0-9]{1,32}', settings.web_yookassa_test_account_id)):
+        raise ValueError('Approved books require a private directory and configured test checkout')
+    return root.resolve()
 
 
 class ApprovedBookWorker:
     """Scan once per interval, without letting a missing package block other families."""
 
     def __init__(self, settings, session_factory):
-        root = Path(settings.web_approved_books_dir)
-        if (not root.is_absolute() or not root.is_dir()
-                or not settings.web_checkout_origin or not settings.web_yookassa_test_readback_enabled
-                or not re.fullmatch(r'[0-9]{1,32}', settings.web_yookassa_test_account_id)):
-            raise ValueError('Approved books require a private directory and configured test checkout')
-        self.root = root.resolve()
+        self.root = approved_root(settings)
+        self.workspace = None
+        if getattr(settings, 'web_editorial_workspace', ''):
+            from ..book_operator import private_workspace
+            self.workspace = private_workspace(settings, settings.web_editorial_workspace)
         self.settings = settings
         self.session_factory = session_factory
         self.cursor = 0
@@ -135,7 +155,19 @@ class ApprovedBookWorker:
         if order.meta['yookassa_test_receipt_v1']['account_id'] != self.settings.web_yookassa_test_account_id:
             raise ValueError('Another test shop')
         digest = order.meta['prepared_input_v1']
+        pinned = APPROVED_EDITION in order.meta
         db.rollback()
+        if self.workspace:
+            if not (self.root / digest).exists():
+                from ..book_production import advance_desk
+                advance_desk(self.settings, self.session_factory, payload['order_id'], self.workspace)
+            if not pinned:
+                # Approval can have committed during advance_desk. Re-read the
+                # pin rather than trusting files copied into this directory.
+                current = db.get(Order, payload['order_id'], populate_existing=True)
+                if current is None or APPROVED_EDITION not in current.meta:
+                    return
+                db.rollback()
         approved = load_approved_book(self.root, digest, self.settings)
         if approved is not None:
             generate_story(db, payload, approved_book=approved)

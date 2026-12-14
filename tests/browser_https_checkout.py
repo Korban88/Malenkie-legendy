@@ -1,8 +1,9 @@
-"""Real browser + product router + isolated PostgreSQL, prepayment only.
+"""Real browser + product router + isolated PostgreSQL, synthetic payments only.
 Run explicitly from the protected CI job. No provider traffic or real identities.
 """
 from contextlib import contextmanager
 from pathlib import Path
+import hashlib
 import os
 import secrets
 import shutil
@@ -32,7 +33,7 @@ def chromium_executable():
 
 
 @contextmanager
-def serve_https(app_factory, tmp_path, *, hostname=None, control=None):
+def serve_https(app_factory, tmp_path, *, hostname=None, control=None, lifespan='off'):
     cert, key = tmp_path / 'cert.pem', tmp_path / 'key.pem'
     subprocess.run([
         'openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
@@ -46,7 +47,7 @@ def serve_https(app_factory, tmp_path, *, hostname=None, control=None):
         origin = f'https://{hostname or "127.0.0.1"}:{sock.getsockname()[1]}'
         server = uvicorn.Server(uvicorn.Config(
             app_factory(origin), host='127.0.0.1', port=0,
-            ssl_certfile=str(cert), ssl_keyfile=str(key), lifespan='off',
+            ssl_certfile=str(cert), ssl_keyfile=str(key), lifespan=lifespan,
             access_log=False, log_level='warning', proxy_headers=False,
             timeout_graceful_shutdown=3,
         ))
@@ -219,7 +220,7 @@ def test_real_browser_prepares_owned_order_and_rejects_stale_tab(request, monkey
 
 
 # Imported last so the HTTPS helper can also be exercised independently of product imports.
-from test_telegram_checkout import checkout_postgres  # noqa: E402,F401
+from test_telegram_checkout import checkout_engine, checkout_postgres  # noqa: E402,F401
 
 
 # Shared in-process test-shop HTTP boundary. No provider traffic is possible.
@@ -233,6 +234,31 @@ from uuid import UUID
 
 ACCOUNT = '12345'
 SECRET = 'test_synthetic_fixture'
+CHECKOUT_HOST = 'closed.example.invalid'
+
+
+def pinned_chromium(pw, cert):
+    """Trust only the generated certificate's key and map the test hostname to loopback."""
+    pem = subprocess.check_output(['openssl', 'x509', '-in', str(cert), '-pubkey', '-noout'])
+    der = subprocess.check_output(['openssl', 'pkey', '-pubin', '-outform', 'DER'], input=pem)
+    pin = base64.b64encode(hashlib.sha256(der).digest()).decode('ascii')
+    return pw.chromium.launch(executable_path=chromium_executable(), headless=True, args=[
+        '--no-sandbox', '--no-proxy-server',
+        f'--host-resolver-rules=MAP {CHECKOUT_HOST} 127.0.0.1',
+        '--ignore-certificate-errors-spki-list=' + pin,
+    ])
+
+
+def mobile_page(browser, origin):
+    context = browser.new_context(viewport={'width': 390, 'height': 844},
+        is_mobile=True, has_touch=True, accept_downloads=True, service_workers='block')
+    context.route('**/*', lambda route: route.continue_()
+                  if route.request.url.startswith(origin + '/') else route.abort())
+    page = context.new_page()
+    page.set_default_timeout(10000)
+    page.set_default_navigation_timeout(15000)
+    return page
+
 
 class SyntheticShop:
     """One shared fixture for POST and GET adapters, retaining lost responses."""
@@ -613,7 +639,6 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
     Synthetic identity issuance and provider HTTP responses only; no external
     navigation or real provider credentials. Keep payment and generation logic.
     """
-    import hashlib
     from io import BytesIO
     import uuid
     from fastapi import FastAPI
@@ -708,30 +733,15 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
         app.dependency_overrides[get_db] = dependency
         return app
 
-    executable = chromium_executable()
-    hostname = 'closed.example.invalid'
     stage('starting HTTPS and Playwright')
-    with serve_https(app_factory, tmp_path, hostname=hostname, control=server_control) as (origin, cert), sync_playwright() as pw:
+    with serve_https(app_factory, tmp_path, hostname=CHECKOUT_HOST, control=server_control) as (origin, cert), sync_playwright() as pw:
         stage('HTTPS and Playwright ready')
-        # Trust only the generated certificate's key, not arbitrary HTTPS errors.
-        pem = subprocess.check_output(['openssl', 'x509', '-in', str(cert), '-pubkey', '-noout'])
-        der = subprocess.check_output(['openssl', 'pkey', '-pubin', '-outform', 'DER'], input=pem)
-        pin = base64.b64encode(hashlib.sha256(der).digest()).decode('ascii')
-        browser = pw.chromium.launch(executable_path=executable, headless=True, args=[
-            '--no-sandbox', '--no-proxy-server',
-            '--host-resolver-rules=MAP closed.example.invalid 127.0.0.1',
-            '--ignore-certificate-errors-spki-list=' + pin,
-        ])
+        browser = pinned_chromium(pw, cert)
         try:
             stage('Chromium ready')
             def login(subject):
-                context = browser.new_context(viewport={'width': 390, 'height': 844},
-                    is_mobile=True, has_touch=True, accept_downloads=True, service_workers='block')
-                context.route('**/*', lambda route: route.continue_()
-                              if route.request.url.startswith(origin + '/') else route.abort())
-                page = context.new_page()
-                page.set_default_timeout(10000)
-                page.set_default_navigation_timeout(15000)
+                page = mobile_page(browser, origin)
+                context = page.context
                 with page.expect_response(lambda r: r.url == origin + '/api/web/session-status') as rejected:
                     assert page.goto(origin + '/').ok
                 assert rejected.value.status == 401
@@ -1013,3 +1023,230 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
             stage('closing browser')
             browser.close()
             stage('browser closed')
+
+
+def test_mobile_family_library_and_approved_series(request, monkeypatch, tmp_path):
+    """Exercise the actual app and its approved-book worker, without a generation seam."""
+    from importlib.util import module_from_spec, spec_from_file_location
+    from io import BytesIO
+    from playwright.sync_api import expect, sync_playwright
+    from pypdf import PdfReader
+    from sqlalchemy import select
+    from sqlalchemy.orm import sessionmaker
+    from backend.app import book_release, db as db_module, series_memory
+    from backend.app.config import get_settings
+    from backend.app.models import Order, Story
+    from backend.app.routers.web_parent_invite import issue_invite
+    from backend.app.services import pdf_service, story_service, web_fulfillment
+    from backend.app.services.story_lineage import saved_series
+    from e2e_pdf_smoke import CHAPTERS
+    from test_payment_registry_writers import activate, rows
+    from test_web_fulfillment import publish
+
+    # CI provides a dedicated loopback PostgreSQL. A standalone local run can
+    # exercise the same checkout on the disposable SQLite fixture.
+    fixture = 'checkout_postgres' if os.environ.get('LEGENDKIDS_TEST_POSTGRES_DSN') else 'checkout_engine'
+    engine = request.getfixturevalue(fixture)
+    activate(engine, monkeypatch)
+    sessions = sessionmaker(bind=engine, autoflush=False)
+    monkeypatch.setattr(db_module, 'engine', engine)
+    monkeypatch.setattr(db_module, 'SessionLocal', sessions)
+    cfg = get_settings()
+    shop = SyntheticShop()
+    monkeypatch.setattr(http.client, 'HTTPSConnection', shop.connect)
+    approved = tmp_path / 'approved'
+    approved.mkdir()
+    monkeypatch.setattr(web_fulfillment, 'POLL_SECONDS', 0.2)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('An approved book must never call a generation provider')
+
+    monkeypatch.setattr(story_service, 'generate_story_payload', forbidden)
+    monkeypatch.setattr(story_service, 'generate_images', forbidden)
+    monkeypatch.setattr(pdf_service, 'settings', cfg)
+    monkeypatch.setattr(book_release, 'get_settings', lambda: cfg)
+
+    def app_factory(origin):
+        for key, value in {
+            'backend_internal_token': secrets.token_hex(32),
+            'web_session_issuer_token': secrets.token_hex(32),
+            'web_parent_invites_enabled': True,
+            'web_yookassa_test_creation_enabled': True,
+            'web_yookassa_test_readback_enabled': True,
+            'web_yookassa_test_account_id': ACCOUNT,
+            'web_yookassa_test_secret': SECRET,
+            'web_approved_books_dir': str(approved),
+            'public_base_url': origin,
+            'web_checkout_origin': origin,
+            'images_dir': str(tmp_path / 'images'),
+            'stories_dir': str(tmp_path / 'books'),
+        }.items():
+            monkeypatch.setattr(cfg, key, value)
+        spec = spec_from_file_location('backend.app._isolated_series_main',
+                                       Path(db_module.__file__).with_name('main.py'))
+        module = module_from_spec(spec)
+        spec.loader.exec_module(module)
+        assert module.engine is engine and module.SessionLocal is sessions
+        return module.app
+
+    def action(page, button, route):
+        with page.expect_response(origin + '/api/web/' + route) as reply:
+            page.locator('#' + button).click()
+        assert reply.value.ok, (route, reply.value.status)
+        return reply.value.json()
+
+    def enter(subject=None, *, path='/'):
+        with sessions() as db:
+            invite = issue_invite(db, subject=subject)
+        page = mobile_page(browser, origin)
+        assert page.goto(origin + path).ok
+        page.locator('#invite-code').fill(invite['code'])
+        action(page, 'invite-submit', 'parent/redeem-invite')
+        expect(page.locator('#entry')).to_be_visible()
+        return page, invite['parent_subject']
+
+    def download(page, button):
+        with page.expect_download(timeout=20000) as event:
+            page.locator('#' + button).click()
+        return Path(event.value.path()).read_bytes()
+
+    def library(page):
+        page.locator('#profile-choice').select_option(str(child_id))
+        books = action(page, 'books-open', 'books')['books']
+        assert {b['story_id']: b['episode_number'] for b in books} == episodes
+        assert all(b['can_continue'] for b in books)
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+
+    def release(quote, title, world):
+        # Publish all five synthetic images and their final manifest atomically.
+        digest = quote['checkout_digest']
+        staged = tmp_path / digest
+        manifest = publish(staged)
+        manifest.update(title=title, memory={'world_name': world} if world else {},
+                        next_hook=f'Куда ведёт тропинка из книги «{title}»?')
+        (staged / 'book.json').write_text(json.dumps(manifest), encoding='utf-8')
+        staged.rename(approved / digest)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            with sessions() as db:
+                story = db.scalar(select(Story).where(Story.order_id == quote['order_id']))
+                if story and story.status == 'ready':
+                    assert story.child_id == child_id and story.title == title
+                    assert story.story_text == manifest['story_text']
+                    assert story.next_hook == manifest['next_hook']
+                    return story
+            time.sleep(0.1)
+        pytest.fail('Approved-book worker did not deliver the paid order')
+
+    def validate_pdf(pdf, story):
+        assert hashlib.sha256(pdf).hexdigest() == book_release.require_complete_pdf(story.pdf_url)
+        reader = PdfReader(BytesIO(pdf))
+        assert len(reader.pages) == 9
+        assert sum(len(p.images) for p in reader.pages) == 5
+        text = ''.join(''.join(p.extract_text().split()) for p in reader.pages)
+        assert ''.join(story.title.split()) in text
+        end = 0
+        for _, paragraph in CHAPTERS:
+            block = ''.join(paragraph.split())
+            end = text.index(block, end) + len(block)
+        hook = ''.join(story.next_hook.split())
+        notice = 'Продолжение—вследующейсказке.'
+        assert text.count(notice) == 1
+        assert text.index(hook, end) < text.index(notice)
+
+    episodes, copies, order_ids = {}, {}, []
+    with serve_https(app_factory, tmp_path, hostname=CHECKOUT_HOST, lifespan='on') as (origin, cert), \
+            sync_playwright() as pw:
+        browser = pinned_chromium(pw, cert)
+        try:
+            page, subject = enter(path='/?utm_content=clip_01a')
+            page.locator('#name').fill('Лена')
+            page.locator('#age').fill('7')
+            page.locator('#gender').select_option('female')
+            for title, episode, world in [('Находка', 1, 'Лес'), ('Огонёк', 2, 'Лес'), ('Звезда', 1, 'Поляна')]:
+                source_id = next(iter(episodes)) if episode == 2 else None
+                if episodes:
+                    page.locator('#book-choice').select_option(str(source_id) if source_id else 'new')
+                page.locator('#purpose').select_option('friendship')
+                page.locator('#genre').select_option('adventure')
+                page.locator('#art').select_option('watercolor')
+                page.locator('#animal').fill('Лис')
+                page.locator('#color').fill('зелёный')
+                quote = action(page, 'prepare', 'prepare')
+                if not episodes:
+                    child_id = quote['checkout_choice']['child_id']
+                assert quote['checkout_choice'] == {
+                    'child_id': child_id, 'source_story_id': source_id,
+                    'story_mode': 'continue' if source_id else 'new',
+                }
+                order_ids.append(quote['order_id'])
+                page.locator('#accept-recovery').click()
+                assert action(page, 'open', 'open-test-invoice')['status'] == 'payment_required'
+                assert len(shop.payments) == len(order_ids)
+                payment = next(reversed(shop.payments.values()))
+                assert payment['metadata']['order_id'] == str(quote['order_id'])
+                payment.update(status='succeeded', paid=True, refundable=True)
+                assert action(page, 'confirm', 'confirm-test-payment')['status'] == 'paid'
+                page.reload()
+                expect(page.locator('#download')).to_be_visible()
+                expect(page.locator('#open')).to_be_hidden()
+                # The sequel must inherit its world and open threads from the
+                # first book. Only a new series receives a world in the input.
+                story = release(quote, title, None if source_id else world)
+                root = order_ids[0] if source_id else quote['order_id']
+                with sessions() as db:
+                    order = db.get(Order, quote['order_id'])
+                    if len(order_ids) == 1:
+                        assert order.meta['attribution_v1'] == {'source_code': 'clip_01a'}
+                    else:
+                        assert 'attribution_v1' not in order.meta
+                    lineage = saved_series(order)
+                    assert lineage['root_order_id'] == root and lineage['parent_story_id'] == source_id
+                assert story.episode_number == episode
+                snapshot = story.memory[series_memory.SNAPSHOT_KEY]
+                assert snapshot['root_order_id'] == root and snapshot['state']['world'] == world
+                threads = snapshot['state']['open']
+                assert len(threads) == episode and any(t['text'] == story.next_hook for t in threads)
+                pdf = download(page, 'download')
+                validate_pdf(pdf, story)
+                episodes[story.id] = episode
+                copies[story.id] = pdf
+                page.locator('#return-library').click()
+                library(page)
+
+            page.context.close()
+            other, _ = enter()
+            assert action(other, 'profiles-open', 'profiles')['profiles'] == []
+            foreign = other.evaluate("""async child_id => {
+                const post = async (route, body, headers = {}) => fetch('/api/web/' + route, {
+                    method: 'POST', headers: {'Content-Type': 'application/json', ...headers},
+                    body: JSON.stringify(body)});
+                const session = await post('session-status', {});
+                const key = 'X-Legend-Session-Generation';
+                const result = await post('books', {child_id}, {[key]: session.headers.get(key)});
+                return result.json();
+            }""", child_id)
+            assert foreign == {'books': [], 'next_after_story_id': None}
+            for order_id in order_ids:
+                status = other.evaluate("""async order_id => (await fetch('/api/web/download-book', {
+                    method: 'POST', headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({order_id})})).status""", order_id)
+                assert status == 404
+            other.context.close()
+
+            returning, _ = enter(subject)
+            action(returning, 'profiles-open', 'profiles')
+            library(returning)
+            for story_id, original in copies.items():
+                returning.locator('#download-choice').select_option(str(story_id))
+                assert download(returning, 'download-library') == original
+            # The most recent book belongs to another series. The explicit
+            # selection of the oldest book must win without opening an invoice.
+            original_id = next(iter(episodes))
+            returning.locator('#book-choice').select_option(str(original_id))
+            choice = action(returning, 'prepare', 'prepare')['checkout_choice']
+            assert choice == {'child_id': child_id, 'source_story_id': original_id, 'story_mode': 'continue'}
+            assert len(set(copies.values())) == len(shop.payments) == len(rows(engine)) == 3
+            assert len(list(Path(cfg.stories_dir).glob('*.pdf'))) == 3
+        finally:
+            browser.close()

@@ -1,4 +1,5 @@
 """Server-only binding and readback confirmation of a prepared RUB test invoice."""
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -228,7 +229,8 @@ def mark_rub_production_started(db: Session, order: Order) -> None:
 
 
 def confirm_test_invoice(db: Session, *, order_id: int, owner_id: int,
-                         account_id: str, secret: str) -> TestInvoiceBinding:
+                         account_id: str, secret: str,
+                         stop_requested: Callable[[], bool] | None = None) -> TestInvoiceBinding:
     """Server-only test confirmation; credentials must come from trusted configuration.
 
     Use a fresh dedicated session. No HTTP write, generation or delivery here.
@@ -260,6 +262,10 @@ def confirm_test_invoice(db: Session, *, order_id: int, owner_id: int,
         except VerifiedTestCancellation as exc:
             cancellation = exc
             verified = exc.cancellation
+        # Cancelling an asyncio worker cannot interrupt a blocking HTTPS read.
+        # Discard its late response before opening a new write transaction.
+        if stop_requested is not None and stop_requested():
+            raise InterruptedError('Invoice reconciliation stopped')
         evidence_type = CanceledTestPayment if cancellation is not None else VerifiedTestPayment
         if verified != evidence_type(expected.payment_id, expected.account_id,
                 expected.order_id, expected.amount_minor, expected.quote_digest):

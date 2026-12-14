@@ -5,6 +5,7 @@ import os
 import asyncio
 import uuid
 import re
+import sqlite3
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -99,9 +100,11 @@ async def _answer_step(target: Message, step_id: str, text: str, **kwargs) -> Me
 if __package__:
     from .refund_inbox import RefundInbox, persist_before_yield, refund_payload
     from .paid_inbox import PaidReceiptInbox, ProductionRecovery
+    from .payment_support import request_review
 else:
     from refund_inbox import RefundInbox, persist_before_yield, refund_payload
     from paid_inbox import PaidReceiptInbox, ProductionRecovery
+    from payment_support import request_review
 
 
 class RefundDispatcher(Dispatcher):
@@ -443,6 +446,15 @@ async def _offer_invoice_retry(message: Message, state: FSMContext, request_id: 
                              InlineKeyboardButton(text="Получить счёт", callback_data=f"invoice:{request_id}")]]))
 
 
+@dp.callback_query(lambda call: not isinstance(call.message, Message))
+async def unavailable_button(call: CallbackQuery):
+    await call.answer(
+        "Эта кнопка устарела. Вернитесь к последнему вопросу или откройте /start. "
+        "Готовые книги — /books. Помощь с оплатой — /paysupport.",
+        show_alert=True,
+    )
+
+
 @dp.callback_query(Form.invoice_retry, F.data.regexp(r"^invoice:[0-9a-f]{32}$"))
 async def retry_invoice(call: CallbackQuery, state: FSMContext):
     data = await state.get_data()
@@ -464,12 +476,29 @@ async def pre_checkout(query: PreCheckoutQuery, state: FSMContext):
             "total_amount": query.total_amount,
         }, timeout=5)
         valid = result.get("ok") is True
+        inbox = dp.paid_inbox
+        if valid and inbox is not None:
+            pending = await asyncio.wait_for(asyncio.to_thread(
+                inbox.has_pending_payment, str(query.from_user.id), query.invoice_payload,
+            ), timeout=1)
+            valid = not pending and dp.paid_inbox is inbox
     except Exception:
         valid = False
     await query.answer(
         ok=valid,
-        error_message=None if valid else "Не удалось подтвердить счёт. Оплата не принята; попробуйте позже.",
+        error_message=None if valid else "Не удалось подтвердить счёт. Если звёзды уже списаны, "
+                                          "не платите повторно. Помощь — /paysupport.",
     )
+
+
+async def _retire_invoice_prompt(state: FSMContext, invoice: str):
+    # A receipt can arrive before a delayed sendInvoice times out. Invalidate
+    # that retry token only, leaving a newer questionnaire or selection alone.
+    current = await state.get_data()
+    if (current.get("invoice_payload") == invoice and current.get("order_id")
+            and current.get("profile_selection_id") is None):
+        await state.set_data({"order_id": current["order_id"]})
+        await state.set_state(Form.awaiting_payment)
 
 
 @dp.message(F.refunded_payment)
@@ -483,6 +512,9 @@ async def refunded_payment_handler(message: Message):
     # Polling already persisted the event. Direct dispatcher calls must also
     # persist it, and an exact replay is harmless.
     await asyncio.to_thread(inbox.enqueue, payload)
+    # The sender of Telegram's service message can be the bot itself.
+    state = dp.fsm.get_context(bot=bot, chat_id=message.chat.id, user_id=message.chat.id)
+    await _retire_invoice_prompt(state, payload["invoice_payload"])
     _, failed = await inbox.drain_once(_checkout_request)
     if failed:
         logging.getLogger(__name__).warning("Confirmed Telegram refund could not be recorded; queued for retry")
@@ -494,6 +526,7 @@ async def successful_payment_handler(message: Message, state: FSMContext):
     if message.chat.id != message.from_user.id:
         await message.answer("Платёж требует проверки. Откройте личный чат с ботом; повторно платить не нужно.")
         return
+    await _retire_invoice_prompt(state, paid.invoice_payload)
     try:
         receipt = await _checkout_request("receipts", {
             "invoice_payload": paid.invoice_payload,
@@ -507,7 +540,7 @@ async def successful_payment_handler(message: Message, state: FSMContext):
         # claim a receipt was saved if that write could not be confirmed.
         await message.answer(
             "Telegram подтвердил оплату, но сервис пока не подтвердил сохранение платежа. "
-            "Повторно платить не нужно. Заказ требует проверки."
+            "Повторно платить не нужно. Для проверки заказа откройте /paysupport."
         )
         return
     data = receipt["generation_payload"]
@@ -678,6 +711,38 @@ async def _use_book_profile(message: Message, reader_id: int, state: FSMContext,
         [InlineKeyboardButton(text="Выбрать другую книгу" if mode == "continue" else "Выбрать другого ребёнка",
                               callback_data="pick_continue" if mode == "continue" else "new_story")],
     ]))
+
+
+@dp.message(Command("paysupport"))
+async def payment_help(message: Message):
+    if message.from_user is None or message.chat.type != "private" or message.chat.id != message.from_user.id:
+        await message.answer("Откройте /paysupport в личном чате с ботом.")
+        return
+    await message.answer(
+        "Готовые книги можно скачать через /books. Если звёзды уже списаны, повторно платить не нужно. "
+        "Для проверки покупок этого аккаунта выберите причину обращения.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Книга не пришла", callback_data="support:delivery")],
+            [InlineKeyboardButton(text="Запросить возврат", callback_data="support:refund")],
+        ]),
+    )
+
+
+@dp.callback_query(F.data.in_({"support:delivery", "support:refund"}))
+async def payment_review(call: CallbackQuery):
+    if call.message.chat.type != "private" or call.message.chat.id != call.from_user.id:
+        await call.answer("Откройте /paysupport в личном чате с ботом.", show_alert=True)
+        return
+    reason = call.data.split(":")[1]
+    try:
+        ticket = await asyncio.to_thread(request_review, dp.refund_inbox, call.from_user.id, reason)
+    except (OSError, sqlite3.Error):
+        await call.answer("Не удалось сохранить обращение. Повторите через /paysupport.", show_alert=True)
+        return
+    text = f"Обращение №{ticket} сохранено."
+    if reason == "refund":
+        text += " Для возврата звёзд продавец должен проверить платёж."
+    await call.answer(text, show_alert=True)
 
 
 @dp.message(Command("books"))
@@ -1480,10 +1545,15 @@ async def _send_pdf(message: Message, pdf_url: str, episode: int, *,
     except Exception:
         return False
 
+# Last callback route: old questionnaire and invoice buttons outlive the FSM.
+dp.callback_query.register(unavailable_button)
+
+
 @dp.message(Form.awaiting_payment)
 async def awaiting_payment_fallback(message: Message):
     await message.answer(
-        "Ожидаю оплату. Нажмите кнопку «Оплатить» выше или напишите /start, чтобы начать заново."
+        "Если звёзды уже списаны, повторно платить не нужно. "
+        "Готовые книги — /books. Помощь с оплатой и возвратом — /paysupport. Новая сказка — /start."
     )
 
 

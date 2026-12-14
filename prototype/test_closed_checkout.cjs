@@ -29,7 +29,7 @@ const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 const key = 'legendkids.closed.checkout.v1';
 const storage = new Map(), calls = [], queue = [];
 let downloaded = [], navigated = [];
-function load(){
+function load(search=''){
   const elements = Object.fromEntries([...html.matchAll(/\bid="([^"]+)"/g)].map(m=>[m[1],{value:'',hidden:false,disabled:false,textContent:'',children:[],focusCount:0,focus(){this.focusCount++},replaceChildren(){this.children=[]},append(x){this.children.push(x)},removeAttribute(k){delete this[k]},addEventListener(k,f){this[k]=f}}]));
   elements.entry.hidden=true; elements.order.hidden=true; elements.recovery.hidden=true; elements.pay.hidden=true; elements['retry-payment'].hidden=true; elements['return-library'].hidden=true; elements['library-download'].hidden=true;
   Object.assign(elements.form,{reset(){for(const id of ['name','age','note','animal','color','hobby','place'])elements[id].value='';for(const [id,value] of Object.entries({gender:'neutral',purpose:'bedtime',genre:'magic',art:'watercolor'}))elements[id].value=value;}});
@@ -40,7 +40,10 @@ function load(){
   elements.expireLogout=()=>{assert.equal(timers.size,1);const [id,fn]=timers.entries().next().value;timers.delete(id);fn();};
   elements.pendingTimers=()=>timers.size;
   const document={hidden:false,addEventListener(k,f){docEvents[k]=f},getElementById:id=>elements[id],querySelectorAll:()=>['prepare','accept-recovery','open','pay','confirm','retry-payment','download','logout','profiles-open','profiles-more','profiles-back','books-open','books-more','download-library','return-library'].map(id=>elements[id]),body:{append(){}},createElement(){return {click(){downloaded.push({href:this.href,name:this.download})},remove(){}}}};
-  const window={addEventListener(k,f){windowEvents[k]=f},location:{assign(url){navigated.push(url)}}};
+  const location={search,pathname:'/',hash:'',assign(url){navigated.push(url)}};
+  const history={replaceState(state,title,url){location.search=new URL(url,'https://closed.example.invalid').search;}};
+  const window={addEventListener(k,f){windowEvents[k]=f},location,history};
+  elements.location=location;
   elements.lifecycle={document,docEvents,windowEvents};
   const sessionStorage={getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)};
   const fetch=async (path,options)=>{
@@ -62,6 +65,7 @@ async function click(e,id){await e[id].onclick();}
  assert(e.invite.hidden);
  queue.push({path:'session-status',data:{},status:401,invites:true});
  e=load();await tick();assert(!e.invite.hidden);assert(e.entry.hidden);
+ assert.equal(e['page-heading'].textContent,'Вход по приглашению');
  const inviteSubmit=()=>e['invite-form'].submit({preventDefault(){}});
  e['invite-code'].value='too-short';
  await inviteSubmit();assert.equal(calls.length,2);assert.equal(e['invite-code'].value,'');
@@ -76,11 +80,15 @@ async function click(e,id){await e[id].onclick();}
  await Promise.all([inviteSubmit(),inviteSubmit()]);
  assert.deepEqual(calls.at(-2).body,{code});assert.equal(calls.length,5);
  assert.equal(storage.size,0);assert(e.invite.hidden);assert(!e.entry.hidden);
+ assert.equal(e['page-heading'].textContent,'Первая сказка');
+ assert(!e.form.hidden && e['profiles-back'].hidden);
  assert.equal(e['invite-code'].value,'');
  reply('session-status',{status:'authenticated'});e=load();await tick();assert(!e.entry.hidden);
  reply('first-profile',{child_id:9});queue.push({path:'prepare',fail:true});await submit(e);assert.match(e.status.textContent,/Не удалось/);
  reply('session-status',{status:'authenticated'});e=load();await tick();assert.match(e.status.textContent,/ту же анкету/);reply('first-profile',{child_id:9});reply('prepare',{order_id:31,money:{version:1,currency:'RUB',minor_units:35000}});await submit(e);
  assert.equal(e.order.hidden,false);assert.match(e.quote.textContent,/350/);
+ assert.equal(e['page-heading'].textContent,'Тестовая оплата');
+ assert(e.download.hidden && !e.open.hidden);
  assert.equal(e['order-heading'].focusCount,1);assert.equal(e['recovery-heading'].focusCount,0);
  const attempts=calls.filter(c=>c.path.endsWith('/prepare'));assert.equal(attempts.length,2);assert.equal(attempts[0].body.client_request_id,attempts[1].body.client_request_id);assert.equal(attempts[0].body.story_mode,'new');assert.equal(attempts[0].body.questionnaire.purpose,'bedtime');assert.deepEqual(Object.keys(JSON.parse(storage.get(key))).sort(),['minor_units','order_id','request_id']);
  reply('open-test-invoice',{order_id:31,status:'payment_required',payment_url:'https://yoomoney.ru.evil.invalid/'});await click(e,'open');assert(e.pay.hidden);assert(!e.pay.href);
@@ -109,6 +117,8 @@ async function click(e,id){await e[id].onclick();}
    reply('session-status',verifiedQuote);e=load();await tick();assert(!e.order.hidden);assert(e.pay.hidden);
  }
  reply('confirm-test-payment',{order_id:31,status:'paid'});await click(e,'confirm');assert.match(e.status.textContent,/Оплата подтверждена/);
+ assert.equal(e['page-heading'].textContent,'Получение книги');
+ assert(!e.download.hidden && e.open.hidden && e['return-library'].hidden);
  queue.push({path:'download-book',pdf:true,data:'bad'});await click(e,'download');assert.equal(downloaded.length,0);
  for(let i=0;i<2;i++){queue.push({path:'download-book',pdf:true,data:'%PDF-test'});await click(e,'download');}assert.equal(downloaded.length,2);assert(downloaded.every(x=>x.name==='legendkids.pdf'));
  // A payment action must query the current server state rather than expose an old URL.
@@ -117,6 +127,8 @@ async function click(e,id){await e[id].onclick();}
  reply('open-test-invoice',goodInvoice);await click(e,'pay');assert.deepEqual(navigated,['https://yoomoney.ru/test-only']);
  reply('open-test-invoice',goodInvoice);await click(e,'open');
  reply('open-test-invoice',{order_id:31,status:'refunded'});await click(e,'pay');assert.equal(navigated.length,1);assert(e.pay.hidden);assert.match(e.status.textContent,/возвращена/);
+ assert(e.download.hidden && e['return-library'].hidden);
+ assert.equal(e['page-heading'].textContent,'Возврат оплаты');
  reply('open-test-invoice',goodInvoice);await click(e,'open');
  reply('open-test-invoice',{},404);reply('session-status',{},404);await click(e,'pay');assert.equal(navigated.length,1);assert(e.order.hidden);assert(!e.pay.href);
  reply('session-status',verifiedQuote);e=load();await tick();
@@ -277,10 +289,12 @@ async function click(e,id){await e[id].onclick();}
  queue.push({path:'download-book',pdf:true,data:'bad'});await click(e,'download');assert(e['return-library'].hidden);
  queue.push({path:'download-book',pdf:true,data:'%PDF-test'});await click(e,'download');assert(!e['return-library'].hidden);
  assert(e.open.hidden);assert.equal(e.download.textContent,'Скачать PDF ещё раз');
+ assert.equal(e['page-heading'].textContent,'Ваша книга');
  reply('session-status',verifiedQuote);
  reply('profiles',{profiles:[{child_id:9,name:'Тест',age:7},{child_id:12,name:'Тест',age:7}],next_after_child_id:null});
  await click(e,'return-library');assert(!e.entry.hidden);assert(e.order.hidden);assert.equal(e.quote.textContent,'');assert(!storage.has(key));
  assert.equal(e['page-heading'].textContent,'Семейная библиотека');assert(!e['profile-picker'].hidden);assert(e['first-fields'].hidden&&e['first-fields'].disabled);
+ assert(e.form.hidden && e['books-open'].hidden && !e['profiles-back'].hidden);
  assert.equal(e['profile-choice'].value,'');assert.equal(e['profile-choice'].children.length,3);
  assert.equal(calls.at(-1).path,'/api/web/profiles');assert.equal(calls.at(-1).headers['X-Legend-Session-Generation'],'a'.repeat(64));
  const beforeChoose=calls.length;await submit(e);assert.equal(calls.length,beforeChoose);assert(!storage.has(key));
@@ -288,6 +302,12 @@ async function click(e,id){await e[id].onclick();}
  e['profile-choice'].value='9';e['profile-choice'].change();
  reply('books',{books:[{story_id:18,order_id:28,title:'Без текста',episode_number:1,can_continue:false}],next_after_story_id:null});await click(e,'books-open');
  assert(e['book-choice'].children.at(-1).disabled);assert(!e['library-download'].hidden);assert(!e['download-choice'].children.at(-1).disabled);
+ // Browsing a library must not implicitly begin a new order.
+ assert(e.form.hidden && !e['books-open'].hidden);
+ e['book-choice'].value='new';e['book-choice'].change();
+ assert(!e.form.hidden);assert.equal(e['story-heading'].textContent,'Какой будет сказка');
+ e['book-choice'].value='';e['book-choice'].change();
+ assert(e.form.hidden);
  e['download-choice'].value='18';const beforeLibrary=downloaded.length;queue.push({path:'download-book',pdf:true,data:'%PDF-test'});await click(e,'download-library');
  assert.equal(downloaded.length,beforeLibrary+1);assert.deepEqual(calls.at(-1).body,{order_id:28});assert(!storage.has(key));
  reply('download-book',{},404);await click(e,'download-library');assert.equal(downloaded.length,beforeLibrary+1);assert(e.entry.hidden);assert(!storage.has(key));
@@ -454,6 +474,7 @@ async function click(e,id){await e[id].onclick();}
  x['book-choice'].change();x['download-choice'].change();
  assert.match(x['profile-choice-detail'].textContent,/№ 21/);
  assert.equal(x['book-choice-detail'].textContent,'Продолжить: Earlier — часть 1 (№ 101)');
+ assert(!x.form.hidden);assert.equal(x['story-heading'].textContent,'Следующая часть');
  assert.equal(x['download-choice-detail'].textContent,'Earlier — часть 1 (№ 101)');
  const longTitle='Приключение в волшебной стране удивительных фонарей <test>';
  const longBooks={books:[{story_id:101,order_id:201,title:longTitle,episode_number:1,can_continue:true},{story_id:202,order_id:302,title:longTitle,episode_number:2,can_continue:true}],next_after_story_id:null};
@@ -468,6 +489,7 @@ async function click(e,id){await e[id].onclick();}
  assert.match(x['download-choice-detail'].textContent,/часть 2 \(№ 202\)$/);
  reply('books',earlierBook);await click(x,'books-open');
  assert.match(x['book-choice-detail'].textContent,/пока недоступна/);
+ assert(x.form.hidden);
  assert(x['download-choice-detail'].hidden);assert.equal(x['download-choice-detail'].textContent,'');
  x['book-choice'].value='';x['book-choice'].change();
  assert(x['book-choice-detail'].hidden);assert.equal(x['book-choice-detail'].textContent,'');
@@ -530,6 +552,7 @@ async function click(e,id){await e[id].onclick();}
  x=load();await tick();await tick();assert(x.order.hidden);assert.equal(storage.get(key),pendingReadback);
  reply('session-status',{...recoveredQuote,checkout_choice:choice});
  x=load();await tick();await tick();assert(x.order.hidden);assert(!x.recovery.hidden);
+ assert.match(x['recovery-hint'].textContent,/сохранённую анкету/);
  assert.match(x['recovery-summary'].textContent,/Synthetic saved answers/);
  assert.equal(storage.get(key),pendingReadback);
  n=calls.length;await click(x,'open');assert.equal(calls.length,n);
@@ -555,6 +578,7 @@ async function click(e,id){await e[id].onclick();}
  reply('prepare',{...recoveredQuote,status:'created',checkout_choice:choice,checkout_digest:'f'.repeat(64)});
  await submit(x);assert(x.order.hidden);assert(!x.recovery.hidden);
  assert.equal(x['recovery-heading'].focusCount,1);assert.equal(x['order-heading'].focusCount,0);
+ assert.match(x['recovery-hint'].textContent,/Сверьте ответы/);
  assert.match(x['recovery-summary'].textContent,/Synthetic saved answers/);
  assert(!storage.get(key).includes('Synthetic saved answers'));
  assert(!storage.get(key).includes('f'.repeat(64)));
@@ -646,5 +670,49 @@ async function click(e,id){await e[id].onclick();}
  reply('logout',{},503);await click(e,'logout');assert(!e.logout.disabled);
  reply('logout',{status:'signed-out'});await click(e,'logout');assert(e.logout.disabled);
  assert.equal(calls.at(-1).headers['X-Legend-Session-Generation'],'a'.repeat(64));
+ // Only the six exact tags may enter preparation. A retry must carry the original
+ // code even when a fresh tab navigation supplies a different, valid tag.
+ for(const code of ['clip_01a','clip_01b','clip_02a','clip_02b','clip_03a','clip_03b']){
+  storage.clear();
+  reply('session-status',{status:'authenticated'});
+  const tagged=load('?utm_content='+code);await tick();
+  reply('first-profile',{child_id:9});queue.push({path:'prepare',fail:true});
+  await submit(tagged);
+  const attempt=calls.at(-1).body;
+  assert.equal(attempt.source_code,code);
+  assert.equal(tagged.location.search,'');
+  assert.equal(JSON.parse(storage.get(key)).pending_source,code);
+  assert(!storage.get(key).includes('Тест'));
+  assert(!('source_code' in calls.at(-2).body));
+  reply('session-status',{status:'authenticated'});
+  const retried=load('?utm_content='+(code==='clip_03b'?'clip_01a':'clip_03b'));await tick();
+  assert.deepEqual(calls.at(-1).body,{client_request_id:attempt.client_request_id});
+  reply('first-profile',{child_id:9});reply('prepare',verifiedQuote);
+  await submit(retried);
+  assert.deepEqual(calls.at(-1).body,attempt);
+  assert(!storage.get(key).includes('clip_'));
+  reply('open-test-invoice',goodInvoice);await click(retried,'open');
+  assert.deepEqual(calls.at(-1).body,{order_id:31});
+ }
+ for(const query of ['', '?utm_content=clip_04a','?utm_content=clip_02a&name=Synthetic',
+                     '?utm_content=clip_01a&utm_content=clip_03b','?utm_content=clip_01a%0A',
+                     '?utm_content=Synthetic','?source_code=clip_02b']){
+  storage.clear();reply('session-status',{status:'authenticated'});
+  const regular=load(query);await tick();
+  reply('first-profile',{child_id:9});queue.push({path:'prepare',fail:true});
+  await submit(regular);
+  assert(!('source_code' in calls.at(-1).body));
+  assert(!('pending_source' in JSON.parse(storage.get(key))));
+  assert(!storage.get(key).includes('Synthetic'));
+  reply('session-status',{status:'authenticated'});
+  const replay=load('?utm_content=clip_02a');await tick();
+  reply('first-profile',{child_id:9});reply('prepare',verifiedQuote);
+  await submit(replay);
+  assert(!('source_code' in calls.at(-1).body));
+ }
+ storage.set(key,JSON.stringify({request_id:'a'.repeat(32),pending_source:'unrecognized'}));
+ const beforeTampering=calls.length;
+ const invalidSource=load();await submit(invalidSource);
+ assert.equal(calls.length,beforeTampering);assert(invalidSource.entry.hidden);
  assert.equal(queue.length,0);console.log('PASS: existing checkout contracts plus foreground/BFCache revalidation, current invoice before navigation, refund/foreign payment denied, late invoice/PDF discarded, logout remains closed. Node VM, mock DOM/HTTP.');
 })().catch(e=>{console.error(e);process.exitCode=1});

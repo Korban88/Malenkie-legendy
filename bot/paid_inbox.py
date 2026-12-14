@@ -74,6 +74,17 @@ class PaidReceiptInbox:
         payload = paid_payload(message)
         return self.enqueue(payload) if payload is not None else None
 
+    def has_pending_payment(self, recipient, invoice):
+        # A successful Telegram update may already be durable here while the
+        # backend still reports an unpaid invoice. Include receipts in backoff.
+        with self.storage.db() as conn:
+            return conn.execute(
+                """SELECT 1 FROM paid_inbox WHERE done=0
+                   AND json_extract(payload, '$.external_user_id')=?
+                   AND json_extract(payload, '$.invoice_payload')=? LIMIT 1""",
+                (recipient, invoice),
+            ).fetchone() is not None
+
     @staticmethod
     def _prune_refunds(conn):
         # Only a positively reconciled, exact refund may retire a paid receipt.
