@@ -15,6 +15,22 @@ import pytest
 import uvicorn
 
 
+def chromium_executable():
+    for name in ('google-chrome', 'chromium', 'chromium-browser', 'chrome', 'msedge'):
+        executable = shutil.which(name)
+        if executable:
+            return executable
+    if os.name == 'nt':
+        for root in ('ProgramFiles', 'ProgramFiles(x86)', 'LOCALAPPDATA'):
+            if not os.environ.get(root):
+                continue
+            for path in ('Google/Chrome/Application/chrome.exe', 'Microsoft/Edge/Application/msedge.exe'):
+                browser = Path(os.environ[root]) / path
+                if browser.is_file():
+                    return str(browser)
+    raise AssertionError('A local Chrome, Chromium or Edge installation is required')
+
+
 @contextmanager
 def serve_https(app_factory, tmp_path, *, hostname=None, control=None):
     cert, key = tmp_path / 'cert.pem', tmp_path / 'key.pem'
@@ -64,6 +80,7 @@ def test_real_browser_prepares_owned_order_and_rejects_stale_tab(request, monkey
     from backend.app.config import get_settings
     from backend.app.db import get_db
     from backend.app.models import Child, Order, User
+    from backend.app.routers.web_parent_invite import issue_invite
     from backend.app.routers.web_parent_session import COOKIE, ParentSession, make_parent_router
     from backend.app.services.yookassa_test_transport import TestShopTransport
 
@@ -81,15 +98,14 @@ def test_real_browser_prepares_owned_order_and_rejects_stale_tab(request, monkey
 
     def app_factory(origin):
         app = FastAPI()
-        app.include_router(make_parent_router(origin))
+        app.include_router(make_parent_router(origin, enable_invites=True))
         def dependency():
             with Session(engine) as db:
                 yield db
         app.dependency_overrides[get_db] = dependency
         return app
 
-    executable = shutil.which('google-chrome') or shutil.which('chromium') or shutil.which('chromium-browser')
-    assert executable, 'CI Chromium executable is required'
+    executable = chromium_executable()
     with serve_https(app_factory, tmp_path) as (origin, _cert), sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=executable, headless=True, args=['--no-sandbox'])
         try:
@@ -107,17 +123,26 @@ def test_real_browser_prepares_owned_order_and_rejects_stale_tab(request, monkey
                 assert db.scalar(select(func.count()).select_from(Child)) == 0
                 assert db.scalar(select(func.count()).select_from(Order)) == 0
 
-            def issue(subject):
-                result = context.request.post(origin + '/api/internal/web/parent-session',
-                    headers={'X-Legend-Web-Issuer-Key': cfg.web_session_issuer_token},
-                    data={'parent_subject': subject})
-                assert result.ok
+            def session_cookie():
                 cookie, = [c for c in context.cookies(origin) if c['name'] == COOKIE]
                 assert cookie['secure'] and cookie['httpOnly'] and cookie['sameSite'] == 'Strict'
                 assert cookie['path'] == '/'
                 return cookie['value']
 
-            a_token = issue('1' * 32)
+            # Only the operator sees the issuance API. The parent starts with an
+            # empty browser and enters the one-time invitation on the actual page.
+            with Session(engine) as db:
+                invitation = issue_invite(db)
+            expect(old.locator('#invite')).to_be_visible()
+            old.locator('#invite-code').fill(invitation['code'])
+            with old.expect_response(lambda r: r.url == origin + '/api/web/parent/redeem-invite') as redeemed:
+                old.locator('#invite-submit').click()
+            assert redeemed.value.ok
+            expect(old.locator('#entry')).to_be_visible()
+            expect(old.locator('#invite')).to_be_hidden()
+            expect(old.locator('#invite-code')).to_have_value('')
+            assert invitation['code'] not in old.url
+            a_token = session_cookie()
             old.reload()
             expect(old.locator('#entry')).to_be_visible()
             expect(old.locator('#logout')).to_be_enabled()
@@ -150,14 +175,19 @@ def test_real_browser_prepares_owned_order_and_rejects_stale_tab(request, monkey
                 order = db.get(Order, order_id)
                 owner = db.get(User, order.user_id)
                 child = db.get(Child, order.child_id)
-                assert owner.external_id == 'web:' + '1' * 32 and child.user_id == owner.id
+                assert owner.external_id == 'web:' + invitation['parent_subject']
+                assert child.user_id == owner.id
                 assert order.status == 'created' and order.provider_payment_id is None
                 assert order.meta['questionnaire_v1']['favorite_color'] == 'зелёный'
                 assert db.scalar(select(func.count()).select_from(Order)) == 1
 
             # A second login replaces the shared cookie while an old, previously
             # authenticated blank tab still exists. Do not mock fetch or storage.
-            b_token = issue('2' * 32)
+            result = context.request.post(origin + '/api/internal/web/parent-session',
+                headers={'X-Legend-Web-Issuer-Key': cfg.web_session_issuer_token},
+                data={'parent_subject': '2' * 32})
+            assert result.ok
+            b_token = session_cookie()
             assert b_token != a_token
             fresh = context.new_page()
             fresh.goto(origin + '/')
@@ -671,8 +701,7 @@ def test_real_browser_rub_payment_and_private_pdf(request, monkeypatch, tmp_path
         app.dependency_overrides[get_db] = dependency
         return app
 
-    executable = shutil.which('google-chrome') or shutil.which('chromium') or shutil.which('chromium-browser')
-    assert executable
+    executable = chromium_executable()
     hostname = 'closed.example.invalid'
     stage('starting HTTPS and Playwright')
     with serve_https(app_factory, tmp_path, hostname=hostname, control=server_control) as (origin, cert), sync_playwright() as pw:

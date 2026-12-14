@@ -1,7 +1,7 @@
-"""Candidate: server-side parent session boundary, not an identity provider.
+"""Server-side parent session boundary for the closed checkout.
 
-Only a trusted identity adapter may call the internal issue endpoint after
-verifying the parent. Browser-facing requests never supply the parent subject.
+The internal issuer authenticates a verified parent. An optional private
+invitation can issue the same session without exposing a parent subject.
 External provider access is restricted to explicitly configured test checkout. Configure an exact HTTPS
 origin and install the model before creating/migrating the test schema.
 """
@@ -484,7 +484,17 @@ def _require_active_session_for_reservation(db: Session, session_key: str, subje
                             headers={'Cache-Control': 'no-store'})
 
 
-def make_parent_router(origin: str, *, test_generate=None) -> APIRouter:
+def _issue_parent_session(db: Session, response: Response, subject: str) -> None:
+    """Commit any single-use claim and its session together before setting the cookie."""
+    token = secrets.token_urlsafe(32)
+    db.add(ParentSession(digest=_digest(token), subject=subject, expires_at=int(time.time()) + TTL))
+    db.commit()
+    response.set_cookie(COOKIE, token, max_age=TTL, secure=True, httponly=True,
+                        samesite='strict', path='/')
+    response.headers['Cache-Control'] = 'no-store'
+
+
+def make_parent_router(origin: str, *, test_generate=None, enable_invites=False) -> APIRouter:
     """Optional trusted executor for isolated integration tests only."""
     parsed = urlsplit(origin)
     if (parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password
@@ -498,7 +508,11 @@ def make_parent_router(origin: str, *, test_generate=None) -> APIRouter:
 
     def same_origin(request: Request):
         if request.headers.getlist('origin') != [origin]:
-            raise HTTPException(403, 'Origin not allowed')
+            raise HTTPException(403, 'Origin not allowed', headers={'Cache-Control': 'no-store'})
+
+    if enable_invites:
+        from .web_parent_invite import invite_router
+        router.include_router(invite_router, dependencies=[Depends(same_origin)])
 
     def require_session_issuer(request: Request):
         settings = get_settings()
@@ -515,19 +529,19 @@ def make_parent_router(origin: str, *, test_generate=None) -> APIRouter:
 
     @router.post('/api/internal/web/parent-session', dependencies=[Depends(require_session_issuer)])
     def issue(payload: VerifiedSubject, response: Response, db: Session = Depends(get_db)):
-        token = secrets.token_urlsafe(32)
-        db.add(ParentSession(digest=_digest(token), subject=payload.parent_subject,
-                             expires_at=int(time.time()) + TTL))
-        db.commit()
-        response.set_cookie(COOKIE, token, max_age=TTL, secure=True, httponly=True,
-                            samesite='strict', path='/')
-        response.headers['Cache-Control'] = 'no-store'
+        _issue_parent_session(db, response, payload.parent_subject)
         return {'status': 'authenticated'}
 
     @router.post('/api/web/session-status', dependencies=[Depends(same_origin)])
     def session_status(payload: BrowserSessionStatus, request: Request, response: Response,
                        db: Session = Depends(get_db)):
-        result = _owned_order_status(payload, _subject(request, db), db)
+        try:
+            subject = _subject(request, db)
+        except HTTPException as exc:
+            if enable_invites and exc.status_code == 401:
+                exc.headers = {'Cache-Control': 'no-store', 'X-Legend-Invite-Enabled': '1'}
+            raise
+        result = _owned_order_status(payload, subject, db)
         response.headers[FORM_GENERATION_HEADER] = _form_generation(_session_key(request))
         response.headers['Cache-Control'] = 'no-store'
         return result
@@ -674,7 +688,10 @@ def make_configured_parent_router(settings, *, test_generate=None):
             raise ValueError('Synthetic executor requires a closed test origin')
         return None
     _require_separate_parent_issuer(settings)
+    options = {}
+    if getattr(settings, 'web_parent_invites_enabled', False) is True:
+        options['enable_invites'] = True
     if test_generate is not None:
         _require_isolated_test_executor(settings, test_generate)
-        return make_parent_router(settings.web_checkout_origin, test_generate=test_generate)
-    return make_parent_router(settings.web_checkout_origin)
+        options['test_generate'] = test_generate
+    return make_parent_router(settings.web_checkout_origin, **options)

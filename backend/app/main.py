@@ -70,12 +70,17 @@ async def _recover_staged_books(stop: asyncio.Event):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     stop = asyncio.Event()
-    worker = asyncio.create_task(_recover_staged_books(stop))
+    workers = []
+    if settings.web_approved_books_dir:
+        from .services.web_fulfillment import ApprovedBookWorker
+        approved = ApprovedBookWorker(settings, SessionLocal)
+        workers.append(asyncio.create_task(approved.run(stop)))
+    workers.append(asyncio.create_task(_recover_staged_books(stop)))
     try:
         yield
     finally:
         stop.set()
-        await worker
+        await asyncio.gather(*workers)
 
 
 app = FastAPI(title=settings.app_name, lifespan=lifespan)

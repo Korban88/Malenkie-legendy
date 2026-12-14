@@ -47,7 +47,7 @@ function load(){
     assert(path.startsWith('/api/web/'));assert.equal(options.method,'POST');assert.equal(options.credentials,'same-origin');assert.equal(options.cache,'no-store');assert.equal(options.redirect,'error');
     const body=JSON.parse(options.body);calls.push({path,body,headers:options.headers,signal:options.signal});const item=queue.shift();assert(item,'unexpected fetch');assert.equal(path,'/api/web/'+item.path);
     if(item.wait)await item.wait;
-    if(item.fail)throw Error('network');if(item.bodyWait)return {ok:true,json:()=>item.bodyWait};return new Response(item.pdf?item.data:JSON.stringify(item.data??{}),{status:item.status??200,headers:{'content-type':item.pdf?'application/pdf':'application/json',...(item.path==='session-status'&&item.data?.status==='authenticated'?{'x-legend-session-generation':item.generation??'a'.repeat(64)}:{})}});
+    if(item.fail)throw Error('network');if(item.bodyWait)return {ok:true,json:()=>item.bodyWait};return new Response(item.pdf?item.data:JSON.stringify(item.data??{}),{status:item.status??200,headers:{...(item.invites?{'x-legend-invite-enabled':'1'}:{}),'content-type':item.pdf?'application/pdf':'application/json',...(item.path==='session-status'&&item.data?.status==='authenticated'?{'x-legend-session-generation':item.generation??'a'.repeat(64)}:{})}});
   };
   vm.runInNewContext(script,{document,window,sessionStorage,fetch,crypto:cryptoMock,TextEncoder,URL,AbortController,setTimeout:setTimer,clearTimeout:clearTimer,Number,JSON,Error});
   return elements;
@@ -58,6 +58,25 @@ async function submit(e){e.name.value='Тест';e.age.value='7';e.form.submit({
 async function click(e,id){await e[id].onclick();}
 (async()=>{
  reply('session-status',{},401);let e=load();await tick();assert(e.entry.hidden);assert(e.order.hidden);assert.match(e.status.textContent,/Войдите/);await submit(e);assert.equal(calls.length,1);
+ // A new family can sign in only when the server offers invitation redemption.
+ assert(e.invite.hidden);
+ queue.push({path:'session-status',data:{},status:401,invites:true});
+ e=load();await tick();assert(!e.invite.hidden);assert(e.entry.hidden);
+ const inviteSubmit=()=>e['invite-form'].submit({preventDefault(){}});
+ e['invite-code'].value='too-short';
+ await inviteSubmit();assert.equal(calls.length,2);assert.equal(e['invite-code'].value,'');
+ const code='a'.repeat(43);
+ e['invite-code'].value=code;
+ reply('parent/redeem-invite',{},401);
+ await inviteSubmit();assert(!e.invite.hidden);assert(e.entry.hidden);
+ assert.equal(e['invite-code'].value,'');assert.equal(storage.size,0);
+ e['invite-code'].value=' '+code+' ';
+ reply('parent/redeem-invite',{ok:true});
+ reply('session-status',{status:'authenticated'});
+ await Promise.all([inviteSubmit(),inviteSubmit()]);
+ assert.deepEqual(calls.at(-2).body,{code});assert.equal(calls.length,5);
+ assert.equal(storage.size,0);assert(e.invite.hidden);assert(!e.entry.hidden);
+ assert.equal(e['invite-code'].value,'');
  reply('session-status',{status:'authenticated'});e=load();await tick();assert(!e.entry.hidden);
  reply('first-profile',{child_id:9});queue.push({path:'prepare',fail:true});await submit(e);assert.match(e.status.textContent,/Не удалось/);
  reply('session-status',{status:'authenticated'});e=load();await tick();assert.match(e.status.textContent,/ту же анкету/);reply('first-profile',{child_id:9});reply('prepare',{order_id:31,money:{version:1,currency:'RUB',minor_units:35000}});await submit(e);

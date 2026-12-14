@@ -5,9 +5,9 @@ from PIL import Image
 from fpdf import FPDF
 
 W, H = 148, 210
-LEFT, TOP, BOTTOM = 14, 21, 187
+LEFT, TOP, BOTTOM = 14, 19, 190
 CW = W - 2 * LEFT
-BODY, NOTICE, LINE = 16, 12, 8
+BODY, NOTICE, LINE, GAP = 16, 12, 7.45, 2.05
 SIGNOFF = 'Продолжение — в следующей сказке.'
 
 
@@ -79,7 +79,32 @@ def render_a5(pdf: FPDF, *, title, chapters, images, episode_number, dedication,
             if pdf.get_y() + line > BOTTOM:
                 page()
             cell(row, size, line, align=align)
-        pdf.ln(3)
+        pdf.ln(GAP)
+
+    def open_chapter(path, paragraphs):
+        # A landscape illustration often leaves room for the first few
+        # paragraphs. Turn the page between paragraphs and keep at least
+        # one on the facing page, even in a very short chapter.
+        top = pdf.get_y() + 4
+        with Image.open(path) as image:
+            height = min(CW * image.height / image.width, BOTTOM - top - 2)
+        available = BOTTOM - top - height - 5
+        split = 0
+        for paragraph in paragraphs[:-1]:
+            required = len(lines(paragraph)) * LINE
+            if required > available:
+                break
+            available -= required + GAP
+            split += 1
+        if not split:
+            art(path, top, BOTTOM - top - 2, center=True)
+        else:
+            art(path, top, height)
+            pdf.ln(5)
+            for paragraph in paragraphs[:split]:
+                flow(paragraph)
+        page()
+        return paragraphs[split:]
 
     page(True)
     cell('Маленькие легенды', 13, 7, align='C')
@@ -107,8 +132,7 @@ def render_a5(pdf: FPDF, *, title, chapters, images, episode_number, dedication,
             cell(heading, 21, 10, True, 'C')
             path = next(scenes, None)
             if path:
-                art(path, pdf.get_y()+6, BOTTOM-pdf.get_y()-8, center=True)
-                page()
+                paragraphs = open_chapter(path, paragraphs)
         for paragraph in paragraphs:
             flow(paragraph)
 
@@ -119,24 +143,22 @@ def render_a5(pdf: FPDF, *, title, chapters, images, episode_number, dedication,
     notice_rows = lines(SIGNOFF, NOTICE, 7, align='C')
     if len(notice_rows) != 1:
         raise ValueError('Continuation notice does not fit on one line')
-    block_h = len(hook_rows)*LINE + 4 + 7
-    farewell_h = 3 + 10 + len(farewell_rows)*LINE + 3
-    full_h = farewell_h + block_h
-    keep_h = full_h if full_h <= BOTTOM-TOP else farewell_h
-    if keep_h <= BOTTOM-TOP and pdf.get_y()+keep_h > BOTTOM:
+    farewell_h = 3 + 10 + len(farewell_rows)*LINE + GAP
+    full_h = len(hook_rows)*LINE + farewell_h + 11
+    if full_h <= BOTTOM-TOP and pdf.get_y()+full_h > BOTTOM:
+        page()
+    elif hook_rows and pdf.get_y() + full_h + 3 <= BOTTOM:
+        pdf.ln(3)
+    for i, row in enumerate(hook_rows):
+        remaining = LINE + (farewell_h + 11 if i == len(hook_rows)-1 else 0)
+        if pdf.get_y()+remaining > BOTTOM:
+            page()
+        cell(row)
+    if pdf.get_y()+farewell_h+11 > BOTTOM:
         page()
     pdf.ln(3)
     cell('Конец', 20, 10, True, 'C')
     flow(farewell, align='C')
-    if block_h <= BOTTOM-TOP and pdf.get_y()+block_h > BOTTOM:
-        page()
-    for i, row in enumerate(hook_rows):
-        remaining = LINE + (11 if i == len(hook_rows)-1 else 0)
-        if pdf.get_y()+remaining > BOTTOM:
-            page()
-        cell(row)
-    if pdf.get_y()+11 > BOTTOM:
-        page()
     pdf.ln(4)
     cell(SIGNOFF, NOTICE, 7, align='C')
     return pdf

@@ -365,6 +365,9 @@ finally:
     env = {"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path),
            "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
            "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8"}
+    if os.name == "nt":
+        # Windows needs the system directory to load Winsock during asyncio import.
+        env["SystemRoot"] = os.environ["SystemRoot"]
     result = subprocess.run([sys.executable, "-c", script], input=json.dumps(payload),
                             text=True, encoding="utf-8", capture_output=True, timeout=60,
                             cwd=tmp_path, env=env)

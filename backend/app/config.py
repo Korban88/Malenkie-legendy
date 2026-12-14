@@ -43,6 +43,11 @@ class Settings(BaseSettings):
     # Disabled unless an exact HTTPS origin and a separate verified-identity adapter are configured.
     web_checkout_origin: str = ''
     web_session_issuer_token: str = ''
+    web_parent_invites_enabled: bool = False
+
+    # Private, order-bound production inputs for the closed checkout. An
+    # empty path never starts a worker and never enables a model provider.
+    web_approved_books_dir: str = ''
 
     # Separate test-shop readback, disabled unless explicitly enabled.
     web_yookassa_test_creation_enabled: bool = False

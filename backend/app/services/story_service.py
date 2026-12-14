@@ -18,6 +18,7 @@ from .payment_id_registry import claim_payment_identity
 from .payment_registry_checkout import checkout_registry
 from .story_lineage import bind_series, family_books, legacy_source, prepare_choice, resolved_parent, saved_series
 from .text_service import choose_style, generate_story_payload
+from .web_fulfillment import ApprovedBook
 from .web_test_invoice import (
     InvalidTestPaymentEvidence, mark_rub_production_started, require_verified_test_invoice,
 )
@@ -394,7 +395,10 @@ def _unique_story_for_paid_order(db: Session, query, paid_order: Order) -> Story
     return matches[0] if matches else None
 
 
-def generate_story(db: Session, payload: dict) -> Story:
+def generate_story(db: Session, payload: dict, *, approved_book: ApprovedBook | None = None) -> Story:
+    if approved_book is not None and (payload.get('channel') != 'web' or not payload.get('order_id')
+                                      or payload.get('telegram_payment_charge_id')):
+        raise ValueError('Approved inputs require a paid web order')
     recovery_only = payload.get('resume_unstarted_only') is True
     if recovery_only and (not payload.get('order_id') or not payload.get('telegram_payment_charge_id')
                           or payload.get('channel') != 'telegram' or payload.get('resume_pdf_only')):
@@ -482,6 +486,10 @@ def generate_story(db: Session, payload: dict) -> Story:
     if story_for_order is not None:
         if story_for_order.child_id != child_id:
             raise ValueError('Saved story does not belong to this paid child')
+        # A concurrent importer may already be rendering the staged story.
+        # Only the original claimant and timed PDF recovery should render it.
+        if approved_book is not None:
+            return story_for_order
         return _finish_paid_pdf(db, story_for_order, questionnaire)
     if payload.get('resume_pdf_only'):
         raise ValueError('Saved PDF inputs are unavailable')
@@ -511,13 +519,19 @@ def generate_story(db: Session, payload: dict) -> Story:
     # even a duplicate paid event must not start another provider request.
     # The paid-order lock was reacquired after every earlier checkpoint.
     production = paid_order.meta if isinstance(paid_order.meta, dict) else {}
+    if approved_book is not None:
+        approved_book.check_order(paid_order)
     if paid_order.provider == 'link':
+        if approved_book is None and get_settings().web_approved_books_dir:
+            raise ValueError('Closed checkout requires approved inputs')
         mark_rub_production_started(db, paid_order)
     elif 'telegram_production_v1' in production:
         if production['telegram_production_v1'] != 'unstarted':
             raise ValueError('Production attempt requires reconciliation before retry')
         paid_order.meta = {**production, 'telegram_production_v1': 'started'}
-    if paid_order.provider == 'link' or 'telegram_production_v1' in production:
+    # Offline inputs have no provider cost. Commit the claim and staged
+    # story together, so a crash before staging leaves the job retryable.
+    if approved_book is None and (paid_order.provider == 'link' or 'telegram_production_v1' in production):
         paid_order = _checkpoint_paid_order(db, payload, order_id, user_id, child_id)
         concurrent = _unique_story_for_paid_order(db, order_story, paid_order)
         if concurrent is not None:
@@ -536,47 +550,51 @@ def generate_story(db: Session, payload: dict) -> Story:
     db.flush()
 
     try:
-        text_payload = generate_story_payload(
-            {
-                'child_name': questionnaire['child_name'],
-                'age': questionnaire['age'],
-                'gender': questionnaire['gender'],
-                'style': questionnaire['style'],
-                'episode_number': episode_number,
-                'parent_note': questionnaire['parent_note'],
-                'story_mode': series['mode'],
-                'require_personalized_text': True,
-                'previous_story': ({'title': parent.title or '', 'story_text': parent.story_text,
-                                    'next_hook': parent.next_hook or ''} if parent else None),
-                'previous_memory': parent.memory if parent and isinstance(parent.memory, dict) else {},
-                'previous_recap': parent.recap if parent and isinstance(parent.recap, list) else [],
-                'series_notes': series_memory.prompt_notes(history, purpose, recall) if parent else '',
-                'image_style': image_style,
-                'purpose': purpose,
-                'favorite_animal': questionnaire['favorite_animal'],
-                'favorite_color': questionnaire['favorite_color'],
-                'hobby': questionnaire['hobby'],
-                'favorite_place': questionnaire['favorite_place'],
-            }
-        )
-
-        images_urls: list[str | None] = []
-        photo_hash = None
-        try:
-            images_urls, photo_hash = generate_images(
-                child_name=questionnaire['child_name'],
-                age=questionnaire['age'],
-                style=style,
-                photo_base64=payload.get('photo_base64') if questionnaire['photo_enabled'] else None,
-                char_desc=text_payload.get('char_desc', ''),
-                scene_prompts=text_payload.get('image_prompts', []),
-                count=5,
-                image_style=image_style,
+        if approved_book is not None:
+            text_payload = approved_book.manuscript.model_dump(exclude={'version', 'quote_digest', 'image_sha256'})
+            images_urls = approved_book.image_urls
+        else:
+            text_payload = generate_story_payload(
+                {
+                    'child_name': questionnaire['child_name'],
+                    'age': questionnaire['age'],
+                    'gender': questionnaire['gender'],
+                    'style': questionnaire['style'],
+                    'episode_number': episode_number,
+                    'parent_note': questionnaire['parent_note'],
+                    'story_mode': series['mode'],
+                    'require_personalized_text': True,
+                    'previous_story': ({'title': parent.title or '', 'story_text': parent.story_text,
+                                        'next_hook': parent.next_hook or ''} if parent else None),
+                    'previous_memory': parent.memory if parent and isinstance(parent.memory, dict) else {},
+                    'previous_recap': parent.recap if parent and isinstance(parent.recap, list) else [],
+                    'series_notes': series_memory.prompt_notes(history, purpose, recall) if parent else '',
+                    'image_style': image_style,
+                    'purpose': purpose,
+                    'favorite_animal': questionnaire['favorite_animal'],
+                    'favorite_color': questionnaire['favorite_color'],
+                    'hobby': questionnaire['hobby'],
+                    'favorite_place': questionnaire['favorite_place'],
+                }
             )
-            if photo_hash:
-                child.photo_hash = photo_hash
-        except Exception as img_exc:
-            raise RuntimeError('Illustration generation failed') from img_exc
+
+            images_urls: list[str | None] = []
+            photo_hash = None
+            try:
+                images_urls, photo_hash = generate_images(
+                    child_name=questionnaire['child_name'],
+                    age=questionnaire['age'],
+                    style=style,
+                    photo_base64=payload.get('photo_base64') if questionnaire['photo_enabled'] else None,
+                    char_desc=text_payload.get('char_desc', ''),
+                    scene_prompts=text_payload.get('image_prompts', []),
+                    count=5,
+                    image_style=image_style,
+                )
+                if photo_hash:
+                    child.photo_hash = photo_hash
+            except Exception as img_exc:
+                raise RuntimeError('Illustration generation failed') from img_exc
 
         require_complete_images(images_urls)
 
@@ -596,6 +614,9 @@ def generate_story(db: Session, payload: dict) -> Story:
         db.rollback()
         raise
     except Exception as exc:
+        if approved_book is not None:
+            db.rollback()
+            raise
         story.status = 'failed'
         story.error_message = str(exc)
         db.commit()
