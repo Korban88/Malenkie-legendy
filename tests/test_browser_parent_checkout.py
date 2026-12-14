@@ -1523,6 +1523,33 @@ def test_browser_paid_exact_continuation_and_new_series(request, monkeypatch, fi
                         order = db.get(Order, body["order_id"])
                         assert order.meta == before and order.status == "created"
                         assert order.provider_payment_id == args["payment_id"]
+                    # A succeeded provider readback is durable even if production
+                    # must wait for the exact selected source to be reconciled.
+                    counts = (len(generations), len(image_calls), len(posts))
+                    paid_reads = _mock_invoice_readback(patch, args)
+                    assert other.post(confirm, headers=headers, json=body).status_code == 404
+                    receipt = None
+                    for _ in range(2):
+                        paid_conflict = owner.post(confirm, headers=headers, json=body)
+                        assert paid_conflict.status_code == 503, paid_conflict.text
+                        assert paid_conflict.headers["cache-control"] == "no-store"
+                        assert owner.post(download, headers=headers, json=body).status_code == 404
+                        assert other.post(download, headers=headers, json=body).status_code == 404
+                        with Session(engine) as db:
+                            order = db.get(Order, body["order_id"])
+                            assert order.status == "paid"
+                            assert order.provider_payment_id == args["payment_id"]
+                            current = deepcopy(order.meta["yookassa_test_receipt_v1"])
+                            assert current == before["yookassa_test_invoice_v1"]
+                            if receipt is not None:
+                                assert current == receipt
+                            receipt = current
+                            assert order.meta["rub_production_v1"] == "unstarted"
+                            assert order.meta[CREATION_KEY] == before[CREATION_KEY]
+                            assert db.scalar(select(Story.id).where(Story.order_id == order.id)) is None
+                        assert (len(generations), len(image_calls), len(posts)) == counts
+                    assert paid_reads == [("GET", "/v3/payments/" + args["payment_id"])] * 2
+                    with Session(engine) as db:
                         db.get(Story, source).story_text = original_text
                         db.commit()
             assert owner.post(download, headers=headers, json=body).status_code == 404
