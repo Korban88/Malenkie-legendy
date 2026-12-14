@@ -86,7 +86,8 @@ def create_reserved_test_invoice(db, *, order_id, owner_id, account_id, quote_di
     return created
 
 
-def _resume_snapshot(db, *, order_id, owner_id, account_id, quote_digest, lock):
+def _resume_snapshot(db, *, order_id, owner_id, account_id, quote_digest, lock,
+                     require_current_source=False):
     from copy import deepcopy
     from .web_test_invoice import (
         CREATION_KEY, CANCELLATION_KEY, _saved_invoice, _require_creation_reservation, _record,
@@ -103,6 +104,16 @@ def _resume_snapshot(db, *, order_id, owner_id, account_id, quote_digest, lock):
             or CANCELLATION_KEY in order.meta):
         raise ValueError('Bound invoice requires reconciliation')
     _require_creation_reservation(reservation, reservation, binding, already_bound=True)
+    if require_current_source:
+        from ..models import User
+        from .story_lineage import saved_series, resolved_parent
+        series = saved_series(order)
+        if series is not None and series['mode'] == 'continue':
+            owner = db.get(User, order.user_id)
+            if owner is None:
+                raise ValueError('Prepared order unavailable')
+            resolved_parent(db, {'external_user_id': owner.external_id, 'channel': owner.channel},
+                            order.child_id, series)
     return binding, deepcopy(reservation), order.status
 
 
@@ -131,7 +142,10 @@ def resume_bound_test_invoice(db, *, order_id, owner_id, account_id, quote_diges
             raise ValueError('Bound invoice requires reconciliation')
         if dialect == 'sqlite':
             db.connection().exec_driver_sql('BEGIN IMMEDIATE')
-        if _resume_snapshot(db, **args, lock=True) != before:
+        # Only a new opportunity to pay needs a current source. A terminal
+        # provider response must remain available for independent reconciliation.
+        if _resume_snapshot(db, **args, lock=True,
+                            require_current_source=created.confirmation_url is not None) != before:
             raise ValueError('Bound invoice changed during recovery')
         db.rollback()
         return created
