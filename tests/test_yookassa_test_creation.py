@@ -1,4 +1,5 @@
 from copy import deepcopy
+from types import SimpleNamespace
 import pytest
 from backend.app.services import yookassa_test_creation as service
 
@@ -39,8 +40,41 @@ def test_invalid_response_not_bound(monkeypatch, field, value):
         service.create_reserved_test_invoice(object(), **ARGS, post_test_payment=lambda **k: data)
 
 
-def test_pending_bind_before_return_and_retry(monkeypatch):
+def _mock_pending_redirect_check(monkeypatch, calls, reservation, *, dialect='postgresql',
+                                 reject=False):
+    binding = object()
+
+    def begin(statement):
+        assert dialect == 'sqlite' and statement == 'BEGIN IMMEDIATE'
+        assert calls[-1] == 'bind'
+        calls.append('begin')
+
+    db = SimpleNamespace(
+        get_bind=lambda: SimpleNamespace(dialect=SimpleNamespace(name=dialect)),
+        connection=lambda: SimpleNamespace(exec_driver_sql=begin),
+        rollback=lambda: calls.append('rollback'),
+    )
+
+    def snapshot(active_db, **kwargs):
+        assert active_db is db
+        assert kwargs == {**{k: ARGS[k] for k in (
+            'order_id', 'owner_id', 'account_id', 'quote_digest')},
+            'lock': True, 'require_current_source': True}
+        assert calls[-1] == ('begin' if dialect == 'sqlite' else 'bind')
+        calls.append('snapshot')
+        if reject:
+            raise ValueError('synthetic source conflict')
+        return binding, deepcopy(reservation), 'created'
+
+    monkeypatch.setattr(service, '_resume_snapshot', snapshot)
+    return db, binding
+
+
+@pytest.mark.parametrize('dialect', ['sqlite', 'postgresql'])
+def test_pending_bind_before_return_and_retry(monkeypatch, dialect):
     calls = []
+    db, binding = _mock_pending_redirect_check(monkeypatch, calls, RESERVATION,
+                                                dialect=dialect)
     def reserve(*a, **k):
         calls.append('reserve')
         return deepcopy(RESERVATION)
@@ -48,6 +82,7 @@ def test_pending_bind_before_return_and_retry(monkeypatch):
         assert k['creation_reservation'] == RESERVATION
         assert k['payment_id'] == PAYMENT
         calls.append('bind')
+        return binding
     def post(**k):
         assert k['idempotency_key'] == RESERVATION['idempotency_key']
         assert k['request'] == RESERVATION['request']
@@ -59,10 +94,38 @@ def test_pending_bind_before_return_and_retry(monkeypatch):
     monkeypatch.setattr(service, 'reserve_test_invoice_creation', reserve)
     monkeypatch.setattr(service, 'bind_test_invoice', bind)
     with pytest.raises(TimeoutError):
-        service.create_reserved_test_invoice(object(), **ARGS, post_test_payment=post)
-    result = service.create_reserved_test_invoice(object(), **ARGS, post_test_payment=post)
+        service.create_reserved_test_invoice(db, **ARGS, post_test_payment=post)
+    result = service.create_reserved_test_invoice(db, **ARGS, post_test_payment=post)
     assert result == service.CreatedTestInvoice(PAYMENT, URL)
-    assert calls == ['reserve', 'post', 'reserve', 'post', 'bind']
+    assert calls == ['reserve', 'post', 'reserve', 'post', 'bind'] + (
+        ['begin'] if dialect == 'sqlite' else []) + ['snapshot', 'rollback']
+
+
+@pytest.mark.parametrize('dialect', ['sqlite', 'postgresql'])
+def test_pending_redirect_conflict_rolls_back_after_binding(monkeypatch, dialect):
+    calls = []
+    db, binding = _mock_pending_redirect_check(monkeypatch, calls, RESERVATION,
+                                                dialect=dialect, reject=True)
+
+    def reserve(*args, **kwargs):
+        calls.append('reserve')
+        return deepcopy(RESERVATION)
+
+    def post(**kwargs):
+        calls.append('post')
+        return response()
+
+    def bind(*args, **kwargs):
+        assert kwargs['payment_id'] == PAYMENT
+        calls.append('bind')
+        return binding
+
+    monkeypatch.setattr(service, 'reserve_test_invoice_creation', reserve)
+    monkeypatch.setattr(service, 'bind_test_invoice', bind)
+    with pytest.raises(ValueError, match='synthetic source conflict'):
+        service.create_reserved_test_invoice(db, **ARGS, post_test_payment=post)
+    assert calls == ['reserve', 'post', 'bind'] + (
+        ['begin'] if dialect == 'sqlite' else []) + ['snapshot', 'rollback']
 
 
 def test_completed_retry_has_no_redirect():
@@ -130,9 +193,9 @@ def test_ambiguous_cancellation_never_binds(monkeypatch, change):
 @pytest.mark.parametrize('retry_id', [None, '23d93cac-000f-5000-8000-126628f15142'])
 def test_creation_forwards_exact_retry_and_session_proof(monkeypatch, retry_id):
     calls = []
-    db = object()
     guard = lambda active_db: None
     fresh = {**RESERVATION, 'idempotency_key': 'c' * 32}
+    db, binding = _mock_pending_redirect_check(monkeypatch, calls, fresh)
     def reserve(active_db, **kwargs):
         assert active_db is db
         assert kwargs == {**ARGS, 'confirmed_quote_digest': ARGS['quote_digest'],
@@ -151,12 +214,13 @@ def test_creation_forwards_exact_retry_and_session_proof(monkeypatch, retry_id):
         assert kwargs['creation_reservation'] is fresh
         assert kwargs['payment_id'] == PAYMENT
         calls.append('bind')
+        return binding
     monkeypatch.setattr(service, 'reserve_test_invoice_creation', reserve)
     monkeypatch.setattr(service, 'bind_test_invoice', bind)
     assert service.create_reserved_test_invoice(db, **ARGS, post_test_payment=post,
         confirmed_quote_digest=ARGS['quote_digest'], confirmation_generation='d' * 64,
         require_active_session=guard, retry_canceled_payment_id=retry_id) == service.CreatedTestInvoice(PAYMENT, URL)
-    assert calls == ['reserve', 'post', 'bind']
+    assert calls == ['reserve', 'post', 'bind', 'snapshot', 'rollback']
 
 
 def test_creation_rejected_retry_never_calls_provider(monkeypatch):
