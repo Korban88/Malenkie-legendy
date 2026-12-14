@@ -1451,6 +1451,46 @@ def test_browser_paid_exact_continuation_and_new_series(request, monkeypatch, fi
                 args = dict(order_id=order.id, owner_id=order.user_id, account_id="12345",
                             payment_id=order.provider_payment_id,
                             quote_digest=order.meta["prepared_input_v1"])
+            if source is not None:
+                # A bound pending payment can be resumed only while the exact
+                # source remains current. Terminal evidence must still be readable.
+                with Session(engine) as db:
+                    before = deepcopy(db.get(Order, body["order_id"]).meta)
+                    request = deepcopy(before[CREATION_KEY]["request"])
+                reads = []
+                def pending(self, *, account_id, payment_id):
+                    reads.append(payment_id)
+                    assert payment_id == args["payment_id"]
+                    return dict(id=payment_id, test=True, amount=request["amount"],
+                                recipient={"account_id": account_id}, metadata=request["metadata"],
+                                status="pending", paid=False,
+                                confirmation={"type": "redirect",
+                                              "confirmation_url": "https://yoomoney.ru/test"})
+                def succeeded(self, *, account_id, payment_id):
+                    return {**pending(self, account_id=account_id, payment_id=payment_id),
+                            "status": "succeeded", "paid": True}
+                with monkeypatch.context() as patch:
+                    patch.setattr(transport.TestShopTransport, "post_test_payment", forbidden)
+                    patch.setattr(transport.TestShopTransport, "get_test_payment", pending)
+                    resumed = owner.post(open_invoice, headers=headers, json=proof)
+                    assert resumed.status_code == 200 and resumed.json()["status"] == "payment_required"
+                    with Session(engine) as db:
+                        db.get(Story, source).story_text = original_text + " changed"
+                        db.commit()
+                    blocked = owner.post(open_invoice, headers=headers, json=proof)
+                    assert blocked.status_code == 409, blocked.text
+                    assert "payment_url" not in blocked.json()
+                    patch.setattr(transport.TestShopTransport, "get_test_payment", succeeded)
+                    terminal = owner.post(open_invoice, headers=headers, json=proof)
+                    assert terminal.status_code == 200, terminal.text
+                    assert terminal.json() == {**body, "status": "verification_required"}
+                    assert reads == [args["payment_id"]] * 3
+                    with Session(engine) as db:
+                        order = db.get(Order, body["order_id"])
+                        assert order.meta == before and order.status == "created"
+                        assert order.provider_payment_id == args["payment_id"]
+                        db.get(Story, source).story_text = original_text
+                        db.commit()
             assert owner.post(download, headers=headers, json=body).status_code == 404
             with monkeypatch.context() as patch:
                 _mock_invoice_readback(patch, args)
