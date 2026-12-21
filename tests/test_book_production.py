@@ -220,3 +220,45 @@ def test_pilot_requires_single_use_bounded_per_slot_approval(tmp_path, monkeypat
     pilot.draw('cover', None, tmp_path / '01.png', quote)
     with Image.open(tmp_path / '01.png') as image:
         assert image.format == 'PNG'
+
+
+@pytest.mark.parametrize('defect', ['revise', 'missing_check', 'empty_evidence',
+                                  'old_schema', 'wrong_criterion', 'empty_reviewer',
+                                  'empty_art_evidence', 'invalid_card', 'complete'])
+def test_desk_preflight_waits_for_complete_accepted_review(tmp_path, monkeypatch, defect):
+    card = {
+        'review_schema': production.REVIEW_SCHEMA,
+        'reviewer': 'synthetic reviewer',
+        'art_decision': 'pass',
+        'art_evidence': 'synthetic evidence',
+        'checks': {key: {'criterion': criterion, 'decision': 'pass',
+                        'location': 'synthetic location', 'evidence': 'synthetic evidence'}
+                   for key, criterion in production.CRITERIA.items()},
+    }
+    if defect == 'revise':
+        card['checks']['speech']['decision'] = 'revise'
+    elif defect == 'missing_check':
+        del card['checks']['speech']
+    elif defect == 'empty_evidence':
+        card['checks']['speech']['evidence'] = ' '
+    elif defect == 'old_schema':
+        card['review_schema'] = 'obsolete'
+    elif defect == 'wrong_criterion':
+        card['checks']['speech']['criterion'] = 'obsolete'
+    elif defect == 'empty_reviewer':
+        card['reviewer'] = ' '
+    elif defect == 'empty_art_evidence':
+        card['art_evidence'] = ' '
+    elif defect == 'invalid_card':
+        card = []
+    review = tmp_path / 'review.json'
+    write(review, card)
+    original = review.read_bytes()
+    calls = []
+    monkeypatch.setattr(production, '_folder', lambda *args: tmp_path)
+    monkeypatch.setattr(production, 'process_order', lambda *args, **kw: calls.append(kw['action']))
+    monkeypatch.setattr(production, 'produce', pytest.fail)
+    for _ in range(3):
+        production.advance_desk(None, None, 1, tmp_path)
+    assert calls == (['publish'] * 3 if defect == 'complete' else [])
+    assert review.read_bytes() == original

@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 
 from .book_operator import DeskError, _edition, _folder, prepare_order, process_order, write_new_file
 from .book_release import EXPECTED_IMAGES, require_story_identity
-from .editorial_review import digest, order_brief
+from .editorial_review import CRITERIA, REVIEW_SCHEMA, digest, order_brief
 from .services import image_service, text_service
 from .services.web_fulfillment import _read_file, read_illustration
 
@@ -116,13 +116,33 @@ def produce(settings, session_factory, order_id: int, workspace: Path, *, pilot=
     return 'review'
 
 
+def _review_ready(card):
+    """Cheap preflight only; process_order still verifies the exact edition."""
+    if not isinstance(card, dict) or card.get('review_schema') != REVIEW_SCHEMA:
+        return False
+
+    def nonempty(value):
+        return isinstance(value, str) and bool(value.strip())
+
+    if (card.get('art_decision') != 'pass' or not nonempty(card.get('reviewer'))
+            or not nonempty(card.get('art_evidence'))):
+        return False
+    checks = card.get('checks')
+    if not isinstance(checks, dict) or set(checks) != set(CRITERIA):
+        return False
+    return all(isinstance(item, dict) and item.get('decision') == 'pass'
+               and item.get('criterion') == CRITERIA[key]
+               and nonempty(item.get('location')) and nonempty(item.get('evidence'))
+               for key, item in checks.items())
+
+
 def advance_desk(settings, session_factory, order_id: int, workspace: Path):
     """Advance a private handoff without model calls or self-approval."""
     folder = _folder(settings, workspace, order_id)
     review = folder / 'review.json'
     if review.exists():
         card = json.loads(_read_file(review, 1024 * 1024))
-        if card.get('art_decision') == 'pass' and card.get('reviewer'):
+        if _review_ready(card):
             # Rebuild the edition and verify every decision against the paid
             # brief, exact source and image hashes before exposing any bytes.
             process_order(settings, session_factory, order_id, workspace, action='publish')
