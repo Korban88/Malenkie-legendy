@@ -149,7 +149,12 @@ def advance_desk(settings, session_factory, order_id: int, workspace: Path):
         return
     if (folder / 'writer.json').exists() and not (folder / 'manuscript.json').exists():
         return
-    if (folder / 'illustrations.json').exists() and not all(
+    # A restored workspace can retain the illustrator's job but lose other
+    # derived metadata. Let produce revalidate the paid brief and regenerate
+    # only missing files; its non-overwriting writes protect existing work.
+    if all((folder / name).is_file() for name in (
+        'writer.json', 'manuscript.json', 'draft.json', 'illustrations.json'
+    )) and not all(
         (folder / f'{slot:02}.png').is_file() for slot in range(1, EXPECTED_IMAGES + 1)
     ):
         return

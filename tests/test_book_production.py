@@ -262,3 +262,30 @@ def test_desk_preflight_waits_for_complete_accepted_review(tmp_path, monkeypatch
         production.advance_desk(None, None, 1, tmp_path)
     assert calls == (['publish'] * 3 if defect == 'complete' else [])
     assert review.read_bytes() == original
+
+
+@pytest.mark.parametrize('missing,ready_images,expected_calls', [
+    ((), 0, 0),
+    ((), 1, 0),
+    ((), 5, 1),
+    (('draft.json',), 0, 1),
+    (('writer.json',), 1, 1),
+    (('writer.json', 'draft.json'), 0, 1),
+    (('illustrations.json',), 0, 1),
+    (('manuscript.json',), 0, 0),
+    (('writer.json', 'manuscript.json'), 0, 1),
+])
+def test_restored_desk_routing(tmp_path, monkeypatch, missing, ready_images, expected_calls):
+    for name in ('writer.json', 'manuscript.json', 'draft.json', 'illustrations.json'):
+        if name not in missing:
+            (tmp_path / name).write_bytes(b'{}')
+    for slot in range(1, ready_images + 1):
+        (tmp_path / f'{slot:02}.png').write_bytes(b'synthetic routing fixture')
+    original = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    calls = []
+    monkeypatch.setattr(production, '_folder', lambda *args: tmp_path)
+    monkeypatch.setattr(production, 'produce', lambda *args: calls.append(args))
+    monkeypatch.setattr(production, 'process_order', pytest.fail)
+    production.advance_desk(None, None, 1, tmp_path)
+    assert len(calls) == expected_calls
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == original
