@@ -98,13 +98,16 @@ def test_staged_paid_book_recovers_on_startup_without_new_order_event(tmp_path, 
         monkeypatch.setattr(story_service, 'generate_story_payload', forbidden)
         monkeypatch.setattr(story_service, 'generate_images', forbidden)
         monkeypatch.setattr(main, 'PDF_RECOVERY_INTERVAL', 0.02)
+        # This is the existing Telegram-only recovery scenario.
+        monkeypatch.setattr(main, 'web_parent_router', None)
         scans = []
 
-        def scan(factory):
+        def scan(factory, *, allow_web=False):
+            assert allow_web is False
             scans.append(True)
             if len(scans) == 1:
                 raise ConnectionError('Synthetic temporary outage before the first scan')
-            return story_service.recover_next_paid_pdf(factory)
+            return story_service.recover_next_paid_pdf(factory, allow_web=allow_web)
 
         monkeypatch.setattr(main, 'recover_next_paid_pdf', scan)
         with TestClient(main.app) as client:

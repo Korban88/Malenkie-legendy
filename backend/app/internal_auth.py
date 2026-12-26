@@ -16,5 +16,9 @@ def require_internal_token(
     expected = get_settings().backend_internal_token
     if not expected or len(expected) < 32:
         raise HTTPException(status_code=503, detail="Internal API access is not configured")
-    if not x_legend_internal_key or not hmac.compare_digest(x_legend_internal_key, expected):
+    # Header values may contain non-ASCII bytes; compare_digest(str, str)
+    # raises TypeError for those inputs. Reject them rather than returning 500.
+    if not x_legend_internal_key or not hmac.compare_digest(
+        x_legend_internal_key.encode('utf-8'), expected.encode('utf-8'),
+    ):
         raise HTTPException(status_code=401, detail="Unauthorized")

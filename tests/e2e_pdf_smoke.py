@@ -134,8 +134,12 @@ def produce(out: Path) -> dict:
 
     reader = PdfReader(str(pdf_path))
     pages = len(reader.pages)
-    if pages < 5:
-        raise AssertionError(f"Unexpected page count: {pages}")
+    if pages != 9:
+        raise AssertionError(f"Unexpected synthetic A5 book page count: {pages}")
+    for page in reader.pages:
+        if (abs(float(page.mediabox.width) - 148 * 72 / 25.4) > .02
+                or abs(float(page.mediabox.height) - 210 * 72 / 25.4) > .02):
+            raise AssertionError("Expected A5 page geometry from production renderer")
     total_images = sum(len(page.images) for page in reader.pages)
     if total_images < 5:
         raise AssertionError(f"Expected 5 real embedded test images; got {total_images}")
@@ -154,6 +158,7 @@ def produce(out: Path) -> dict:
         "image_slots": 5,
         "embedded_pdf_images": total_images,
         "pages": pages,
+        "page_size_mm": [148, 210],
         "pdf_file": str(pdf_path.resolve()),
         "pdf_bytes": len(raw),
         "pdf_sha256": hashlib.sha256(raw).hexdigest(),
